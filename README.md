@@ -6,7 +6,7 @@
 | --- | --- |
 | `session-dns` | 管理本机房间、别名、范围和签到，协调派活、排队投递和等待。用 SQLite 保存登记和投递回执。 |
 | `codex-bridge`、`dsh-bridge` | 本仓内置。分别连接 Codex App Server 和 DSH 宿主插件，创建会话并在回合边界排队投递。 |
-| `session-view` | 提供跨会话历史读取、搜索和发现。由姐妹仓库 Waystone（`waystone-public`）的 `items/skill/session-view/` 提供。 |
+| `session-view` | 提供跨会话历史读取、搜索和发现。由姐妹仓库 [Waystone](https://github.com/Lastprismer/waystone) 的 `items/skill/session-view/` 提供。 |
 
 ## 快速上手
 
@@ -37,7 +37,7 @@ dsh-bridge --help
 
 - **Codex** 使用支持排队 RPC 的本机 App Server。用 `session-dns` 派活前，确保 App Server 已在 `$CODEX_HOME/app-server-control/app-server-control.sock` 监听。未设 `CODEX_HOME` 时，默认目录是 `~/.codex`。支持受管 daemon 的 CLI 可运行 `codex app-server daemon start`。直接运行独立 `codex-bridge` 时，默认连接失败会尝试从 `PATH` 调用 `codex` 启动 daemon。
 - **DSH** 需要在本机 Desktop 或 Web 宿主注册 Cordis 插件并重启宿主。用 `dsh-bridge health --json` 核对插件在线。 [宿主插件接入指南](bridges/dsh-bridge/INSTALL.md)
-- **历史查阅** 可在 `waystone-public` 配好本机目标，然后用 `python3 script/waystone.py apply --target laptop --item skill:session-view` 安装 `session-view`。使用目标配置中的实际名称。让命令出现在 `PATH`，或设置 `SESSION_DNS_SESSION_VIEW` 为安装后的命令绝对路径。
+- **历史查阅** 可在 [Waystone](https://github.com/Lastprismer/waystone) 配好本机目标，然后用 `python3 script/waystone.py apply --target laptop --item skill:session-view` 安装 `session-view`。使用目标配置中的实际名称。让命令出现在 `PATH`，或设置 `SESSION_DNS_SESSION_VIEW` 为安装后的命令绝对路径。
 
 房间登记完成且 Codex App Server 在线后，以下命令可创建真实会话并派活。DSH 宿主在线时，可用 `spawn --harness dsh` 创建 DSH 会话。
 
@@ -104,3 +104,12 @@ node tests/codex-bridge/integration/run.mjs
 ## 许可
 
 [MIT](LICENSE)
+
+## 瞎写
+
+- Context-as-Harness：Agent 只是在收到消息后发起回复，以给用户的消息结尾，或者是以工具调用结尾 罢了
+  - 上下文一定要有用。
+- subagent 是后台调用，memory / wiki 是渐进披露，personal bot 也可以只是一个 CLI player
+- 不要和 GPT 说 “这么做的原因是什么”，因为它反而会跑偏；不要不和 Gemini 说 “这么做的原因是什么”，因为它正需要你提供充足的背景信息。
+- 不要给 DeepSeek 详尽的文档，不然它会把一切任务当成 Cyber 来刷；
+- 看具体工作负载：实测一个 Gemini Pro 纯 `neon-high`，能带动 ～ 4-5 Codex Pro 用量纯 `gpt-6.2-sol high`。

@@ -11,7 +11,7 @@
 ```yaml
 - insert:
     - id: dsh-bridge
-      name: /home/you/session-dns-public/bridges/dsh-bridge/plugin/index.mjs
+      name: /home/you/session-dns/bridges/dsh-bridge/plugin/index.mjs
 ```
 
 首次注册在下次启动 **DeepSeek Harness.app** 时生效。

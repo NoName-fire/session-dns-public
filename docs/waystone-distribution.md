@@ -99,7 +99,7 @@ case "$entry" in /*) ;; *) missing 'configured release entry must be absolute' ;
 exec "$python" -B "$entry" "$@"
 ```
 
-Waystone 构建器从 `items/<类型>/<名称>/ITEM.json` 发现条目，并支持上面的 `requires`、`guide`、`generated` 和 `checks`。姐妹仓库 `waystone-public` 提供 `items/skill/session-view/`。若当前 checkout 缺少 bridge 条目，将本仓的 `bridges/codex-bridge/` 和 `bridges/dsh-bridge/` 完整复制到 Waystone 的 `items/tool/` 下，保留两份 `ITEM.json`。构建还需要目标配置里已有的 `skill:session-view` 配置和有效的 `destinations.skill`、`destinations.bin`。 [Codex 条目](../bridges/codex-bridge/ITEM.json) · [DSH 条目](../bridges/dsh-bridge/ITEM.json)
+Waystone 构建器从 `items/<类型>/<名称>/ITEM.json` 发现条目，并支持上面的 `requires`、`guide`、`generated` 和 `checks`。姐妹仓库 [Waystone](https://github.com/Lastprismer/waystone) 提供 `items/skill/session-view/`。若当前 checkout 缺少 bridge 条目，将本仓的 `bridges/codex-bridge/` 和 `bridges/dsh-bridge/` 完整复制到 Waystone 的 `items/tool/` 下，保留两份 `ITEM.json`。构建还需要目标配置里已有的 `skill:session-view` 配置和有效的 `destinations.skill`、`destinations.bin`。 [Codex 条目](../bridges/codex-bridge/ITEM.json) · [DSH 条目](../bridges/dsh-bridge/ITEM.json)
 
 下面是合入 Waystone 目标 JSON 的 `items` 中的三项示例。保留其中已有的其他条目。按目标修改解释器、Node.js、Codex 路径及版本目录，将 `<sha-prefix>` 替换为实际归档摘要的前 12 位。两个 bridge 条目默认启用于所有目标，复制后也应为相应目标补全配置。
 
