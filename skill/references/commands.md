@@ -1,0 +1,127 @@
+# 命令速查与示例
+
+所有子命令均以 `session-dns` 开头。全局选项 `--json`、`--self HARNESS:ID`、`--db FILE`、`--host HOST` 可放在子命令前后。
+
+## 1. 房间与成员管理
+
+```sh
+# 创建房间并绑定目录（可多次传 --scope）
+session-dns group create proj-x --scope /path/to/proj-x --description "项目 X"
+
+# 查看房间成员与未释放的 spawn 预留
+session-dns group show proj-x
+
+# 列出活跃房间（含已归档加 --archived）
+session-dns group list
+
+# 更新范围或描述；归档房间（同时停用其成员）
+session-dns group update proj-x --scope /path/to/proj-x --description "更新描述"
+session-dns group archive proj-x
+
+# 发现匹配当前目录的房间及未登记会话（纯只读，不修改数据库）
+session-dns suggest --cwd /path/to/proj-x
+
+# 同时发现未登记的子代理
+session-dns suggest --cwd /path/to/proj-x --include-subagents
+```
+
+`suggest [QUERY] [--cwd DIR] [--include-subagents] [--timeout SECONDS]` 默认给所有 `session-view find` 调用合计 15 秒。可指定大于零且不超过 2,147,483 秒的预算，支持小数。自动发现先按目录查找，再用剩余时间搜索目录名。以 `--` 开头的目录名会被依赖当作选项，命令会跳过名称搜索并告警。显式同时传入查询和目录时，若旧版依赖拒绝目录参数，会尝试只按查询查找并告警，候选可能来自其它目录。
+
+支持子代理过滤的 `session-view` 默认在宽泛查找中隐藏已识别的子代理。传 `--include-subagents` 时，每个发现阶段都会请求包含子代理。旧版依赖若拒绝该选项，会记录 `include_subagents_unsupported`，并在预算内沿用该版本的默认行为重试原查询和目录。按完整 ID 查找仍可以命中未登记的子代理，完整 ID 也可用于 `read`、`status` 和 `join`。
+
+文本候选用 `[subagent]` 标记已识别的子代理。JSON 中候选的 `is_subagent` 可以为 `true`、`false` 或 `null`，`parent_session` 可以为 `HARNESS:ID` 或 `null`。依赖也可以省略这些字段。
+
+依赖缺失、超时或返回无效数据时，命令仍以退出码 0 返回已匹配的房间和成功取得的候选。自动化读取 JSON 中的 `discovery_complete` 判断发现是否完整，读取 `warnings` 中的 `source`、`stage`、`code`、`message` 定位受影响的步骤。`truncated` 表示成功返回的页被截断，也会使 `discovery_complete` 为假。参数或注册库错误仍返回非零。
+
+## 2. 登记、退出与签到
+
+```sh
+# 登记当前会话（自动读取 CODEX_THREAD_ID / DSH_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID）
+session-dns join proj-x/lead self --role 架构协调
+
+# 登记其它已有会话（支持可选窄范围 --scope、--replace 顶替别名、--move 迁移已有绑定）
+session-dns join proj-x/qa dsh:session-<UUID> --role 测试与审查 --note "已就位"
+
+# 里程碑签到（未传 --handoff 时会清空旧的 handoff 提示）
+session-dns checkin "完成接口改造并跑通单测" --handoff "请 backend 核对迁移脚本"
+
+# 退出当前绑定或指定别名
+session-dns leave
+session-dns leave proj-x/qa
+```
+
+## 3. 查看状态、读记录与搜索
+
+```sh
+# 查看自己身份、同组队友与本机其它房间
+session-dns whoami
+session-dns whoami --live
+
+# 查看单个成员或整个房间的详细状态卡（含 handoff 与末轮摘要）
+session-dns status @proj-x --live
+session-dns status proj-x/backend --live
+session-dns status "codex:$thread_id" --live
+
+# 解析别名或原生 ID
+session-dns resolve backend
+session-dns resolve proj-x/backend
+
+# 按别名读队友最近 N 条消息（委托给 session-view）
+session-dns read proj-x/backend --last 5
+session-dns read "dsh:$session_id" --last 5
+
+# 搜索单个成员或整个房间所有活跃成员
+session-dns search proj-x/backend "migration"
+session-dns search @proj-x "migration"
+```
+
+## 4. 防发错对话检查
+
+```sh
+# 优先传明确路径（可传多个路径，也可与 --text 合用）
+session-dns check-scope --path /path/to/file.py --json
+session-dns check-scope --text "帮我改一下 waystone 的配置" --json
+```
+
+`check-scope` 判定成功时四种 verdict 的退出码均为 `0`；自动化脚本应读取 `--json` 中的 `verdict` 字段，仅在 `match` 时直接继续。
+
+## 5. 新建会话、排队派活与对账
+
+```sh
+# 在房间内拉起新 Codex 或 DSH 会话并自动登记（默认 --harness codex，附带房间身份前言，可用 --no-preamble 关闭；加 --wait 等待本轮结束）
+session-dns spawn proj-x/backend --cwd /path/to/proj-x --role 后端实现 \
+  --model gpt-6.2-astra --effort high --task-file task.md
+session-dns spawn proj-x/qa --harness dsh --cwd /path/to/proj-x --role 测试与审查 \
+  --name "项目 X 验收" --task-file qa-task.md --wait --timeout 1800
+
+# 队尾排队发送消息（支持位置文本、--task、stdin `-` 或 --task-file）
+session-dns send proj-x/backend --task-file task.md --idempotency-key proj-x-step1
+session-dns send proj-x/backend - --idempotency-key proj-x-step2 --wait <<'EOF'
+请补充回归测试并 checkin 结果。
+EOF
+session-dns send "codex://threads/$thread_id" --task '请汇总结果' --idempotency-key summary-step1
+session-dns send "dsh:$session_id" --task-file task.md --wait --timeout 1800 --interval 5
+
+# 等待一个或多个队友，或房间内除自己外的所有活跃队友结束当前轮次（返回最新状态卡、checkin 与末轮摘要）
+session-dns wait proj-x/backend proj-x/qa --all --timeout 1800
+session-dns wait @proj-x --any --interval 5
+session-dns wait "codex:$thread_id" "dsh:$session_id" --all
+
+# 查看最近投递回执（可用 --limit 限制条数）
+session-dns dispatches --limit 10
+
+# 若 spawn 在外部创建后崩溃导致别名预留残留，先核对原生线程再释放预留
+session-dns spawn-cancel proj-x/backend --token <token-from-group-show>
+```
+
+Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
+
+完整 UUID 接受 `codex:<UUID>` 和 `codex://threads/<UUID>`。DSH 的 `dsh:<ID>` 可带或省略 `session-`。一次性联系未登记的会话可直接使用这些原生引用。已有房间成员仍按其当前登记确定路由和跨组校验。查阅和等待也可用原生引用。
+
+## 6. 退出码与环境变量
+
+- **退出码**：`0` 成功（含 `check-scope` 完成判定）；`1` 业务/运行错误或投递状态为 `pending`/`unknown`/`failed`；`2` 参数用法错误。
+- **常用环境变量**：
+  - `SESSION_DNS_DB`：覆盖默认注册库路径（默认 `~/.local/share/session-dns/registry.sqlite3`）。
+  - `SESSION_DNS_HOST`：覆盖主机名。
+  - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET`：覆盖依赖命令或本机 bridge Unix socket 路径。

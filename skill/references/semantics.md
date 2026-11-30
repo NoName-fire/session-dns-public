@@ -1,0 +1,52 @@
+# 状态、作用域与投递语义
+
+## 1. 状态级别（不把文件 mtime 伪装成在线）
+
+- 不加 `--live` 时，只结合 `session-view` 历史时间戳给出：
+  - `recent`：最近 24 小时内有 transcript 活动。
+  - `unknown`：超过 24 小时或无法读取时间戳。
+- 加 `--live` 时，按 harness 探测本地控制面，探测失败会退回 transcript 证据并保留失败原因：
+  - **Codex**：通过本地 App Server Unix socket 只读查询 `thread/loaded/list` 与 `thread/read`（不恢复线程）：`live:running`（活动轮次无挂起标记）、`live:idle`、`live:loaded`（已加载或有待处理步骤）、`offline`（`notLoaded`）。
+  - **AGY**：若当前环境有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，直连本机 `ConversationService/GetConversation`：`live:running`（`RUNNING`/`CANCELLING`）、`live:idle`、`offline`（`404 not_found`）。
+  - **DSH**：若本机安装并启用了 `dsh-bridge` 宿主插件，通过 `dsh-bridge status` 只读查询运行中的 Desktop App / `dsh web`：`live:running`、`live:idle`、`offline`；宿主未开启或插件未挂接时退回 transcript 证据并说明原因。
+  - **Kimi**：仅提供 transcript 历史读取，不伪造 `live`。
+- **签到层（`checkin`）独立于实时探测**：只记录你主动写下的 `status_note`（一句话近况）和 `handoff_note`（交接事项），零额外后台模型费用。
+
+## 2. 身份、别名与作用域判定
+
+- 同一主机上，一个原生会话同时最多只属于一个活跃房间；迁移需 `--move`，顶替已有别名需 `--replace`。
+- **裸别名**（如 `backend`）仅在调用者自己所在的活跃房间内解析；未命中或未入组时直接报错并列出候选项，绝不跨组盲猜。
+- **`check-scope` 四种 verdict**：
+  - `match`：所有目标路径/名称均落在当前成员的有效范围内，且不与更具体或同级外部房间冲突。
+  - `outside_scope_known_group`：命中了其它活跃房间（含嵌套更深的子房间或同级重叠房间），返回 `conflicts` 与命中房间的队友列表，应停下向用户确认是否发错对话。
+  - `outside_scope_unknown`：超出当前范围，且未命中任何已登记房间。
+  - `unregistered_self`：当前会话尚未加入任何活跃房间（仍会返回命中房间信息供参考）。
+- 显式 `--path` 判定可靠度远高于纯自然语言 `--text`；涉及具体修改时优先传文件路径。
+
+## 3. 投递安全、幂等与崩溃恢复
+
+- **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY / Kimi 在 V1 诚实返回 `unsupported_send`。
+- **跨组护栏**：已入组的调用者向其它房间发消息会被 `cross_group` 拒绝，除非显式传 `--cross-group`。原生 ID 先按本机活跃成员查找，匹配时走同样的校验。无活跃登记的 Codex 或 DSH 目标可直接发送。调用者应核对完整目标 ID 和任务范围。
+- **幂等键（`--idempotency-key`）**：
+  - 同一主机上，键、发送者、目标和正文相同，且原回执为 `queued`/`completed` 时，返回原回执并标记 `deduplicated`。房间目标按成员记录识别，直发目标按规范化的原生 ID 识别。
+  - 同键的发送者、目标、正文或登记关系变化时，报 `idempotency_conflict`。
+  - 原回执为 `pending`/`unknown`/`failed`：报 `dispatch_already_attempted`，必须先用 `session-dns dispatches` 与 `session-dns read` 核对现场，再决定是否换新键重发。
+  - 桥接前先写入 `pending` 回执。新回执包含 `target_harness` 和 `target_native_id`。直发时 `to_member_id` 为空，登记目标仍保留成员外键。
+- **`spawn` 崩溃恢复**：`spawn` 先写入别名预留，再建外部线程，确认 `threadId` 后登记成员并释放预留，最后才派发首条任务。若在建线程后意外中断，残留预留会出现在 `group show <room>` 中；核对原生线程实际状态后，用 `spawn-cancel <room>/<alias> --token <token>` 释放预留，再用 `join` 认领已建线程或重新 `spawn`。
+- **等待语义（`wait` / `spawn --wait` / `send --wait`）**：发消息后先落盘入队回执并释放路由锁，再按目标会话状态轮询。短暂启动宽限期用来容纳刚入队到开始执行的延迟。`wait @<room>` 自动跳过自己，`--all` 等全部目标稳定（`live:idle` / `offline` / `live:loaded`），`--any` 在第一个目标稳定时返回。超时退出码为 `1`，连续 3 次探测为 `unknown` 会报 `wait_probe_failed`。等待结果反映会话状态，具体消息的结果可按回执用 `read` 检查。
+
+## 4. 创建模型与宿主
+
+Codex 的 `--model` 与 `--effort` 用于 `spawn`，省略时继承本机 Codex 配置。根据任务选择：
+
+| 模型 | 适合的工作 | `--effort` 示例 |
+| --- | --- | --- |
+| `gpt-6.1-terra` | 截图、界面操作、轻量代码 | `xhigh`、`max` |
+| `gpt-6.2-sol` | 常规调查、整理和可验证的实现 | `high`、`xhigh` |
+| `gpt-6.2-astra` | 复杂实现、根因追查和冲突证据判断 | `high`、`xhigh` |
+
+Codex 投递使用本机受管 App Server。默认 socket 尚未就绪时会自动启动。由桥创建的持久会话即使已卸载，续发时也会在受管 App Server 上恢复。Mac 上其它来源的未加载持久会话走 Desktop 队列，由持有会话的客户端消费。它可能先显示 `offline` 并结束状态等待。出现审批或待处理标记时，在目标客户端核对。
+
+DSH 投递需要本机正在运行的 Desktop 或 Web 宿主，并已启用 Cordis 插件。创建时沿用宿主的默认 preset、模型和推理设置，显式传 `--model` 或 `--effort` 可能更新宿主的默认配置。较长任务可写入受控工作区文件，使用 `--task-file`，或用短消息指明目标文件。
+
+本地超时或断连后，目标仍可能继续运行。已确认的 `queue_id` 可用来核对队列，`turn_id` 和 `client_user_message_id` 可用来定位相应轮次与消息。收到 `unconfirmed` 或 `unknown` 时先结合回执、记录和状态核对，再决定是否重试。

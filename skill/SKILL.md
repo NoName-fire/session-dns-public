@@ -1,0 +1,28 @@
+---
+name: session-dns
+description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消息、新建并委派任务、等待完工，也支持用房间、别名、范围核对和里程碑卡片管理多会话协作。
+---
+
+# session-dns
+
+用于本机跨 harness 协作：既可直接按原生 ID 向其他 Codex / DSH 会话发消息，也可把同一项目下不同 harness 的会话登记到同一个「房间（group）」，用稳定别名（如 `waystone/lead`、`waystone/backend`）协作并交接进度。
+
+## 常用时机
+
+1. **进入房间 / 切换窗口后查队友**：先跑 `session-dns whoami`（需要实时在线状态加 `--live`），获取自己的绑定身份、本组队友的近况卡片，以及本机其它活跃房间的目录列表。若环境变量同时存在多个会话身份，显式传 `--self HARNESS:ID`。
+2. **首次登记当前会话**：`session-dns join <room>/<alias> self --role <角色>`；新建房间用 `session-dns group create <room> --scope <目录>`。不确定已有会话时用只读 `session-dns suggest` 发现候选。要同时发现子代理，加 `--include-subagents`。知道完整 ID 时可直接查找或登记。发现不完整时，仍可使用返回的房间与候选。即使候选为空，也要先查看警告再判断是否需要新建。
+3. **开工前防发错对话**：当请求涉及具体文件/目录，或疑似属于另一个项目时，先跑 `session-dns check-scope --path <路径> --json`（仅提到项目名时用 `--text <文本>`）。仅 `verdict == "match"` 时直接执行；若是 `outside_scope_known_group` 或其它非匹配结果，先告知用户命中的房间与队友，确认后再动手。
+4. **里程碑签到（轻记忆）**：完成阶段目标或准备交接前，运行 `session-dns checkin "<一句话近况>" [--handoff "<下一步交接>"]`，刷新卡片供队友直接查看。
+5. **跨会话协作**：
+   - 在房间内拉起新 Codex 或 DSH 专家会话：`session-dns spawn <room>/<alias> [--harness codex|dsh] --role <角色> --cwd <目录> [--model <模型> --effort <档位>] --task-file <文件> [--wait]`（`--harness` 默认 `codex`）。
+   - 按别名读队友近况：`session-dns read <room>/<alias> --last 3` 或全组搜索 `session-dns search @<room> "<关键词>"`。
+   - 队尾排队派活（绝不半路 `steer`）：`session-dns send <room>/<alias> --task-file <文件> --idempotency-key <键> [--wait]`。一次性联系可用 `session-dns send codex:<UUID> --task <文本>` 或 `session-dns send dsh:<ID> --task-file <文件>`，无须建房。已登记的 ID 仍受房间校验，跨组发送需显式加 `--cross-group`。
+   - 等待一个或多个队友完工（适合放后台自动唤醒，无需手动定时轮询）：`session-dns wait <room>/<alias> [...] [--all|--any] [--timeout 1800]`，或直接 `session-dns wait @<room>` 等待房间内其他所有活跃队友。
+   - 保持房间精简：一次性排查或独立审查验收完工后，用 `session-dns leave <room>/<alias>` 退房；临时专题房间结束后用 `session-dns group archive <room>` 归档（均只移出活跃名单，不删底层对话日志）。
+
+Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.2-astra` 适合复杂实现和根因追查。
+
+使用 `session-dns` 创建 Codex 会话或投递前，确认本机 App Server 已在配置的 socket 上监听。直接使用 `codex-bridge` 的默认 socket 时，bridge 可自动启动受管 daemon。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex 和 DSH 支持新建和投递。AGY 可登记进房、签到、查阅历史和探测状态，Kimi 可登记和查阅历史。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
+
+- 参数、示例与退出码见 [命令速查](references/commands.md)。
+- 模型档位、队列回执、等待和故障恢复见 [投递语义](references/semantics.md)。

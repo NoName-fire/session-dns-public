@@ -1,0 +1,106 @@
+# session-dns
+
+给同一台机器上的 agent 会话起一个稳定的名字，例如 `room/lead`、`room/backend`。房间绑定工作目录。切换窗口后，用 `whoami` 看队友和交接信息，用 `check-scope` 核对任务范围，用 `checkin` 记录里程碑和交接。
+
+| 组件 | 职责 |
+| --- | --- |
+| `session-dns` | 管理本机房间、别名、范围和签到，协调派活、排队投递和等待。用 SQLite 保存登记和投递回执。 |
+| `codex-bridge`、`dsh-bridge` | 本仓内置。分别连接 Codex App Server 和 DSH 宿主插件，创建会话并在回合边界排队投递。 |
+| `session-view` | 提供跨会话历史读取、搜索和发现。由姐妹仓库 Waystone（`waystone-public`）的 `items/skill/session-view/` 提供。 |
+
+## 快速上手
+
+房间、别名和签到只需要 Python 3.9+ 标准库。从本仓根目录将命令加入 `PATH`。以下示例在有会话身份的 agy、Codex 或 DSH 终端里运行。
+
+```sh
+export PATH="$PWD/bin:$PATH"
+session-dns group create demo --scope "$PWD"
+session-dns join demo/lead self --role 协调
+session-dns whoami
+session-dns check-scope --path "$PWD/src" --json
+session-dns checkin "已确认本轮范围" --handoff "后端可以开始实现"
+```
+
+现有会话可以用完整原生 ID 登记。普通终端可用 `--self HARNESS:ID` 指明调用者。多个会话身份环境变量同时存在时也要显式指定。要用独立注册库试用，先把 `SESSION_DNS_DB` 指向一个单独的 SQLite 路径。
+
+## 启用投递与历史查阅
+
+两个 bridge 使用 Node.js 内置模块，已用 Node.js 24 验证，无需 `npm install`。在本仓根目录将两个启动器加入 `PATH`。
+
+```sh
+export PATH="$PWD/bridges/codex-bridge/bin:$PWD/bridges/dsh-bridge/bin:$PATH"
+codex-bridge --help
+dsh-bridge --help
+```
+
+也可以用 `SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指向各自启动器的绝对路径。本仓的启动器从 `PATH` 查找 `node`。通过 Waystone 分发时，启动器使用目标配置生成的绝对 Node 路径。
+
+- **Codex** 使用支持排队 RPC 的本机 App Server。用 `session-dns` 派活前，确保 App Server 已在 `$CODEX_HOME/app-server-control/app-server-control.sock` 监听。未设 `CODEX_HOME` 时，默认目录是 `~/.codex`。支持受管 daemon 的 CLI 可运行 `codex app-server daemon start`。直接运行独立 `codex-bridge` 时，默认连接失败会尝试从 `PATH` 调用 `codex` 启动 daemon。
+- **DSH** 需要在本机 Desktop 或 Web 宿主注册 Cordis 插件并重启宿主。用 `dsh-bridge health --json` 核对插件在线。 [宿主插件接入指南](bridges/dsh-bridge/INSTALL.md)
+- **历史查阅** 可在 `waystone-public` 配好本机目标，然后用 `python3 script/waystone.py apply --target laptop --item skill:session-view` 安装 `session-view`。使用目标配置中的实际名称。让命令出现在 `PATH`，或设置 `SESSION_DNS_SESSION_VIEW` 为安装后的命令绝对路径。
+
+房间登记完成且 Codex App Server 在线后，以下命令可创建真实会话并派活。DSH 宿主在线时，可用 `spawn --harness dsh` 创建 DSH 会话。
+
+```sh
+session-dns spawn demo/reviewer --cwd "$PWD" --role 审阅 --prompt '检查 README 的快速上手步骤'
+session-dns send demo/reviewer --task '请汇总审阅结果' --idempotency-key demo-review-summary
+session-dns wait demo/reviewer --timeout 120
+session-dns read demo/reviewer --last 2
+session-dns dispatches
+```
+
+一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
+
+## 命令速查
+
+| 操作 | 用法 |
+| --- | --- |
+| 房间 | `group create NAME --scope DIR`、`group update NAME --scope DIR`、`group show NAME`、`group list [--archived]`、`group archive NAME` |
+| 发现与登记 | `suggest [QUERY] [--cwd DIR] [--include-subagents] [--timeout SECONDS]`、`join GROUP/ALIAS [self\|HARNESS:ID] [--scope DIR] [--replace] [--move]`、`leave [REF]` |
+| 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
+| 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
+| 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY` |
+| 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
+| 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait` |
+| 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
+| 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
+
+`--json`、`--self`、`--db`、`--host` 可放在命令前后。范围判定成功时四种 verdict 的退出码都是 0，自动化应检查 JSON 的 `verdict`，仅在 `match` 时继续。操作失败返回 1，参数错误返回 2。
+
+`suggest` 的会话发现默认共用 15 秒。即使某次查找失败，仍以退出码 0 返回匹配的房间和已获得的候选。脚本可通过 `discovery_complete`、`warnings` 与 `truncated` 区分完整结果、失败步骤和截断页。
+
+`suggest` 沿用 `session-view find` 的默认发现规则。支持子代理过滤的版本默认在宽泛查找中隐藏已识别的子代理。要同时发现子代理，加 `--include-subagents`。按完整 ID 查找仍可以命中未登记的子代理。
+
+## 配置、Skill 与分发
+
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+
+Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测，AGY 支持实时状态探测。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
+
+首次写入会把 v1 注册库原地升级到 v2，保留房间、成员和旧回执。新版本可以直接只读查询 v1。旧版 CLI 不支持 v2，回退工具版本前需考虑这点。
+
+把 `skill/` 整个目录作为 `session-dns` Skill 放入 harness 的 Skill 目录，并确保该 harness 可以调用 CLI。创建 Codex 会话时，省略模型和推理档位会继承本机配置。 [SKILL.md](skill/SKILL.md) · [投递与等待语义](skill/references/semantics.md)
+
+两个 bridge 各带一份 `ITEM.json`，可将完整目录复制到 Waystone 的 `items/tool/`。用 `scripts/release.py` 从指定 Git 提交打包 Python 运行时，再用 Waystone 薄 item 分发 Skill 和启动器。 [Waystone 分发指南](docs/waystone-distribution.md)
+
+## 测试
+
+```sh
+python3 -m unittest discover -s tests
+node tests/codex-bridge/rpc.mjs
+node tests/codex-bridge/bridge.mjs
+node tests/dsh-bridge/bridge.mjs
+bin/session-dns --help
+```
+
+可选的 Codex 集成测试使用独立 App Server 进程和本地模型夹具，要求 `codex` 和 `node` 位于 `PATH`。
+
+```sh
+node tests/codex-bridge/integration/run.mjs
+```
+
+发布测试自行创建临时 Git 仓库。有 Unix socket 的测试可通过 `TMPDIR` 使用绝对路径较短的临时目录。
+
+## 许可
+
+[MIT](LICENSE)

@@ -1,0 +1,115 @@
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {parseArgs} from 'node:util';
+import {runBridge} from './bridge.mjs';
+import {defaultSocketPath} from './protocol.mjs';
+
+const help = `dsh-bridge send SESSION TEXT [--wait | --no-wait] [--request-id ID]
+dsh-bridge new [--cwd DIR] [--preset PRESET] [--model MODEL] [--effort EFFORT] [--title TITLE] [TEXT] [--wait | --no-wait]
+dsh-bridge status SESSION
+dsh-bridge health
+
+Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUID, or bare UUID.
+--cwd DIR           Working directory for new session (auto-attaches matching Workspace)
+--preset PRESET     Agent preset for new session (default: DSH host default)
+--model MODEL       Model for new session (model or provider/model)
+--effort EFFORT     Reasoning effort for new session (e.g. medium, high)
+--title TITLE       Title for new session (default for empty new: 'DSH bridge')
+--request-id ID     Explicit idempotency key for queued prompt delivery
+--timeout SECONDS   Total deadline including queue time (default 1800)
+--socket PATH       Unix socket (default: $DSH_BRIDGE_SOCKET or $DSH_HOME/dsh-bridge/dsh-bridge.sock)
+--json              Print a machine-readable receipt; errors go to stderr
+
+Prompts are always queued at turn boundaries (never steer). Waits for turn completion by default.`;
+
+function output(result, json) {
+  if (json) return JSON.stringify(result);
+  const {status, delivery, reply, sessionView, error, ...fields} = result;
+  const lines = [[status ?? (result.ok ? 'ok' : undefined), delivery].filter(Boolean).join(' · ')];
+  if (error) lines.push(error);
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) lines.push(key + '=' + value);
+  }
+  if (reply) lines.push('', reply);
+  if (sessionView) lines.push('', sessionView);
+  return lines.join('\n');
+}
+
+function readConfigSocket() {
+  try {
+    const config = JSON.parse(readFileSync(new URL('../config/paths.json', import.meta.url), 'utf8'));
+    if (typeof config?.socket === 'string' && config.socket.trim()) return config.socket.trim();
+  } catch {
+    // Allow running directly from source checkout without generated config/paths.json.
+  }
+  return undefined;
+}
+
+const args = process.argv.slice(2);
+let json = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).includes('--json');
+try {
+  const {values, positionals} = parseArgs({
+    args,
+    allowPositionals: true,
+    allowNegative: true,
+    options: {
+      help: {type: 'boolean', short: 'h'},
+      json: {type: 'boolean'},
+      wait: {type: 'boolean', default: true},
+      socket: {type: 'string'},
+      cwd: {type: 'string'},
+      preset: {type: 'string'},
+      model: {type: 'string'},
+      effort: {type: 'string'},
+      title: {type: 'string'},
+      'request-id': {type: 'string'},
+      timeout: {type: 'string'},
+    },
+  });
+  json = values.json;
+  if (values.help) {
+    console.log(help);
+  } else {
+    const [action, ...fields] = positionals;
+    const validArity = (action === 'health' && fields.length === 0)
+      || (action === 'status' && fields.length === 1)
+      || (action === 'send' && fields.length === 2)
+      || (action === 'new' && fields.length <= 1);
+    if (!validArity) {
+      throw new Error('Use health, status SESSION, send SESSION TEXT, or new [TEXT]. See dsh-bridge --help');
+    }
+    const envSocket = process.env.DSH_BRIDGE_SOCKET?.trim() || undefined;
+    const socketPath = values.socket ?? envSocket ?? readConfigSocket() ?? defaultSocketPath();
+    const message = action === 'send' ? fields[1] : (action === 'new' ? fields[0] : undefined);
+    let resolvedCwd;
+    if (values.cwd !== undefined) {
+      if (!values.cwd.trim()) throw new Error('Expected a nonempty --cwd directory');
+      resolvedCwd = resolve(values.cwd);
+    }
+    let timeoutMs;
+    if (values.timeout !== undefined) {
+      if (!/^\d+(?:\.\d+)?$/.test(values.timeout.trim())) {
+        throw new Error('Expected a positive numeric --timeout in seconds');
+      }
+      timeoutMs = Math.round(Number(values.timeout.trim()) * 1000);
+    }
+    const receipt = await runBridge({
+      action,
+      sessionId: (action === 'send' || action === 'status') ? fields[0] : undefined,
+      text: message === '-' ? readFileSync(0, 'utf8') : message,
+      cwd: resolvedCwd,
+      preset: values.preset,
+      model: values.model,
+      effort: values.effort,
+      title: values.title,
+      requestId: values['request-id'],
+      socketPath,
+      wait: values.wait,
+      timeoutMs,
+    });
+    console.log(output(receipt, json));
+  }
+} catch (error) {
+  console.error(output(error.receipt ?? {status: 'error', error: error.message}, json));
+  process.exitCode = 1;
+}

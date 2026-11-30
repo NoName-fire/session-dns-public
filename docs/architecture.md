@@ -1,0 +1,68 @@
+# Session DNS 架构
+
+`bin/session-dns` 通过 `argparse` 把 CLI 参数送入 `Service`。服务方法返回可序列化字典，业务错误使用带 `code`、`message` 和 `details` 的 `Error`。一个 Service 持有按需打开的 SQLite 连接，限一个线程使用。外部程序通过参数列表启动，发送给 bridge 的正文走 stdin。 [CLI](../src/session_dns/cli.py) · [Service](../src/session_dns/service.py)
+
+## 存储与生命周期
+
+| 表 | 主要字段 | 约束与含义 |
+| --- | --- | --- |
+| groups | id, host, name, scopes, description, created_at, updated_at, archived_at | 同一 host 的活动名称唯一。scopes 为绝对路径 JSON 数组，至少一项 |
+| members | id, group_id, host, alias, harness, native_id, role, model, scopes, status_note, handoff_note, checked_at, created_at, updated_at, archived_at | 活动 (group_id, alias) 和 (host, harness, native_id) 分别唯一。空 scopes 继承房间 |
+| checkins | id, member_id, status_note, handoff_note, created_at | 追加历史，与 members 最新卡片同事务更新。一次未填 handoff 的新签到清空卡片旧交接 |
+| dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执 |
+| spawn_reservations | group_id, alias, token, created_at | 同一房间别名同时只能分配一次。token 标识具体尝试 |
+| metadata_cache | path, mtime_ns, size, member_id, data | 联合键，data 包含时间与最多 160 个字符的末条消息摘要。替换同成员的上一次缓存 |
+
+新注册库文件权限为 0600。卡片、缓存摘要和错误回执都可能含私有内容。SQLite schema 版本存放在 `user_version`，未知版本会报错。归档时间和创建时间均为 UTC。归档房间同时停用其全部成员。重用名字会得到新行 ID，历史回执仍指向原成员。成员对房间、投递对成员的外键同时检查记录 ID 和 host。接替已占别名需 `--replace`，迁移另一条活动绑定需 `--move`，同时发生时可指定两者。替换失败会回滚旧绑定。 [数据模型](../src/session_dns/store.py)
+
+同一主机的会话至多参加一个活动房间。DSH 的 `session-` 前缀和 Kimi 的 `session_`、主代理 `/main` 写法统一归一化，Kimi 子代理各有身份。已登记调用者的裸别名只在自己房间内解析，找不到时列出候选供明确选择。原生引用可用于直接查阅，也可用来等待支持实时探测的目标。Codex 和 DSH 另支持向无活动登记的原生 ID 投递。 [身份与引用](../src/session_dns/identity.py)
+
+## 事务、建会话与恢复
+
+注册库使用 WAL、外键、5 秒 busy timeout。写事务使用 `BEGIN IMMEDIATE`。身份和范围的组合读取在同一个短读快照内完成。状态卡先取成员快照，随后再查外部进程。只读发现使用 SQLite 只读连接；库缺失时使用内存中的空 schema。有活动 WAL 时读取已提交帧，已 checkpoint 的库可以在内存中取快照。目录上的短时 flock 协调 Store 实例开关库，避免探测时新建 sidecar。发现非空 WAL 缺少 SHM 时要求先通过正常读写连接恢复。
+
+打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。只读命令仍可直接读取 v1。
+
+投递从解析目标到记录 bridge 回执持有注册库旁 `.routing-lock` 文件的共享 flock。多个发送可并行，签到与发现可继续。加入、退房和归档需要排他锁，遇到正在投递或修改绑定时返回 `routing_busy`。spawn 的登记阶段等待排他锁。bridge 子进程继承投递锁的文件描述符，CLI 提前退出时，仍在运行的 bridge 继续保护当前绑定。最后一个持有者关闭描述符才释放锁。锁文件保留在原位置，运行中删除它会破坏互斥。该设计适用于受信任用户的单机本地文件系统及通过 Service 发起的更改。
+
+1. `spawn` 验证能力、别名、范围、cwd 和首条任务的跨组许可，先提交别名预留。同名替换保留旧成员，直到新会话已确认。
+2. 由对应 bridge 创建会话，只传 cwd、模型等建会话参数。收到创建回执和原生 ID 后，在同一事务中核对预留、归档旧绑定、登记新成员并释放预留。
+3. 若有正文，另走普通 send 账本，并核对步骤 2 的成员行 ID，防止别名被接替。默认前言给出身份、角色、队友、范围和签到约定，`--no-preamble` 可关闭。首次投递失败的错误中含已登记成员。
+4. 外部会话创建和 SQLite 无法一起提交。若进程在 bridge 接受创建后崩溃，可能留下无首条任务的原生线程及预留。先运行 `group show NAME`，核实原进程已结束并查 bridge 输出或原生线程列表。确认实际结果后用 `spawn-cancel GROUP/ALIAS --token TOKEN` 释放该次预留，再用 `join` 认领已知线程或重新申请。自动超时抢占会造成重复创建，因此保留预留供核对。如果登记已提交、首条 dispatch 尚未开始，成员会保留，账本中没有该次首条任务。
+
+## 投递、重试与跨组
+
+每次允许执行的投递先提交 `pending`，再由对应 bridge 在轮次边界排队。Codex 调用 App Server 的 `thread/queue/add`，DSH 调用宿主的 `sessionController.prompt({mode: "queue"})`。适配器核对目标及队列回执。已登记调用者向其他房间投递须传 `--cross-group`，无论目标用别名或原生 ID 指定。普通终端可显式选择目标。路由守卫依赖本机可信身份参数，供协作防误发使用。 [Codex Bridge](../bridges/codex-bridge/lib/bridge.mjs) · [DSH 宿主插件](../bridges/dsh-bridge/plugin/index.mjs)
+
+| 状态 | 证据与处理 |
+| --- | --- |
+| pending | 已持久化投递意图。进程中断可能停在入队前或入队后 |
+| queued | 收到目标匹配的队列回执，任务将在回合边界处理 |
+| completed | 适配器确认关联 turn 已完成。默认 no-wait 通常返回 queued，账本无后台刷新 |
+| failed | bridge 报告明确失败 |
+| unknown | 超时、未确认写入或回执无法校验，须对账 |
+
+幂等键在主机内匹配由发送身份、发送成员行、接收目标和正文共同计算的 SHA-256。已登记目标使用成员行，直发使用规范化原生 ID。相同请求已有 `queued` 或 `completed` 时返回原回执并标记 `deduplicated`。同键异请求报冲突，其余已尝试状态均阻止同键再次投递。未指定键时每次生成新 UUID。进程可能在外部接受写入之后、回填账本之前退出，人工确认前应保留原键。守卫拒绝发生在投递之前，此时没有 dispatch 行。
+
+`wait` 在开始时将引用解析为原生会话，随后轮询适配器，支持 `--all` 和 `--any`。房间引用 `@GROUP` 会跳过调用者自己。`send --wait` 和 `spawn --wait` 在保存投递回执并释放路由锁后等待，并留出短暂的启动宽限期。返回的 `settled` 表示会话达到 `live:idle`、`offline` 或 `live:loaded`。特定消息的处理结果可结合账本回执与历史记录核对。 [等待与恢复](../skill/references/semantics.md)
+
+## 状态、能力与本机协议
+
+| 接口 | 实现和证据 |
+| --- | --- |
+| SessionView.find/info/read/search | 统一使用 `--format json`。find 读 candidates；info 提取 path、last_time 或 view_last_time；read 读 messages，search 读 matches。校验 harness 和完整目标，保留歧义错误。读页与搜索传调用者的 cursor scope，字符受限的身份使用确定性散列 |
+| HarnessAdapter | `supports_spawn`、`supports_send`、`supports_probe`、`spawn(cwd, model, effort, name=…)`、`send(native_id, text, routing_fd=…)`、`probe(native_id)`。新增 harness 实现后在工厂登记。能力缺失返回结构化错误 |
+| Codex | 在 Unix socket 上向 `/` 发 HTTP WebSocket Upgrade，核验 101 与 accept。客户端掩码，文本帧携带 JSON-RPC 2.0，支持分片和 ping/pong。发送 `initialize`（experimentalApi）、`initialized` 通知，分页 `thread/loaded/list`，再 `thread/read`（includeTurns=false）。只读探测不恢复线程。创建和发送均由 bridge 负责 |
+| AGY | 带 CSRF 头，经 loopback 直连 POST `/product.v1.ConversationService/GetConversation`，验证返回 Conversation 的 id 和 state.runState。禁用代理转发与重定向。当前支持读取与状态探测 |
+| DSH | 通过 session-view 读取历史。创建、排队和实时探测经由 `dsh-bridge` 连接本机 DSH 宿主的 Cordis 插件。适配器校验会话与 `requestId`，将 `requestId` 归入账本的队列与消息标识 |
+| Kimi | 通过 session-view 读取历史及记录时间 |
+
+`status` 和 `whoami` 加 `--live` 才访问实时端点。Codex 已知 active 且无待处理标记为 `live:running`，idle 为 `live:idle`，仅确认加载或等待某个步骤为 `live:loaded`，notLoaded 为 `offline`。AGY 的 RUNNING 和 CANCELLING 返回 `live:running` 并说明原因，IDLE 返回 `live:idle`，接口明确报告会话不存在时返回 `offline`。DSH 宿主可返回 `live:running`、`live:idle` 或 `offline`。这些状态描述被查询的本地服务。探测失败保留来源和原因，并退回 transcript 证据。过去 24 小时内的记录为 `recent`，缺少可信时间或更旧为 `unknown`。文件 mtime 只用于缓存失效。缓存命中还要求 size、mtime_ns 匹配且获取未满 60 秒，限制新增日志分支导致的陈旧窗口。checkin 是独立的自报层。
+
+`suggest` 根据 cwd、Git 根目录及 `session-view find` 返回房间与未登记会话。各次查找共用超时预算，失败和截断由 `warnings`、`truncated` 和 `discovery_complete` 报告。支持子代理筛选的 session-view 可通过 `--include-subagents` 扩大宽泛查找范围。完整 ID 仍用于精确查找。 [会话发现](../src/session_dns/adapters/session_view.py)
+
+## 路径与房间判定
+
+显式路径按当前工作目录展开，解析已存在的符号链接，规范化缺失尾部与 `..`。包含关系按路径组件判断，已存在部分还可按文件系统身份匹配大小写变体。已登记的目录事后被换成符号链接不会把范围转移到链接目的地。成员窄范围必须位于房间范围内，修改房间范围会重新检查已有成员。Git 根用于发现候选，范围判定沿用登记的具体子树。工作树可以作为不同范围各自登记。 [路径判定](../src/session_dns/scope.py)
+
+多个目标须逐个匹配。其他房间更深的范围优先，被两个同样具体的房间覆盖也要人工确认。同组内超出成员窄范围且无其他房间命中时为 `outside_scope_unknown`。未登记调用者仍得到命中房间、目录和队友。文本识别房间名及显式绝对路径、`~/`、`./`、`../`，可识别引号中的路径。自然语言无法穷尽 shell 变量、别名或间接路径，实际工作前应优先用 `--path`。判定针对当时的注册库和文件系统，后续替换符号链接仍可改变实际目的地。

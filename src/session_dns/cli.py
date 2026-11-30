@@ -1,0 +1,574 @@
+"""Command-line interface for the session registry and routing service."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import sqlite3
+import sys
+from pathlib import Path
+
+from .config import Config, discovery_timeout
+from .models import Error
+
+_READONLY_OPERATIONS = frozenset({
+    "group_list", "group_show", "resolve", "check_scope",
+    "read", "search", "dispatches", "suggest", "wait",
+})
+_OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status"})
+
+
+class UsageError(Exception):
+    def __init__(self, parser, message):
+        super().__init__(message)
+        self.parser = parser
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(self, message)
+
+
+def _build_parser():
+    common = Parser(add_help=False, argument_default=argparse.SUPPRESS, allow_abbrev=False)
+    common.add_argument("--db", metavar="FILE", help="override the registry database path")
+    common.add_argument("--host", help="override the local host name")
+    common.add_argument("--self", dest="self_ref", metavar="HARNESS:ID", help="override caller identity")
+    common.add_argument("--json", action="store_true", help="emit a JSON result or error")
+    parser = Parser(
+        prog="session-dns",
+        description="Register, inspect, and route work between agent sessions.",
+        parents=[common],
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(title="commands", dest="command", required=True)
+
+    def command(parent, name, help_text, operation=None):
+        child = parent.add_parser(
+            name, help=help_text, description=help_text, parents=[common], allow_abbrev=False,
+        )
+        if operation is not None:
+            child.set_defaults(operation=operation, usage_parser=child)
+        return child
+
+    def scopes(child, required=False):
+        child.add_argument(
+            "--scope", dest="scopes", metavar="PATH", action="append", required=required,
+            help="bound directory or repository (repeat to specify multiple paths)",
+        )
+
+    group = command(commands, "group", "Manage session groups")
+    group_commands = group.add_subparsers(title="commands", dest="group_command", required=True)
+
+    create = command(group_commands, "create", "Create a group", "group_create")
+    create.add_argument("name")
+    scopes(create, required=True)
+    create.add_argument("--description", default="")
+
+    update = command(group_commands, "update", "Update a group's scopes or description", "group_update")
+    update.add_argument("name")
+    scopes(update)
+    update.add_argument("--description")
+
+    show = command(group_commands, "show", "Show a group and its members", "group_show")
+    show.add_argument("name")
+
+    group_list = command(group_commands, "list", "List groups", "group_list")
+    group_list.add_argument("--archived", action="store_true", help="include archived groups")
+
+    archive = command(group_commands, "archive", "Archive a group", "group_archive")
+    archive.add_argument("name")
+
+    join = command(commands, "join", "Bind a session to a group alias", "join")
+    join.add_argument("ref", metavar="GROUP/ALIAS")
+    join.add_argument("target", nargs="?", default="self", metavar="self|HARNESS:ID")
+    join.add_argument("--role", default="")
+    join.add_argument("--model", default="")
+    scopes(join)
+    join.add_argument("--note", default="")
+    join.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
+    join.add_argument("--move", action="store_true", help="move a session already bound to an alias")
+
+    leave = command(commands, "leave", "Retire an active member binding", "leave")
+    leave.add_argument("ref", nargs="?", default="self")
+
+    suggest = command(commands, "suggest", "Discover matching groups and unassigned sessions", "suggest")
+    suggest.add_argument("query", nargs="?")
+    suggest.add_argument("--cwd", metavar="DIR")
+    suggest.add_argument("--include-subagents", action="store_true", help="include subagents in session discovery")
+    suggest.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS",
+                         help="total session discovery budget in seconds (default: 15)")
+
+    spawn = command(commands, "spawn", "Create and register a new session", "spawn")
+    spawn.add_argument("ref", metavar="GROUP/ALIAS")
+    spawn.add_argument("--harness", default="codex", help="session harness (default: codex)")
+    spawn.add_argument("--cwd", metavar="DIR")
+    spawn.add_argument("--model")
+    spawn.add_argument("--effort")
+    spawn.add_argument("--role", default="")
+    spawn.add_argument("--name", help="session title (Codex default: GROUP/ALIAS · ROLE)")
+    scopes(spawn)
+    initial_task = spawn.add_mutually_exclusive_group()
+    initial_task.add_argument("--prompt", help="initial prompt to queue after registration")
+    initial_task.add_argument("--task-file", metavar="FILE", help="read the initial prompt from a UTF-8 file")
+    spawn.add_argument("--no-preamble", dest="preamble", action="store_false", help="queue the original prompt")
+    spawn.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
+    spawn.add_argument("--cross-group", action="store_true", help="allow dispatch to another group")
+    spawn.add_argument("--wait", action="store_true", help="wait until the spawned session finishes its turn")
+    spawn.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
+    spawn.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+
+    spawn_cancel = command(commands, "spawn-cancel", "Release an interrupted spawn reservation", "spawn_cancel")
+    spawn_cancel.add_argument("ref", metavar="GROUP/ALIAS")
+    spawn_cancel.add_argument("--token", required=True, help="reservation token from group show")
+
+    whoami = command(commands, "whoami", "Show caller identity and nearby groups", "whoami")
+    whoami.add_argument("--live", action="store_true", help="probe the harness for live state")
+
+    status = command(commands, "status", "Show member status cards", "status")
+    status.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="session or group reference")
+    status.add_argument("--live", action="store_true", help="probe the harness for live state")
+
+    check_scope = command(commands, "check-scope", "Check paths or text against registered scopes", "check_scope")
+    check_scope.add_argument("--path", dest="paths", metavar="PATH", action="append", nargs="+")
+    check_scope.add_argument("--text")
+
+    checkin = command(commands, "checkin", "Record a status or handoff for the caller", "checkin")
+    checkin.add_argument("note")
+    checkin.add_argument("--handoff")
+
+    resolve = command(commands, "resolve", "Resolve a session reference", "resolve")
+    resolve.add_argument("ref")
+
+    read = command(commands, "read", "Read recent messages from a session", "read")
+    read.add_argument("ref")
+    read.add_argument("--last", type=int, default=5, metavar="N", help="messages to read (default: 5)")
+
+    search = command(commands, "search", "Search a session or all active members of a group", "search")
+    search.add_argument("ref", metavar="REF|@GROUP")
+    search.add_argument("query")
+
+    send = command(commands, "send", "Queue a message at a turn boundary", "send")
+    send.add_argument("ref", help="member alias, group/alias, or a native Codex/DSH reference")
+    message = send.add_mutually_exclusive_group(required=True)
+    message.add_argument("text", nargs="?", metavar="TEXT|-", help="message text, or '-' to read stdin")
+    message.add_argument("--task", help="message text")
+    message.add_argument("--task-file", metavar="FILE", help="read the message from a UTF-8 file")
+    send.add_argument("--idempotency-key", metavar="KEY")
+    send.add_argument("--cross-group", action="store_true", help="allow dispatch to another group")
+    send.add_argument("--wait", action="store_true", help="wait until the target finishes its turn")
+    send.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
+    send.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+
+    wait = command(commands, "wait", "Wait until one or more sessions finish running", "wait")
+    wait.add_argument("refs", nargs="+", metavar="REF|@GROUP", help="session or @group references to wait on")
+    wait_mode = wait.add_mutually_exclusive_group()
+    wait_mode.add_argument("--all", dest="mode", action="store_const", const="all", help="wait until every target settles (default)")
+    wait_mode.add_argument("--any", dest="mode", action="store_const", const="any", help="return as soon as any target settles")
+    wait.set_defaults(mode="all")
+    wait.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
+    wait.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+
+    dispatches = command(commands, "dispatches", "List dispatch receipts", "dispatches")
+    dispatches.add_argument("--limit", type=int, metavar="N", help="maximum number of receipts to show")
+    return parser
+
+
+def _prepare_arguments(parser, args):
+    if args.operation == "read" and args.last < 1:
+        parser.error("--last must be a positive integer")
+    if args.operation == "dispatches" and args.limit is not None and args.limit < 1:
+        parser.error("--limit must be a positive integer")
+    if args.operation == "suggest":
+        try:
+            discovery_timeout(args.timeout)
+        except Error as exc:
+            parser.error(exc.message)
+    if args.operation in ("wait", "spawn", "send"):
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            parser.error("--timeout must be a positive finite number")
+        if not math.isfinite(args.interval) or args.interval <= 0:
+            parser.error("--interval must be a positive finite number")
+    if args.operation == "spawn" and args.wait and args.prompt is None and args.task_file is None:
+        parser.error("spawn --wait requires --prompt or --task-file")
+
+    if args.operation == "check_scope":
+        if args.paths is None and args.text is None:
+            parser.error("check-scope requires --path or --text")
+        if args.paths is not None:
+            args.paths = [path for paths in args.paths for path in paths]
+
+    if args.operation in ("send", "spawn"):
+        task_file = vars(args).pop("task_file")
+        if args.operation == "send":
+            task = vars(args).pop("task")
+        if task_file is not None:
+            text = Path(task_file).read_bytes().decode("utf-8")
+            if args.operation == "send":
+                args.text = text
+            else:
+                args.prompt = text
+        elif args.operation == "send":
+            if task is not None:
+                args.text = task
+            elif args.text == "-":
+                args.text = sys.stdin.read()
+        if args.operation == "send" and not args.text.strip():
+            parser.error("send requires a nonempty message")
+        if args.operation == "spawn" and args.prompt is not None and not args.prompt.strip():
+            parser.error("spawn requires a nonempty initial prompt when one is supplied")
+
+
+def _one_line(value):
+    return " ".join(str(value).split())
+
+
+def _scopes_text(scopes):
+    return ", ".join(scopes) or "—"
+
+
+def _group_line(group):
+    archived = " [archived]" if group.get("archived_at") else ""
+    return f"{group['name']}{archived} -> {_scopes_text(group.get('scopes', []))}"
+
+
+def _member_ref(member):
+    group = member.get("group_name") or member.get("group")
+    alias = member.get("alias")
+    if group and alias:
+        return f"{group}/{alias}"
+    return alias or member.get("ref")
+
+
+def _native_ref(member):
+    harness = member.get("harness")
+    native_id = member.get("native_id") or member.get("session")
+    return f"{harness}:{native_id}" if harness and native_id else member.get("native_ref")
+
+
+def _binding_line(member):
+    parts = [_member_ref(member), _native_ref(member) or member.get("harness")]
+    if member.get("id") is None and not member.get("group_name") and not member.get("alias"):
+        parts.append("[unregistered]")
+    if member.get("archived_at"):
+        parts.append("[retired]")
+    if member.get("role"):
+        parts.append(_one_line(member["role"]))
+    if member.get("scopes"):
+        parts.append(_scopes_text(member["scopes"]))
+    return " | ".join(part for part in parts if part)
+
+
+def _state_text(member):
+    state = member.get("state", "unknown")
+    source = member.get("source")
+    reason = member.get("reason")
+    if source and reason:
+        state = f"{state} ({source}: {_one_line(reason)})"
+    elif source or reason:
+        state = f"{state} ({_one_line(source or reason)})"
+    return state
+
+
+def _status_line(member, alias_only=False):
+    parts = [
+        member.get("alias") if alias_only else _member_ref(member),
+        member.get("harness"),
+        _state_text(member),
+        member.get("role"),
+        member.get("status_note"),
+        member.get("last_active"),
+    ]
+    return " | ".join(_one_line(part) if part else "—" for part in parts)
+
+
+def _binding_result(result):
+    return _binding_line(result.get("member", result)) or _json(result, indent=2)
+
+
+def _leave_result(result):
+    return f"{result['retired']} | retired"
+
+
+def _group_result(result):
+    group = result.get("group", result)
+    lines = [_group_line(group)]
+    if group.get("description"):
+        lines.append(_one_line(group["description"]))
+    lines.extend(_binding_line(member) for member in result.get("members", []))
+    for reservation in result.get("reservations", []):
+        parts = [reservation.get("alias"), "spawn pending", reservation.get("token")]
+        lines.append(" | ".join(part for part in parts if part))
+    return "\n".join(lines)
+
+
+def _list_groups(result):
+    return "\n".join(_group_line(group) for group in result["groups"]) or "No groups"
+
+
+def _whoami(result):
+    member = result.get("self")
+    lines = [f"Self: {_binding_line(member)}" if member else "Self: unregistered"]
+    if member and member.get("state"):
+        lines[0] += f" | {_state_text(member)}"
+    if member and member.get("status_note"):
+        lines.append(f"  Status: {_one_line(member['status_note'])}")
+    if member and member.get("handoff_note"):
+        lines.append(f"  Handoff: {_one_line(member['handoff_note'])}")
+    teammates = result.get("teammates", [])
+    if teammates:
+        lines.append("Teammates")
+        lines.extend(_status_line(teammate, alias_only=True) for teammate in teammates)
+    other_groups = result.get("other_groups", [])
+    if other_groups:
+        lines.append("Other groups")
+        lines.extend(_group_line(group) for group in other_groups)
+    return "\n".join(lines)
+
+
+def _status(result):
+    lines = []
+    for member in result["members"]:
+        lines.append(_status_line(member))
+        if member.get("handoff_note"):
+            lines.append(f"  Handoff: {_one_line(member['handoff_note'])}")
+        if member.get("snippet"):
+            lines.append(f"  Recent: {_one_line(member['snippet'])}")
+    return "\n".join(lines) or "No active members"
+
+
+def _scope_result(result):
+    lines = [result["verdict"]]
+    conflicts = set(result.get("conflicts", []))
+    for match in result["matches"]:
+        name = match["group"]
+        conflict = " [other group]" if name in conflicts else ""
+        scope = _scopes_text(match["scopes"]) if match["scopes"] else "matched by name"
+        lines.append(f"{name}{conflict} -> {scope}")
+        lines.extend(f"  {_binding_line(member)}" for member in match.get("teammates", []))
+    return "\n".join(lines)
+
+
+def _suggest_result(result):
+    lines = [f"Discovery: {result['cwd']}"]
+    lines.extend(_group_line(group) for group in result["groups"])
+    for session in result["sessions"]:
+        groups = ", ".join(session.get("matched_groups", []))
+        reference = _native_ref(session)
+        if session.get("is_subagent") is True:
+            reference += " [subagent]"
+        parts = [reference, session.get("title"), session.get("cwd"), groups]
+        lines.append(" | ".join(_one_line(part) for part in parts if part))
+    if len(lines) == 1 and result["discovery_complete"]:
+        lines.append("No matching groups or unassigned sessions")
+    if result.get("truncated"):
+        lines.append("Session discovery truncated")
+    for warning in result["warnings"]:
+        lines.append(f"Warning: incomplete session discovery ({warning['source']} {warning['stage']}, "
+                     f"{warning['code']}). {warning['message']}")
+    return "\n".join(lines)
+
+
+def _checkin_result(result):
+    member = result.get("member", result)
+    lines = [_binding_line(member)]
+    if member.get("status_note"):
+        lines.append(_one_line(member["status_note"]))
+    if member.get("handoff_note"):
+        lines.append(f"Handoff: {_one_line(member['handoff_note'])}")
+    return "\n".join(lines)
+
+
+def _format_timestamp(value):
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        try:
+            stamp = value / 1000 if abs(value) > 100_000_000_000 else value
+            return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def _transcript(result, collection):
+    messages = result.get(collection)
+    if messages is None:
+        return _json(result, indent=2)
+    lines = []
+    for message in messages:
+        parts = []
+        if message.get("role"):
+            parts.append(str(message["role"]))
+        if message.get("timestamp") is not None and message.get("timestamp") != "":
+            parts.append(_format_timestamp(message["timestamp"]))
+        heading = " ".join(part for part in parts if part)
+        lines.append(f"{heading}\n{message.get('text', '')}" if heading else message.get("text", ""))
+    if not lines:
+        lines.append(f"No {collection}")
+    if result.get("next_command"):
+        lines.append(result["next_command"])
+    return "\n\n".join(lines)
+
+
+def _read_result(result):
+    transcript = _transcript(result, "messages")
+    ref = _native_ref(result)
+    return f"{ref}\n\n{transcript}" if ref else transcript
+
+
+def _search_result(result):
+    lines = []
+    for entry in result["results"]:
+        target = entry["target"]
+        if entry.get("alias"):
+            target = f"{entry['alias']} | {target}"
+        if "result" in entry:
+            lines.append(f"{target}\n\n{_transcript(entry['result'], 'matches')}")
+        else:
+            error = entry["error"]
+            lines.append(f"{target} | {error['code']}: {error['message']}")
+    return "\n\n".join(lines) or "No sessions to search"
+
+
+def _receipt(result):
+    dispatch_id = result.get("dispatch_id", result.get("id"))
+    parts = [f"{dispatch_id} | {result['delivery_status']}"]
+    if result.get("target_harness") and result.get("target_native_id"):
+        parts.append(f"{result['target_harness']}:{result['target_native_id']}")
+    for key in ("queue_id", "turn_id", "client_user_message_id", "idempotency_key", "error"):
+        if result.get(key):
+            parts.append(f"{key}={_one_line(result[key])}")
+    if result.get("deduplicated"):
+        parts.append("duplicate")
+    line = " | ".join(parts)
+    if result.get("wait"):
+        return f"{line}\n{_wait_result(result['wait'])}"
+    return line
+
+
+def _wait_result(result):
+    status = "timed_out" if result.get("timed_out") else "settled"
+    header = f"wait: {status} ({result.get('elapsed_seconds', 0)}s, mode={result.get('mode', 'all')})"
+    settled = result.get("settled") or []
+    pending = result.get("pending") or []
+    if settled:
+        header += f" | settled={', '.join(settled)}"
+    if pending:
+        header += f" | pending={', '.join(pending)}"
+    cards = _status({"members": result.get("members", [])})
+    return f"{header}\n{cards}" if cards else header
+
+
+def _spawn_result(result):
+    lines = [_binding_result(result)]
+    if result.get("dispatch"):
+        lines.append(_receipt(result["dispatch"]))
+    if result.get("wait"):
+        lines.append(_wait_result(result["wait"]))
+    return "\n".join(lines)
+
+
+def _spawn_cancel_result(result):
+    return f"{result['released']} | reservation released"
+
+
+def _dispatches(result):
+    return "\n".join(_receipt(receipt) for receipt in result["dispatches"]) or "No dispatches"
+
+
+def _json(value, indent=None):
+    return json.dumps(value, ensure_ascii=False, indent=indent)
+
+
+_FORMATTERS = {
+    "group_create": _group_result,
+    "group_update": _group_result,
+    "group_list": _list_groups,
+    "group_show": _group_result,
+    "group_archive": _group_result,
+    "join": _binding_result,
+    "leave": _leave_result,
+    "suggest": _suggest_result,
+    "spawn": _spawn_result,
+    "spawn_cancel": _spawn_cancel_result,
+    "whoami": _whoami,
+    "status": _status,
+    "check_scope": _scope_result,
+    "checkin": _checkin_result,
+    "resolve": _binding_result,
+    "read": _read_result,
+    "search": _search_result,
+    "send": _receipt,
+    "wait": _wait_result,
+    "dispatches": _dispatches,
+}
+
+
+def _print_error(code, message, details, json_output):
+    if json_output:
+        error = {"code": code, "message": message}
+        if details:
+            error["details"] = details
+        print(_json({"error": error}))
+    else:
+        print(f"session-dns: {code}: {message}", file=sys.stderr)
+        if details:
+            print(_json(details, indent=2), file=sys.stderr)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    option_args = argv[:argv.index("--")] if "--" in argv else argv
+    json_output = "--json" in option_args
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+        json_output = getattr(args, "json", False)
+        _prepare_arguments(vars(args).pop("usage_parser"), args)
+    except UsageError as error:
+        if not json_output:
+            error.parser.print_usage(sys.stderr)
+        _print_error("usage_error", str(error), None, json_output)
+        return 2
+    except (OSError, UnicodeError) as error:
+        _print_error("input_error", str(error), None, json_output)
+        return 1
+
+    from .service import Service
+
+    arguments = vars(args)
+    operation = arguments.pop("operation")
+    db = arguments.pop("db", None)
+    host = arguments.pop("host", None)
+    self_ref = arguments.pop("self_ref", None)
+    for key in ("command", "group_command", "json"):
+        arguments.pop(key, None)
+
+    try:
+        config = Config.from_env(db=db, host=host)
+        readonly = operation in _READONLY_OPERATIONS or (
+            operation in _OPTIONAL_CACHE_OPERATIONS and not Path(config.db).expanduser().exists()
+        )
+        service = Service(config, self_ref=self_ref, readonly=readonly)
+        try:
+            result = getattr(service, operation)(**arguments)
+        finally:
+            service.close()
+    except Error as error:
+        _print_error(error.code, error.message, error.details, json_output)
+        return 1
+    except (OSError, sqlite3.Error) as error:
+        _print_error("registry_error", str(error), None, json_output)
+        return 1
+
+    if json_output:
+        print(_json(result))
+    else:
+        format_result = _FORMATTERS.get(operation)
+        print(format_result(result) if format_result else _json(result, indent=2))
+
+    receipt = result.get("dispatch", result)
+    failed_delivery = bool(receipt and receipt.get("delivery_status") in {"pending", "unknown", "failed"})
+    wait_timed_out = bool(result.get("timed_out") or (result.get("wait") or {}).get("timed_out"))
+    return int(failed_delivery or wait_timed_out)

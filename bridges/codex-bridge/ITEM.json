@@ -1,0 +1,16 @@
+{
+  "id": "tool:codex-bridge",
+  "scope": "all",
+  "requires": ["skill:session-view"],
+  "checks": [
+    {"as": "executable", "from_target": "node"},
+    {"as": "executable", "from_target": "codex"}
+  ],
+  "generated": {
+    "config/node": {"from_target": "node", "format": "line"},
+    "config/paths.json": {"from_target": "paths", "format": "json"}
+  },
+  "install": [
+    {"as": "bin", "from": "bin/codex-bridge"}
+  ]
+}

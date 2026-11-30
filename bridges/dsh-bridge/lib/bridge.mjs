@@ -1,0 +1,230 @@
+import {randomUUID} from 'node:crypto';
+import net from 'node:net';
+import {isAbsolute} from 'node:path';
+import {StringDecoder} from 'node:string_decoder';
+import {parseSessionId, validateRequestId, validateSocketPath} from './protocol.mjs';
+
+export const defaultTimeoutMs = 30 * 60 * 1000;
+
+export class BridgeError extends Error {
+  constructor(receipt, cause) {
+    super(receipt.error, {cause});
+    this.receipt = receipt;
+  }
+}
+
+function recordSession(receipt, sessionId) {
+  receipt.sessionId = parseSessionId(sessionId);
+  receipt.sessionView = 'session-view read dsh:' + receipt.sessionId + ' --last 5';
+}
+
+function copyMeta(receipt, frame) {
+  if (typeof frame.sessionId === 'string' && frame.sessionId) recordSession(receipt, frame.sessionId);
+  for (const key of ['delivery', 'requestId', 'agentPreset', 'workspaceId', 'provider', 'model', 'effort', 'title', 'turn']) {
+    if (frame[key] !== undefined) receipt[key] = frame[key];
+  }
+}
+
+function sendSocketRequest(socketPath, request, {timeoutMs, onFrame}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let buffer = '';
+    const decoder = new StringDecoder('utf8');
+    const socket = net.connect(socketPath);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      const err = new Error('Timed out waiting for DSH host');
+      err.code = 'ETIMEDOUT';
+      rejectPromise(err);
+    }, timeoutMs);
+
+    function finish(fn, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      fn(value);
+    }
+
+    function drainLines() {
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        let frame;
+        try {
+          frame = JSON.parse(line);
+        } catch {
+          finish(rejectPromise, new Error('DSH host returned invalid JSON'));
+          return;
+        }
+        try {
+          const done = onFrame(frame);
+          if (done !== undefined) {
+            finish(resolvePromise, done);
+            return;
+          }
+        } catch (err) {
+          finish(rejectPromise, err);
+          return;
+        }
+      }
+    }
+
+    socket.once('connect', () => {
+      socket.write(JSON.stringify(request) + '\n');
+    });
+
+    socket.on('data', chunk => {
+      buffer += decoder.write(chunk);
+      drainLines();
+    });
+
+    socket.once('end', () => {
+      buffer += decoder.end();
+      drainLines();
+      if (!settled) finish(rejectPromise, new Error('DSH host closed connection unexpectedly'));
+    });
+
+    socket.once('close', () => {
+      if (!settled) finish(rejectPromise, new Error('DSH host closed connection unexpectedly'));
+    });
+
+    socket.once('error', err => {
+      finish(rejectPromise, err);
+    });
+  });
+}
+
+/** Run one local DSH bridge operation. */
+export async function runBridge({
+  action, sessionId, text, cwd, preset, model, effort, title, requestId,
+  socketPath, wait = true, timeoutMs = defaultTimeoutMs,
+}, transport = sendSocketRequest) {
+  if (!['health', 'status', 'send', 'new'].includes(action)) {
+    throw new Error('Expected health, status, send, or new');
+  }
+  validateSocketPath(socketPath);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) {
+    throw new Error('Timeout must be positive and fit a Node timer');
+  }
+  if (action !== 'new' && (cwd !== undefined || preset !== undefined || model !== undefined || effort !== undefined || title !== undefined)) {
+    throw new Error('--cwd, --preset, --model, --effort, and --title are only valid with new');
+  }
+  if (action === 'send') {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('Expected a nonempty prompt');
+  }
+  if ((action === 'health' || action === 'status' || (action === 'new' && text === undefined)) && requestId !== undefined) {
+    throw new Error('--request-id is only valid when sending a prompt');
+  }
+  if (action === 'new') {
+    if (text !== undefined && (typeof text !== 'string' || !text.trim())) {
+      throw new Error('Expected a nonempty prompt');
+    }
+    if (cwd !== undefined && (typeof cwd !== 'string' || !isAbsolute(cwd))) {
+      throw new Error('Expected an absolute working directory');
+    }
+    for (const [label, val] of [['preset', preset], ['model', model], ['effort', effort], ['title', title]]) {
+      if (val !== undefined && (typeof val !== 'string' || !val.trim())) {
+        throw new Error(`Expected a nonempty ${label}`);
+      }
+    }
+  }
+
+  const receipt = {delivery: 'dsh-host'};
+  const payload = {action};
+  if (action === 'status' || action === 'send') {
+    recordSession(receipt, sessionId);
+    payload.sessionId = receipt.sessionId;
+  }
+  if (action === 'send' || (action === 'new' && text !== undefined)) {
+    const rid = requestId !== undefined ? validateRequestId(requestId) : randomUUID();
+    receipt.requestId = rid;
+    payload.requestId = rid;
+    payload.text = text;
+    payload.wait = Boolean(wait);
+  }
+  if (action === 'new') {
+    if (cwd !== undefined) payload.cwd = cwd;
+    if (preset !== undefined) payload.preset = preset.trim();
+    if (model !== undefined) payload.model = model.trim();
+    if (effort !== undefined) payload.effort = effort.trim();
+    if (title !== undefined) payload.title = title.trim();
+  }
+
+  let accepted = false;
+  let pendingWrite = action === 'send' ? 'prompt' : (action === 'new' ? 'create' : undefined);
+
+  try {
+    return await transport(socketPath, payload, {
+      timeoutMs,
+      onFrame(frame) {
+        if (!frame || typeof frame !== 'object') {
+          throw new Error('DSH host returned an invalid frame');
+        }
+        copyMeta(receipt, frame);
+        if (frame.type === 'error') {
+          const err = new Error(frame.error || 'DSH host rejected request');
+          err.remoteCode = frame.code;
+          throw err;
+        }
+        if (frame.type === 'accepted') {
+          accepted = true;
+          pendingWrite = undefined;
+          if (!wait) return {...receipt, status: 'queued'};
+          return undefined;
+        }
+        if (frame.type === 'result') {
+          pendingWrite = undefined;
+          if (action === 'health') {
+            return {ok: Boolean(frame.ok), version: frame.version, delivery: 'dsh-host'};
+          }
+          if (action === 'status') {
+            return {
+              ...receipt,
+              state: frame.state,
+              reason: frame.reason,
+              ...(frame.cwd !== undefined ? {cwd: frame.cwd} : {}),
+              ...(frame.origin !== undefined ? {origin: frame.origin} : {}),
+              ...(frame.archived !== undefined ? {archived: frame.archived} : {}),
+              ...(frame.known !== undefined ? {known: frame.known} : {}),
+            };
+          }
+          if (action === 'new' && text === undefined) {
+            if (frame.status !== 'created' || !receipt.sessionId) {
+              throw new Error('DSH host did not confirm session creation');
+            }
+            return {...receipt, status: 'created'};
+          }
+          const status = frame.status || (frame.ok ? 'completed' : 'error');
+          if (status !== 'completed') {
+            throw new BridgeError({
+              ...receipt,
+              status,
+              ...(frame.reply !== undefined ? {reply: frame.reply} : {}),
+              error: frame.error || `DSH turn ${status}`,
+            });
+          }
+          return {...receipt, status: 'completed', reply: frame.reply ?? ''};
+        }
+        throw new Error(`Unexpected frame type from DSH host: ${String(frame.type)}`);
+      },
+    });
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    const isTimeout = error?.code === 'ETIMEDOUT';
+    if (error?.remoteCode) {
+      receipt.remoteCode = error.remoteCode;
+    } else if (!accepted && pendingWrite && !['ENOENT', 'ECONNREFUSED', 'EACCES'].includes(error?.code)) {
+      receipt.unconfirmed = pendingWrite;
+    }
+    throw new BridgeError({
+      ...receipt,
+      status: isTimeout ? 'timed_out' : 'error',
+      error: error?.message || String(error),
+    }, error);
+  }
+}

@@ -1,0 +1,558 @@
+import base64
+from contextlib import contextmanager
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns.adapters import SessionView, adapters_for
+from session_dns.models import Error
+
+
+THREAD_ID = "01234567-89ab-cdef-0123-456789abcdef"
+OTHER_ID = "12345678-9abc-def0-1234-56789abcdef0"
+
+
+def config(**changes):
+    defaults = {
+        "session_view": "fake-session-view",
+        "codex_bridge": "fake-bridge",
+        "socket_path": "/example/socket",
+        "agy_address": None,
+        "agy_token": None,
+        "dsh_bridge": "fake-dsh-bridge",
+        "dsh_socket": "/example/dsh.sock",
+    }
+    return SimpleNamespace(**{**defaults, **changes})
+
+
+def output(payload, code=0):
+    return subprocess.CompletedProcess([], code, json.dumps(payload) if code == 0 else "",
+                                       json.dumps(payload) if code else "")
+
+
+def read_exact(stream, length):
+    data = stream.read(length)
+    if len(data) != length:
+        raise EOFError("truncated client frame")
+    return data
+
+
+def read_frame(stream):
+    first, second = read_exact(stream, 2)
+    if not second & 0x80:
+        raise AssertionError("expected client masking")
+    length = second & 0x7F
+    if length == 126:
+        length, = struct.unpack(">H", read_exact(stream, 2))
+    elif length == 127:
+        length, = struct.unpack(">Q", read_exact(stream, 8))
+    mask = read_exact(stream, 4)
+    data = read_exact(stream, length)
+    return first & 0xF, bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+
+
+def frame(opcode, data, final=True):
+    first = (0x80 if final else 0) | opcode
+    if len(data) < 126:
+        return bytes((first, len(data))) + data
+    return struct.pack(">BBH", first, 126, len(data)) + data
+
+
+def response(request, result):
+    return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode("utf-8")
+
+
+@contextmanager
+def unix_server(handler):
+    tmp = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
+    tmp.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ws-", dir=tmp) as directory:
+        path = str(Path(directory) / "s")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(5)
+            errors = queue.Queue()
+
+            def accept():
+                try:
+                    client, _ = listener.accept()
+                    with client, client.makefile("rb") as stream:
+                        client.settimeout(5)
+                        handler(client, stream)
+                except BaseException as exc:
+                    errors.put(exc)
+
+            worker = threading.Thread(target=accept, daemon=True)
+            worker.start()
+            try:
+                yield path
+            finally:
+                worker.join(6)
+                if worker.is_alive():
+                    raise AssertionError("mock App Server did not finish")
+                if not errors.empty():
+                    raise errors.get()
+
+
+def websocket_upgrade(client, stream, valid=True):
+    assert stream.readline() == b"GET / HTTP/1.1\r\n"
+    headers = {}
+    for line in iter(stream.readline, b"\r\n"):
+        if not line:
+            raise EOFError("truncated client handshake")
+        name, value = line.strip().split(b":", 1)
+        headers[name.lower()] = value.strip()
+    key = headers[b"sec-websocket-key"]
+    digest = hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+    accept = base64.b64encode(digest) if valid else b"wrong-key"
+    client.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n")
+    client.sendall(b"Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+
+
+def read_request(stream):
+    opcode, data = read_frame(stream)
+    assert opcode == 1
+    return json.loads(data)
+
+
+class SessionViewTests(unittest.TestCase):
+    def setUp(self):
+        self.view = SessionView(config())
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_json_and_scope(self, runner):
+        payload = {"harness": "dsh", "session": f"session-{THREAD_ID}", "path": "/transcript",
+                   "messages": [{"role": "user", "text": "例"}], "next_cursor": "cursor"}
+        runner.return_value = output(payload)
+        result = self.view.read(f"dsh:{THREAD_ID}", 2, scope="manual:test")
+        self.assertEqual(result, payload)
+        self.assertEqual(
+            runner.call_args.args[0],
+            ["fake-session-view", "read", f"dsh:session-{THREAD_ID}", "--last", "2",
+             "--format", "json", "--scope", "manual:test"],
+        )
+        self.assertEqual(runner.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        runner.return_value = output({"candidates": [payload], "truncated": True})
+        self.assertTrue(self.view.find("query", timeout=1.25)["truncated"])
+        self.assertEqual(runner.call_args.kwargs["timeout"], 1.25)
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_mismatch_and_ambiguity(self, runner):
+        runner.return_value = output({"harness": "codex", "session": THREAD_ID})
+        with self.assertRaises(Error) as error:
+            self.view.search("codex:01234567", "term")
+        self.assertEqual(error.exception.code, "session_view_target_mismatch")
+        runner.return_value = output({"error": "AMBIGUOUS_SESSION", "candidates": ["a", "b"]}, 1)
+        with self.assertRaises(Error) as error:
+            self.view.info(f"codex:{THREAD_ID}")
+        self.assertEqual(error.exception.code, "ambiguous_session")
+        self.assertEqual(error.exception.details["candidates"], ["a", "b"])
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_rejects_malformed_candidates_and_message_collections(self, runner):
+        runner.return_value = output({"candidates": [{"session": THREAD_ID}]})
+        with self.assertRaises(Error) as error:
+            self.view.find("query")
+        self.assertEqual(error.exception.code, "session_view_invalid_output")
+
+        for payload in ({"candidates": [], "lineage": "bad"},
+                        {"candidates": [], "lineage": {"groups": [{"candidate_heads": 3}]}},
+                        {"candidates": [{"harness": "codex", "session": "x", "path": "/x", "cwd": 7}]}):
+            runner.return_value = output(payload)
+            with self.subTest(payload=payload), self.assertRaises(Error) as error:
+                self.view.find("query")
+            self.assertEqual(error.exception.code, "session_view_invalid_output")
+
+        runner.return_value = output({
+            "harness": "codex", "session": THREAD_ID, "matches": [{"text": "missing role"}],
+        })
+        with self.assertRaises(Error) as error:
+            self.view.search(f"codex:{THREAD_ID}", "query")
+        self.assertEqual(error.exception.code, "session_view_invalid_output")
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_rejects_option_injection(self, runner):
+        with self.assertRaises(Error):
+            self.view.search(f"codex:{THREAD_ID}", "--json")
+        runner.assert_not_called()
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_find_timeout_and_legacy_argument_error(self, runner):
+        runner.side_effect = subprocess.TimeoutExpired(["private"], 0.5)
+        with self.assertRaises(Error) as failure:
+            self.view.find(cwd="/repo", timeout=0.5)
+        self.assertEqual(failure.exception.code, "session_view_timeout")
+        self.assertEqual(runner.call_args.kwargs["timeout"], 0.5)
+        runner.side_effect = None
+        runner.return_value = output({"error": "ARGUMENT", "message": "Unknown option."}, 2)
+        with self.assertRaises(Error) as failure:
+            self.view.find(cwd="/repo")
+        self.assertEqual(failure.exception.details["session_view_error"], "ARGUMENT")
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_find_distinguishes_the_legacy_subagents_option(self, runner):
+        for message, code in (
+            ("Unknown option.", "include_subagents_unsupported"),
+            ("Unknown option '--include-subagents'.", "include_subagents_unsupported"),
+            ("Unknown option '--cwd'.", "session_view_failed"),
+            ("Missing option value.", "session_view_failed"),
+        ):
+            runner.return_value = output({"error": "ARGUMENT", "message": message}, 2)
+            with self.subTest(message=message), self.assertRaises(Error) as failure:
+                self.view.find("query", cwd="/repo", include_subagents=True)
+            self.assertEqual(failure.exception.code, code)
+        self.assertEqual(runner.call_args.args[0], [
+            "fake-session-view", "find", "query", "--include-subagents", "--cwd", "/repo", "--format", "json",
+        ])
+
+    @patch("session_dns.adapters.session_view.subprocess.run")
+    def test_find_validates_optional_subagent_metadata(self, runner):
+        base = {"harness": "codex", "session": THREAD_ID, "path": "/transcript"}
+        for metadata in ({}, {"is_subagent": None, "parent_session": None},
+                         {"is_subagent": False}, {"is_subagent": True, "parent_session": "codex:parent"},
+                         {"parent_session": "agy:_parent-id"}, {"parent_session": "kimi:session_parent/-agent"},
+                         {"is_subagent": True, "parent_session": None}):
+            candidate = {**base, **metadata}
+            runner.return_value = output({"candidates": [candidate]})
+            with self.subTest(metadata=metadata):
+                self.assertEqual(self.view.find("query")["candidates"], [candidate])
+
+        for metadata in ({"is_subagent": 1}, {"is_subagent": "true"}, {"parent_session": "parent"},
+                         {"parent_session": []}, {"parent_session": "unrecognized:parent"},
+                         {"parent_session": "codex:"}, {"parent_session": f"codex://threads/{THREAD_ID}"}):
+            runner.return_value = output({"candidates": [{**base, **metadata}]})
+            with self.subTest(metadata=metadata), self.assertRaises(Error) as failure:
+                self.view.find("query")
+            self.assertEqual(failure.exception.code, "session_view_invalid_output")
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = adapters_for(config())["codex"]
+        self.receipt = {
+            "status": "queued", "threadId": THREAD_ID, "queue_id": "queue-42",
+            "clientUserMessageId": "message-42", "delivery": "app-server",
+        }
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_send_via_stdin_and_spawn_without_prompt(self, runner):
+        runner.return_value = output(self.receipt)
+        self.assertEqual(self.adapter.send(THREAD_ID, "--json\n例"), self.receipt)
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv[:4], ["fake-bridge", "send", THREAD_ID, "-"])
+        self.assertIn("--no-wait", argv)
+        self.assertEqual(argv[-2:], ["--socket", "/example/socket"])
+        self.assertEqual(runner.call_args.kwargs["input"], "--json\n例")
+
+        runner.return_value = output({"status": "created", "threadId": THREAD_ID})
+        self.assertEqual(self.adapter.spawn("/repo", "model", "high")["threadId"], THREAD_ID)
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv[:6], ["fake-bridge", "new", "--cwd", "/repo", "--model=model", "--effort=high"])
+        self.assertNotIn("input", runner.call_args.kwargs)
+        self.assertEqual(runner.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_named_spawn_retries_legacy_cli_parse_error(self, runner):
+        runner.side_effect = [output({
+            "status": "error",
+            "error": "Unknown option '--name'. To specify a positional argument starting with a '-', "
+                     "place it at the end of the command after '--', as in '-- \"--name\"'",
+        }, 1), output({"status": "created", "threadId": THREAD_ID})]
+        self.assertEqual(self.adapter.spawn("/repo", "model", "high", name="标题")["threadId"], THREAD_ID)
+        first, fallback = (call.args[0] for call in runner.call_args_list)
+        self.assertEqual(first[6:8], ["--name", "标题"])
+        self.assertEqual(fallback, first[:6] + first[8:])
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_named_spawn_does_not_retry_creation_failures(self, runner):
+        unknown_name = {"status": "error", "error": "Unknown option '--name'."}
+        for failure in (
+            output({**unknown_name, "threadId": THREAD_ID}, 1),
+            output({**unknown_name, "unconfirmed": "thread/start"}, 1),
+            output({"status": "error", "error": "Unknown option '--model'."}, 1),
+            subprocess.CompletedProcess([], 1, '{"status":"created"}', json.dumps(unknown_name)),
+            subprocess.TimeoutExpired(["fake-bridge"], 1),
+        ):
+            with self.subTest(failure=failure):
+                runner.reset_mock()
+                runner.side_effect = [failure]
+                with self.assertRaises(Error):
+                    self.adapter.spawn("/repo", name="标题")
+                runner.assert_called_once()
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_named_spawn_accepts_title_starting_with_dash(self, runner):
+        runner.return_value = output({"status": "created", "threadId": THREAD_ID})
+        self.adapter.spawn("/repo", name="--example title")
+        self.assertIn("--name=--example title", runner.call_args.args[0])
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_requires_exact_confirmed_queue_receipt(self, runner):
+        for change in (
+            {"threadId": OTHER_ID},
+            {"queue_id": ""},
+            {"clientUserMessageId": None},
+            {"status": "completed"},
+            {"unconfirmed": "thread/queue/add"},
+        ):
+            with self.subTest(change=change):
+                runner.return_value = output({**self.receipt, **change})
+                with self.assertRaises(Error) as error:
+                    self.adapter.send(THREAD_ID, "prompt")
+                self.assertEqual(error.exception.code, "bridge_invalid_receipt")
+                self.assertIs(error.exception.details["unconfirmed"], True)
+
+    @patch("session_dns.adapters.codex.subprocess.run")
+    def test_failure_receipt_and_timeout_are_distinguished(self, runner):
+        receipt = {"status": "timed_out", "threadId": THREAD_ID,
+                   "unconfirmed": "thread/queue/add", "error": "Timed out"}
+        runner.return_value = output(receipt, 1)
+        with self.assertRaises(Error) as error:
+            self.adapter.send(THREAD_ID, "prompt")
+        self.assertEqual(error.exception.code, "bridge_failed")
+        self.assertIs(error.exception.details["unconfirmed"], True)
+        self.assertEqual(error.exception.details["receipt"], receipt)
+
+        runner.side_effect = subprocess.TimeoutExpired("fake-bridge", 1)
+        with self.assertRaises(Error) as error:
+            self.adapter.send(THREAD_ID, "prompt")
+        self.assertEqual(error.exception.code, "bridge_timeout")
+        self.assertIs(error.exception.details["unconfirmed"], True)
+
+        # Wrapper launch failure (exit 127, plain stderr) is definite failure, not unconfirmed.
+        runner.side_effect = None
+        runner.return_value = subprocess.CompletedProcess([], 127, "", "codex-bridge: runtime missing\n")
+        with self.assertRaises(Error) as error:
+            self.adapter.spawn("/repo")
+        self.assertEqual(error.exception.code, "bridge_unavailable")
+        self.assertIs(error.exception.details["unconfirmed"], False)
+        self.assertIn("runtime missing", error.exception.details["stderr"])
+
+    def test_other_harnesses_do_not_offer_mutation(self):
+        adapters = adapters_for(config())
+        for harness in ("agy", "kimi"):
+            adapter = adapters[harness]
+            self.assertFalse(adapter.supports_send)
+            self.assertFalse(adapter.supports_spawn)
+            with self.assertRaises(Error) as error:
+                adapter.send(THREAD_ID, "prompt")
+            self.assertEqual(error.exception.code, "unsupported_send")
+            with self.assertRaises(Error) as error:
+                adapter.spawn("/repo")
+            self.assertEqual(error.exception.code, "unsupported_spawn")
+        self.assertEqual(adapters["kimi"].probe(THREAD_ID)["state"], "unknown")
+
+
+class DshBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.sid = f"session-{THREAD_ID}"
+        self.adapter = adapters_for(config())["dsh"]
+
+    @patch("session_dns.adapters.dsh.subprocess.run")
+    def test_dsh_spawn_send_and_probe(self, runner):
+        runner.return_value = output({"status": "created", "sessionId": self.sid, "model": "deepseek-flash"})
+        created = self.adapter.spawn("/repo", model="deepseek-flash", effort="high", name="自定 标题")
+        self.assertEqual(created["threadId"], self.sid)
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv[:6], ["fake-dsh-bridge", "new", "--cwd", "/repo", "--model=deepseek-flash", "--effort=high"])
+        self.assertIn("--title=自定 标题", argv)
+        self.assertIn("--no-wait", argv)
+        self.assertEqual(argv[-2:], ["--socket", "/example/dsh.sock"])
+
+        runner.return_value = output({"status": "queued", "sessionId": self.sid, "requestId": "req-1"})
+        sent = self.adapter.send(self.sid, "hello dsh")
+        self.assertEqual(sent["queue_id"], "req-1")
+        self.assertEqual(sent["clientUserMessageId"], "req-1")
+        self.assertEqual(runner.call_args.kwargs["input"], "hello dsh")
+
+        runner.return_value = output({"sessionId": self.sid, "state": "live:running", "reason": "active turn"})
+        probe = self.adapter.probe(self.sid)
+        self.assertEqual(probe["state"], "live:running")
+        self.assertEqual(probe["source"], "dsh.bridge")
+
+        runner.return_value = subprocess.CompletedProcess([], 1, "", json.dumps({"status": "error", "error": "ENOENT"}))
+        self.assertEqual(self.adapter.probe(self.sid)["state"], "unknown")
+
+    @patch("session_dns.adapters.dsh.subprocess.run")
+    def test_dsh_launch_failure_and_invalid_receipt(self, runner):
+        runner.return_value = subprocess.CompletedProcess([], 127, "", "dsh-bridge: runtime missing\n")
+        with self.assertRaises(Error) as error:
+            self.adapter.spawn("/repo")
+        self.assertEqual(error.exception.code, "bridge_unavailable")
+        self.assertIs(error.exception.details["unconfirmed"], False)
+
+        runner.return_value = output({"status": "queued", "sessionId": f"session-{OTHER_ID}", "requestId": "req-1"})
+        with self.assertRaises(Error) as error:
+            self.adapter.send(self.sid, "hello")
+        self.assertEqual(error.exception.code, "bridge_invalid_receipt")
+        self.assertIs(error.exception.details["unconfirmed"], True)
+
+        # Post-create error carrying sessionId normalizes threadId so Service.spawn keeps reservation
+        runner.return_value = output({
+            "status": "error", "sessionId": self.sid, "remoteCode": "session/model-unavailable",
+            "error": "model unavailable",
+        }, 1)
+        with self.assertRaises(Error) as error:
+            self.adapter.spawn("/repo", model="bad")
+        self.assertEqual(error.exception.code, "bridge_failed")
+        self.assertEqual(error.exception.details["receipt"]["threadId"], self.sid)
+
+
+class CodexProbeTests(unittest.TestCase):
+    def test_paginated_probe_with_fragmented_response_and_interleaved_ping(self):
+        def handle(client, stream):
+            websocket_upgrade(client, stream)
+            init = read_request(stream)
+            self.assertEqual(init["method"], "initialize")
+            self.assertEqual(init["params"]["capabilities"], {"experimentalApi": True})
+            client.sendall(frame(1, response(init, {})))
+            self.assertEqual(read_request(stream)["method"], "initialized")
+            first = read_request(stream)
+            self.assertEqual(first["method"], "thread/loaded/list")
+            self.assertEqual(first["params"], {"limit": 100})
+            payload = response(first, {"data": [OTHER_ID], "nextCursor": "a" * 150})
+            client.sendall(frame(1, payload[:140], final=False))
+            client.sendall(frame(9, b"ping"))
+            client.sendall(frame(0, payload[140:]))
+            self.assertEqual(read_frame(stream), (10, b"ping"))
+            second = read_request(stream)
+            self.assertEqual(second["method"], "thread/loaded/list")
+            self.assertEqual(second["params"]["cursor"], "a" * 150)
+            client.sendall(frame(1, response(second, {"data": [THREAD_ID], "nextCursor": None})))
+            read = read_request(stream)
+            self.assertEqual(read["method"], "thread/read")
+            self.assertEqual(read["params"], {"threadId": THREAD_ID, "includeTurns": False})
+            client.sendall(frame(1, b'{"jsonrpc":"2.0","id":100,"method":"approval/request"}'))
+            client.sendall(frame(1, response(read, {"thread": {"id": THREAD_ID, "status": {"type": "idle"}}})))
+            self.assertEqual(read_frame(stream), (8, b"\x03\xe8"))
+
+        with unix_server(handle) as path:
+            probe = adapters_for(config(socket_path=path))["codex"].probe(THREAD_ID)
+        self.assertEqual(probe["state"], "live:idle")
+
+    def test_rejects_bad_websocket_upgrade(self):
+        with unix_server(lambda client, stream: websocket_upgrade(client, stream, valid=False)) as path:
+            probe = adapters_for(config(socket_path=path))["codex"].probe(THREAD_ID)
+        self.assertEqual(probe["state"], "unknown")
+        self.assertIn("invalid WebSocket Upgrade", probe["reason"])
+
+    def test_accepts_null_error_field_and_surfaces_rpc_message(self):
+        def handle_null_error(client, stream):
+            websocket_upgrade(client, stream)
+            init = read_request(stream)
+            client.sendall(frame(1, json.dumps({"jsonrpc": "2.0", "id": init["id"], "result": {}, "error": None}).encode()))
+            self.assertEqual(read_request(stream)["method"], "initialized")
+            listed = read_request(stream)
+            client.sendall(frame(1, response(listed, {"data": [THREAD_ID], "nextCursor": None})))
+            read = read_request(stream)
+            client.sendall(frame(1, json.dumps({
+                "jsonrpc": "2.0", "id": read["id"],
+                "result": {"thread": {"id": THREAD_ID, "status": {"type": "active", "activeFlags": []}}},
+                "error": None,
+            }).encode()))
+            self.assertEqual(read_frame(stream), (8, b"\x03\xe8"))
+
+        with unix_server(handle_null_error) as path:
+            probe = adapters_for(config(socket_path=path))["codex"].probe(THREAD_ID)
+        self.assertEqual(probe["state"], "live:running")
+
+        def handle_rpc_error(client, stream):
+            websocket_upgrade(client, stream)
+            init = read_request(stream)
+            client.sendall(frame(1, response(init, {})))
+            self.assertEqual(read_request(stream)["method"], "initialized")
+            listed = read_request(stream)
+            client.sendall(frame(1, json.dumps({
+                "jsonrpc": "2.0", "id": listed["id"],
+                "error": {"code": -32600, "message": "not ready"},
+            }).encode()))
+            self.assertEqual(read_frame(stream), (8, b"\x03\xe8"))
+
+        with unix_server(handle_rpc_error) as path:
+            probe = adapters_for(config(socket_path=path))["codex"].probe(THREAD_ID)
+        self.assertEqual(probe["state"], "unknown")
+        self.assertIn("not ready", probe["reason"])
+
+
+class AgyProbeTests(unittest.TestCase):
+    def test_uses_documented_loopback_api_and_ignores_proxy(self):
+        calls = queue.Queue()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                calls.put((self.path, self.headers, json.loads(body)))
+                payload = json.dumps({
+                    "id": THREAD_ID, "state": {"runState": "RUN_STATE_CANCELLING"},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.handle_request, daemon=True)
+            worker.start()
+            port = server.server_port
+            with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}):
+                probe = adapters_for(config(agy_address=f"127.0.0.1:{port}", agy_token="test-token"))[
+                    "agy"
+                ].probe(THREAD_ID)
+            worker.join(4)
+        self.assertEqual(probe["state"], "live:running")
+        self.assertIn("cancelling", probe["reason"])
+        path, headers, body = calls.get_nowait()
+        self.assertEqual(path, "/product.v1.ConversationService/GetConversation")
+        self.assertEqual(headers["x-antigravity-csrf-token"], "test-token")
+        self.assertEqual(headers["Connect-Protocol-Version"], "1")
+        self.assertEqual(body, {"conversationId": THREAD_ID})
+
+    @patch("session_dns.adapters.agy.http.client.HTTPConnection")
+    def test_does_not_follow_redirects_or_contact_remote_address(self, connection):
+        adapter = adapters_for(config(agy_address="example.com:80", agy_token="test-token"))["agy"]
+        self.assertEqual(adapter.probe(THREAD_ID)["state"], "unknown")
+        connection.assert_not_called()
+
+        connection.return_value.getresponse.return_value.status = 302
+        adapter = adapters_for(config(agy_address="127.0.0.1:80", agy_token="test-token"))["agy"]
+        self.assertEqual(adapter.probe(THREAD_ID)["state"], "unknown")
+        connection.assert_called_once_with("127.0.0.1", 80, timeout=3)
+        connection.return_value.request.assert_called_once()
+
+    @patch("session_dns.adapters.agy.http.client.HTTPConnection")
+    def test_localhost_falls_back_to_ipv6_loopback_and_handles_404(self, connection):
+        fail_conn = unittest.mock.MagicMock()
+        fail_conn.request.side_effect = ConnectionRefusedError()
+        ok_conn = unittest.mock.MagicMock()
+        ok_resp = ok_conn.getresponse.return_value
+        ok_resp.status = 404
+        ok_resp.read.return_value = json.dumps({"code": "not_found"}).encode()
+        connection.side_effect = [fail_conn, ok_conn]
+        adapter = adapters_for(config(agy_address="localhost:61044", agy_token="t"))["agy"]
+        probe = adapter.probe(THREAD_ID)
+        self.assertEqual(probe["state"], "offline")
+        self.assertEqual(connection.call_args_list[0].args, ("127.0.0.1", 61044))
+        self.assertEqual(connection.call_args_list[1].args, ("::1", 61044))
+
+
+if __name__ == "__main__":
+    unittest.main()

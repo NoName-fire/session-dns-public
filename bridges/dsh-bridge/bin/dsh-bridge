@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+# Both a harness skill link and the PATH entry can point to this launcher.
+script_path=$0
+hops=0
+while [ -L "$script_path" ]; do
+  hops=$((hops + 1))
+  [ "$hops" -le 40 ] || { echo 'dsh-bridge: link loop' >&2; exit 1; }
+  target=$(readlink "$script_path")
+  case "$target" in
+    /*) script_path=$target ;;
+    *) script_path=$(dirname "$script_path")/$target ;;
+  esac
+done
+base=$(CDPATH= cd -P "$(dirname "$script_path")/.." && pwd)
+
+# The builder writes a single absolute executable path, not shell code.
+node_config=$base/config/node
+if [ -e "$node_config" ] || [ -L "$node_config" ]; then
+  [ -f "$node_config" ] || { echo 'dsh-bridge: runtime is not configured' >&2; exit 127; }
+  node_path=$(cat "$node_config")
+  case "$node_path" in /*) ;; *) echo 'dsh-bridge: runtime path must be absolute' >&2; exit 127 ;; esac
+  [ -x "$node_path" ] || { echo 'dsh-bridge: configured runtime missing' >&2; exit 127; }
+else
+  node_path=$(command -v node) || { echo 'dsh-bridge: node not found in PATH' >&2; exit 127; }
+fi
+exec "$node_path" "$base/lib/entry.mjs" "$@"

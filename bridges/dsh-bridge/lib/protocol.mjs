@@ -1,0 +1,80 @@
+import {homedir} from 'node:os';
+import {isAbsolute, join} from 'node:path';
+
+const bareUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const sessionUuid = /^session-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+const genericSession = /^session-[A-Za-z0-9-]{1,120}$/;
+const requestIdPattern = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function parseSessionId(value) {
+  if (typeof value !== 'string') throw new Error('Expected a DSH session ID');
+  let raw = value.trim();
+  if (raw.startsWith('dsh:')) raw = raw.slice(4);
+  if (bareUuid.test(raw)) return 'session-' + raw.toLowerCase();
+  const matched = sessionUuid.exec(raw);
+  if (matched) return 'session-' + matched[1].toLowerCase();
+  if (genericSession.test(raw)) return raw;
+  throw new Error('Expected a DSH session ID (session-<UUID>, dsh:session-<UUID>, or UUID)');
+}
+
+export function validateRequestId(value) {
+  if (typeof value !== 'string' || !requestIdPattern.test(value)) {
+    throw new Error('Expected a valid requestId (1..128 of A-Za-z0-9._:-)');
+  }
+  return value;
+}
+
+export function defaultSocketPath(env = process.env) {
+  if (typeof env.DSH_BRIDGE_SOCKET === 'string' && env.DSH_BRIDGE_SOCKET.trim()) {
+    return env.DSH_BRIDGE_SOCKET.trim();
+  }
+  const dshHome = (typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim())
+    ? env.DSH_HOME.trim()
+    : join(homedir(), '.dsh');
+  return join(dshHome, 'dsh-bridge', 'dsh-bridge.sock');
+}
+
+export function validateSocketPath(socketPath, platform = process.platform) {
+  if (typeof socketPath !== 'string' || !isAbsolute(socketPath) || socketPath.includes('\0')) {
+    throw new Error('Expected an absolute Unix socket path');
+  }
+  const maxBytes = platform === 'darwin' ? 103 : 107;
+  if (Buffer.byteLength(socketPath, 'utf8') > maxBytes) {
+    throw new Error(`Unix socket path exceeds ${maxBytes} bytes`);
+  }
+  return socketPath;
+}
+
+export function extractAssistantText(event) {
+  const blocks = event?.data?.message?.content;
+  if (!Array.isArray(blocks)) return '';
+  const parts = [];
+  for (const block of blocks) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+      parts.push(block.text);
+    }
+  }
+  return parts.join('\n');
+}
+
+export function turnEndKind(reason) {
+  if (typeof reason === 'string' && reason) return reason;
+  if (reason && typeof reason === 'object' && typeof reason.kind === 'string' && reason.kind) {
+    return reason.kind;
+  }
+  return 'error';
+}
+
+export function turnEndMessage(reason) {
+  if (typeof reason === 'string' && reason) return reason;
+  if (reason && typeof reason === 'object') {
+    if (typeof reason.message === 'string' && reason.message) return reason.message;
+    if (typeof reason.error === 'string' && reason.error) return reason.error;
+    if (typeof reason.error?.message === 'string' && reason.error.message) return reason.error.message;
+    if (typeof reason.kind === 'string' && reason.kind) {
+      const sub = typeof reason.reason?.kind === 'string' && reason.reason.kind ? ` (${reason.reason.kind})` : '';
+      return `DSH turn ${reason.kind}${sub}`;
+    }
+  }
+  return 'DSH turn failed';
+}

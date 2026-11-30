@@ -1,0 +1,513 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+WORKSPACE = Path(__file__).resolve().parents[1]
+CALLER = "codex:10000000-0000-0000-0000-000000000000"
+SPAWNED = "20000000-0000-0000-0000-000000000000"
+OTHER = "codex:30000000-0000-0000-0000-000000000000"
+
+FAKE_VIEW = '''\
+import json, os, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+with (root / "view-calls.jsonl").open("a", encoding="utf-8") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+action, target = sys.argv[1:3]
+if action == "find":
+    result = {"candidates": [{
+        "harness": "dsh", "session": "40000000-0000-0000-0000-000000000000",
+        "cwd": str(root / "repo"), "title": "Unassigned peer", "path": str(root / "transcript.jsonl"),
+    }], "truncated": False}
+    mode = os.environ.get("SESSION_DNS_TEST_SUBAGENT")
+    include_subagents = "--include-subagents" in sys.argv
+    if mode == "legacy" and include_subagents:
+        print(json.dumps({"error": "ARGUMENT", "message": "Unknown option."}), file=sys.stderr)
+        sys.exit(2)
+    if mode == "modern":
+        candidate, = result["candidates"]
+        if include_subagents or target == "dsh:" + candidate["session"]:
+            candidate.update(is_subagent=True, parent_session="dsh:session-parent")
+        else:
+            result["candidates"] = []
+else:
+    harness, native = target.split(":", 1)
+    result = {"harness": harness, "session": native, "path": str(root / "transcript.jsonl")}
+    if action == "info":
+        result["last_time"] = datetime.now(timezone.utc).isoformat()
+    elif action == "read":
+        result["messages"] = [{"role": "assistant", "timestamp": 1795497572397, "text": "Fixture transcript\\nSecond line"}]
+    elif action == "search":
+        result["matches"] = [{"role": "assistant", "text": "Fixture search match"}]
+    else:
+        raise AssertionError(action)
+print(json.dumps(result))
+'''
+
+FAKE_BRIDGE = '''\
+import json, os, sqlite3, sys
+from pathlib import Path
+
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+action = sys.argv[1]
+log_entry = {"argv": sys.argv[1:]}
+if action == "new":
+    assert "--prompt" not in sys.argv and "--task-file" not in sys.argv, sys.argv
+    receipt = {"status": "created", "threadId": "20000000-0000-0000-0000-000000000000"}
+elif action == "send":
+    native_id = sys.argv[2]
+    assert sys.argv[3] == "-", sys.argv
+    with sqlite3.connect(os.environ["SESSION_DNS_DB"]) as db:
+        pending, = db.execute(
+            "SELECT to_member_id FROM dispatches WHERE target_native_id=? AND delivery_status='pending'",
+            (native_id,),
+        )
+        if pending[0] is not None:
+            assert db.execute(
+                "SELECT 1 FROM members WHERE id=? AND native_id=? AND archived_at IS NULL",
+                (pending[0], native_id),
+            ).fetchone()
+    log_entry["text"] = sys.stdin.read()
+    receipt = {"status": "queued", "threadId": native_id, "queue_id": "queue-1",
+               "clientUserMessageId": "message-1"}
+else:
+    raise AssertionError(action)
+with (root / "bridge-calls.jsonl").open("a", encoding="utf-8") as log:
+    print(json.dumps(log_entry), file=log)
+print(json.dumps(receipt))
+'''
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        parent = Path(os.environ.get("TMPDIR") or WORKSPACE / "tmp")
+        if not parent.is_dir() and (WORKSPACE / ".tmp").is_dir():
+            parent = WORKSPACE / ".tmp"
+        parent.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix="cli-", dir=parent)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.registry = self.root / "state" / "registry.sqlite3"
+        self.scope = self.root / "repo"
+        self.scope.mkdir()
+        self.other_scope = self.root / "other"
+        self.other_scope.mkdir()
+        (self.root / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+        self.env = os.environ.copy()
+        for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+                     "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):
+            self.env.pop(name, None)
+        self.env.update({
+            "HOME": str(self.root),
+            # The scratch directory can be inside an unrelated Git checkout.
+            "GIT_CEILING_DIRECTORIES": str(self.root),
+            "CODEX_HOME": str(self.root / "codex-home"),
+            "CODEX_THREAD_ID": CALLER.split(":", 1)[1],
+            "SESSION_DNS_HOST": "fixture-host",
+            "SESSION_DNS_DB": str(self.registry),
+            "SESSION_DNS_CODEX_SOCKET": str(self.root / "absent.sock"),
+            "SESSION_DNS_DSH_SOCKET": str(self.root / "absent-dsh.sock"),
+            "SESSION_DNS_SESSION_VIEW": self.executable("fake-view", FAKE_VIEW),
+            "SESSION_DNS_CODEX_BRIDGE": self.executable("fake-bridge", FAKE_BRIDGE),
+            "SESSION_DNS_TEST_ROOT": str(self.root),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.root)),
+        })
+
+    def executable(self, name, source):
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        path.chmod(0o700)
+        return str(path)
+
+    def cli(self, *args, stdin=None, expected=0):
+        result = subprocess.run(
+            [sys.executable, str(WORKSPACE / "bin/session-dns"), *map(str, args)],
+            cwd=self.scope, env=self.env, input=stdin, encoding="utf-8", capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
+        return result
+
+    def result(self, *args, stdin=None, expected=0):
+        result = self.cli(*args, "--json", stdin=stdin, expected=expected)
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def create_room_and_join(self):
+        self.result("group", "create", "room", "--scope", self.scope)
+        return self.result("join", "room/lead", "--role", "Coordinator")
+
+    def read_log(self, name):
+        return [json.loads(line) for line in (self.root / name).read_text(encoding="utf-8").splitlines()]
+
+    def test_help_and_invalid_arguments_leave_registry_absent(self):
+        self.assertIn("spawn-cancel", self.cli("--help").stdout)
+        self.assertIn("--scope", self.cli("group", "create", "--help").stdout)
+        self.assertIn("usage:", self.cli("send", "room/lead", expected=2).stderr)
+        bad = self.result("check-scope", expected=2)
+        self.assertEqual(bad["error"]["code"], "usage_error")
+        missing_file = self.result("send", "room/lead", "--task-file", self.root / "missing", expected=1)
+        self.assertEqual(missing_file["error"]["code"], "input_error")
+        self.assertFalse(self.registry.parent.exists())
+
+    def test_common_options_and_readonly_suggest(self):
+        suggestion = self.result("suggest", "room")
+        self.assertEqual(suggestion["sessions"][0]["title"], "Unassigned peer")
+        self.assertTrue(suggestion["discovery_complete"])
+        self.assertEqual(suggestion["warnings"], [])
+        self.assertEqual(self.result("group", "list")["groups"], [])
+        self.assertEqual(self.result("dispatches")["dispatches"], [])
+        self.assertEqual(self.result("check-scope", "--path", self.scope)["verdict"], "unregistered_self")
+        self.assertIn("[unregistered]", self.cli("resolve", OTHER).stdout)
+        self.assertFalse(self.registry.parent.exists())
+        alternate_db = self.root / "alternate" / "registry.sqlite3"
+        record = self.cli("--json", "group", "--host", "alternate", "create", "room",
+                          "--scope", self.scope, "--db", alternate_db)
+        self.assertEqual(json.loads(record.stdout)["host"], "alternate")
+        self.assertTrue(alternate_db.exists())
+        self.assertFalse(self.registry.exists())
+
+        self.env["DSH_SESSION_ID"] = "session-ambiguous"
+        ambiguous = self.result("join", "room/lead", "--db", alternate_db, "--host", "alternate", expected=1)
+        self.assertEqual(ambiguous["error"]["code"], "ambiguous_self")
+        joined = self.result("join", "room/lead", "--db", alternate_db, "--host", "alternate", "--self", CALLER)
+        self.assertEqual(joined["host"], "alternate")
+
+    def test_suggest_dependency_warnings_and_empty_results(self):
+        self.env["SESSION_DNS_SESSION_VIEW"] = str(self.root / "absent")
+        result = self.result("suggest", "room")
+        self.assertFalse(result["discovery_complete"])
+        self.assertEqual(result["sessions"], [])
+        warning, = result["warnings"]
+        self.assertEqual(set(warning), {"source", "stage", "code", "message"})
+        self.assertEqual((warning["source"], warning["stage"], warning["code"]),
+                         ("session-view", "query", "session_view_unavailable"))
+        report = self.cli("suggest", "room").stdout
+        self.assertIn("incomplete session discovery", report)
+        self.assertNotIn("No matching", report)
+        self.assertFalse(self.registry.parent.exists())
+
+        self.create_room_and_join()
+        for source, code in [
+            ('print("bad output")', "session_view_invalid_output"),
+            ('import sys\nprint(\'{"error":"OTHER","message":"private token"}\', file=sys.stderr)\nsys.exit(1)',
+             "session_view_failed"),
+            ('import time\ntime.sleep(30)', "session_view_timeout"),
+        ]:
+            with self.subTest(code=code):
+                self.env["SESSION_DNS_SESSION_VIEW"] = self.executable("bad-view", source)
+                result = self.result("suggest", "room", "--timeout", "0.3" if code == "session_view_timeout" else "5")
+                self.assertEqual([g["name"] for g in result["groups"]], ["room"])
+                self.assertEqual(result["warnings"][0]["code"], code)
+                self.assertNotIn("private token", json.dumps(result))
+        self.env["SESSION_DNS_SESSION_VIEW"] = self.executable("empty-view", 'print(\'{"candidates":[]}\')')
+        empty_db = self.root / "empty"
+        self.assertIn("No matching", self.cli("suggest", "room", "--db", empty_db).stdout)
+
+    def test_suggest_subagents_follow_discovery_and_exact_lookup(self):
+        self.env["SESSION_DNS_TEST_SUBAGENT"] = "modern"
+        target = "dsh:40000000-0000-0000-0000-000000000000"
+        self.assertEqual(self.result("suggest", "room")["sessions"], [])
+
+        explicit = self.result("suggest", "room", "--cwd", self.scope, "--include-subagents")
+        exact = self.result("suggest", target)
+        derived = self.result("suggest", "--cwd", self.scope, "--include-subagents")
+        for result in (explicit, exact, derived):
+            self.assertTrue(result["discovery_complete"])
+            candidate, = result["sessions"]
+            self.assertIs(candidate["is_subagent"], True)
+            self.assertEqual(candidate["parent_session"], "dsh:session-parent")
+        self.assertIn("[subagent] | Unassigned peer", self.cli("suggest", target).stdout)
+        self.create_room_and_join()
+        joined = self.result("join", "room/helper", target)
+        member, = self.result("status", target)["members"]
+        self.assertEqual(member["native_id"], joined["native_id"])
+        self.assertIn("Fixture transcript", self.cli("read", target).stdout)
+
+        plain, combined, by_id, by_dir, by_name, *_ = self.read_log("view-calls.jsonl")
+        self.assertNotIn("--include-subagents", plain)
+        self.assertEqual(combined[:5], ["find", "room", "--include-subagents", "--cwd", str(self.scope)])
+        self.assertNotIn("--include-subagents", by_id)
+        self.assertEqual(by_dir[:4], ["find", "--include-subagents", "--cwd", str(self.scope)])
+        self.assertEqual(by_name[:3], ["find", self.scope.name, "--include-subagents"])
+        for call in self.read_log("view-calls.jsonl"):
+            if call[0] != "find":
+                self.assertNotIn("--include-subagents", call)
+
+    def test_suggest_legacy_subagent_option_returns_partial_discovery(self):
+        self.env["SESSION_DNS_TEST_SUBAGENT"] = "legacy"
+        result = self.result("suggest", "room", "--cwd", self.scope, "--include-subagents")
+
+        candidate, = result["sessions"]
+        self.assertEqual(candidate["title"], "Unassigned peer")
+        self.assertNotIn("is_subagent", candidate)
+        self.assertFalse(result["discovery_complete"])
+        warning, = result["warnings"]
+        self.assertEqual((warning["stage"], warning["code"]), ("query_cwd", "include_subagents_unsupported"))
+        flagged, fallback = self.read_log("view-calls.jsonl")
+        self.assertEqual([arg for arg in flagged if arg != "--include-subagents"], fallback)
+        self.assertIn("--cwd", fallback)
+
+    def test_suggest_bad_inputs_and_registry_failure_are_errors(self):
+        for value in ("0", "-1", "inf", "nan", "bad", "1e8"):
+            with self.subTest(value=value):
+                self.assertEqual(self.result("suggest", "--timeout", value, expected=2)["error"]["code"], "usage_error")
+        for query in ("", "   "):
+            self.assertIn("error", self.result("suggest", query, expected=1))
+        self.assertIn("error", self.result("suggest", "--cwd", "", expected=1))
+        self.assertEqual(self.result("suggest", "--cwd", "/bad" + chr(0xdcff), expected=1)["error"]["code"],
+                         "invalid_path")
+        self.env["SESSION_DNS_SESSION_VIEW"] = str(self.root / "absent")
+        for query in ("codex:", "dsh:session-", "conversation://?empty", "codex://threads/"):
+            self.assertEqual(self.result("suggest", query, expected=1)["error"]["code"], "invalid_argument")
+        self.registry.parent.mkdir()
+        self.registry.write_text("not a registry")
+        self.assertEqual(self.result("suggest", expected=1)["error"]["code"], "registry_error")
+
+    def test_suggest_invalid_candidate_cwd_only_discards_its_page(self):
+        self.create_room_and_join()
+        loop = self.scope / "loop"
+        loop.symlink_to(loop)
+        script = '''
+import json, os, sys
+from pathlib import Path
+scope = Path(os.environ["SESSION_DNS_TEST_ROOT"]) / "repo"
+stage = "cwd" if "--cwd" in sys.argv else "query"
+case = os.environ["SESSION_DNS_TEST_BAD_CWD"]
+cwd = str(scope)
+if case == "loop" and stage == "cwd":
+    cwd = str(scope / "loop")
+if case == "surrogate" and stage == "query":
+    cwd = "/" + chr(0xdcff)
+print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd, "path":"/p"}]}))
+'''
+        self.env["SESSION_DNS_SESSION_VIEW"] = self.executable("invalid-cwd-view", script)
+        for case, bad, good in [("loop", "cwd", "query"), ("surrogate", "query", "cwd")]:
+            self.env["SESSION_DNS_TEST_BAD_CWD"] = case
+            with self.subTest(case=case):
+                result = self.result("suggest", "--cwd", self.scope)
+                self.assertFalse(result["discovery_complete"])
+                self.assertEqual([g["name"] for g in result["groups"]], ["room"])
+                self.assertEqual([s["session"] for s in result["sessions"]], [good])
+                self.assertEqual(result["sessions"][0]["matched_groups"], ["room"])
+                self.assertEqual([(w["stage"], w["code"]) for w in result["warnings"]],
+                                 [(bad, "session_view_invalid_output")])
+        self.assertEqual(self.result("suggest", "--cwd", loop, expected=1)["error"]["code"], "invalid_path")
+
+    def test_registry_scope_and_transcript_cards(self):
+        member = self.create_room_and_join()
+        self.assertEqual(member["native_id"], CALLER.split(":", 1)[1])
+        self.result("group", "create", "other", "--scope", self.other_scope)
+        self.result("group", "update", "other", "--description", "Other repository")
+        self.result("join", "other/peer", OTHER, "--role", "Reviewer")
+        self.result("join", "room/qa", "dsh:40000000-0000-0000-0000-000000000000", "--note", "Ready")
+        self.assertIn("room/lead", self.cli("resolve", "lead").stdout)
+        self.assertIn("Prepare next milestone", self.cli("checkin", "Ready", "--handoff",
+                                                          "Prepare next milestone").stdout)
+        card = self.cli("whoami").stdout
+        self.assertIn("room/lead", card)
+        self.assertIn("qa | dsh", card)
+        self.assertIn(f"other -> {self.other_scope}", card)
+        self.assertIn("Prepare next milestone", self.cli("status", "--live").stdout)
+
+        result = self.result("check-scope", "--path", self.scope / "a", self.scope / "b")
+        self.assertEqual(result["verdict"], "match")
+        wrong_room = self.cli("check-scope", "--path", self.other_scope / "index").stdout
+        self.assertIn("outside_scope_known_group", wrong_room)
+        self.assertIn("other [other group]", wrong_room)
+        self.assertIn("peer | codex | Reviewer", wrong_room)
+
+        read_out = self.cli("read", "lead", "--last", "2").stdout
+        self.assertIn("Fixture transcript\nSecond line", read_out)
+        self.assertIn("assistant 2026-11-24T05:19:32Z", read_out)
+        self.assertIn("Fixture search match", self.cli("search", "@room", "Fixture").stdout)
+        calls = self.read_log("view-calls.jsonl")
+        read = next(call for call in calls if call[:2] == ["read", CALLER] and
+                    call[call.index("--last") + 1] == "2")
+        self.assertEqual(read[read.index("--scope") + 1], CALLER)
+        self.assertEqual(sum(call[0] == "search" for call in calls), 2)
+
+        self.assertIn("room/qa | retired", self.cli("leave", "qa").stdout)
+        self.result("group", "archive", "other")
+        self.assertEqual([g["name"] for g in self.result("group", "list")["groups"]], ["room"])
+        self.assertIn("other [archived]", self.cli("group", "list", "--archived").stdout)
+
+    def test_bridge_pins_route_after_caller_process_dies(self):
+        self.create_room_and_join()
+        self.result("join", "room/helper", OTHER)
+        self.result("group", "create", "next", "--scope", self.other_scope)
+        self.env["SESSION_DNS_CODEX_BRIDGE"] = self.executable("orphan-bridge", """
+import os, time
+from pathlib import Path
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+(root / "ready").touch()
+deadline = time.monotonic() + 6
+while time.monotonic() < deadline and not (root / "finish").exists():
+    time.sleep(0.01)
+(root / "finished").touch()
+""")
+        def await_file(name):
+            deadline = time.monotonic() + 5
+            while not (self.root / name).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / name).exists(), name)
+
+        process = subprocess.Popen(
+            [sys.executable, str(WORKSPACE / "bin/session-dns"), "send", "helper", "fixture",
+             "--idempotency-key", "interrupted"], cwd=self.scope, env=self.env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            await_file("ready")
+            process.kill()
+            process.wait(timeout=5)
+            refusal = self.result("join", "next/helper", OTHER, "--move", expected=1)
+            self.assertEqual(refusal["error"]["code"], "routing_busy")
+            replay = self.result("send", "helper", "fixture", "--idempotency-key", "interrupted", expected=1)
+            self.assertEqual(replay["error"]["details"]["dispatch"]["delivery_status"], "pending")
+        finally:
+            (self.root / "finish").touch()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            await_file("finished")
+        # The helper writes its marker just before exiting and closing inherited descriptors.
+        for _ in range(20):
+            result = subprocess.run([sys.executable, str(WORKSPACE / "bin/session-dns"), "join",
+                                     "next/helper", OTHER, "--move", "--json"], cwd=self.scope, env=self.env,
+                                    capture_output=True, timeout=5)
+            if result.returncode == 0:
+                break
+            self.assertEqual(json.loads(result.stdout)["error"]["code"], "routing_busy")
+            time.sleep(0.01)
+        self.assertEqual(result.returncode, 0)
+
+    def test_fake_spawn_task_and_guarded_delivery(self):
+        self.create_room_and_join()
+        task = self.root / "task file.txt"
+        task.write_text("Initial fixture task\nSecond line\n", encoding="utf-8")
+        spawned = self.result("spawn", "room/worker", "--role", "实现与审阅", "--task-file", task)
+        self.assertEqual(spawned["member"]["native_id"], SPAWNED)
+        self.assertEqual(spawned["dispatch"]["delivery_status"], "queued")
+        bridge = self.read_log("bridge-calls.jsonl")
+        self.assertEqual([call["argv"][0] for call in bridge], ["new", "send"])
+        self.assertEqual(bridge[0]["argv"][3:5], ["--name", "room/worker · 实现与审阅"])
+        self.assertIn("room/worker", bridge[1]["text"])
+        self.assertIn("Initial fixture task\nSecond line\n", bridge[1]["text"])
+
+        receipt = self.result("send", "worker", "-", "--idempotency-key", "fixture-key",
+                              stdin="Via stdin\nSecond line\n")
+        self.assertEqual(receipt["delivery_status"], "queued")
+        original_count = len(self.read_log("bridge-calls.jsonl"))
+        duplicate = self.result("send", "worker", "Via stdin\nSecond line\n", "--idempotency-key", "fixture-key")
+        self.assertEqual(duplicate["dispatch_id"], receipt["dispatch_id"])
+        self.assertTrue(duplicate["deduplicated"])
+        self.assertEqual(len(self.read_log("bridge-calls.jsonl")), original_count)
+
+        self.result("group", "create", "other", "--scope", self.other_scope)
+        self.result("join", "other/peer", OTHER)
+        refusal = self.result("send", "other/peer", "Cross-room fixture", expected=1)
+        self.assertIn("cross_group", refusal["error"]["code"])
+        self.assertEqual(len(self.read_log("bridge-calls.jsonl")), original_count)
+        self.result("send", "other/peer", "--task-file", task, "--cross-group")
+        final = self.read_log("bridge-calls.jsonl")
+        self.assertEqual(final[-1]["text"], task.read_text(encoding="utf-8"))
+        self.assertEqual(len(self.result("dispatches")["dispatches"]), 3)
+        self.assertEqual(len(self.result("dispatches", "--limit", "1")["dispatches"]), 1)
+
+    def test_spawn_custom_name_overrides_role_title(self):
+        self.create_room_and_join()
+        spawned = self.result("spawn", "room/worker", "--role", "Reviewer", "--name", "自定 标题")
+        self.assertEqual(spawned["member"]["role"], "Reviewer")
+        calls = self.read_log("bridge-calls.jsonl")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"][3:5], ["--name", "自定 标题"])
+
+    def test_cli_wait_and_spawn_send_wait_flags(self):
+        self.create_room_and_join()
+        self.assertEqual(self.result("spawn", "room/bad", "--wait", expected=2)["error"]["code"], "usage_error")
+        self.assertEqual(self.result("wait", "room/lead", "--timeout", "0", expected=2)["error"]["code"], "usage_error")
+        self.assertEqual(self.result("wait", "room/lead", "--interval", "-1", expected=2)["error"]["code"], "usage_error")
+        self.assertEqual(self.result("wait", "room/lead", "--all", "--any", expected=2)["error"]["code"], "usage_error")
+
+        fake_dsh = '''\
+import json, os, sys
+from pathlib import Path
+
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+action = sys.argv[1]
+if action == "new":
+    assert not any(arg.startswith("--title") for arg in sys.argv)
+    print(json.dumps({"status": "created", "sessionId": "session-50000000-0000-0000-0000-000000000000"}))
+elif action == "send":
+    sid = sys.argv[2]
+    _ = sys.stdin.read()
+    print(json.dumps({"status": "queued", "sessionId": sid, "requestId": "req-1"}))
+elif action == "status":
+    sid = sys.argv[2]
+    counter_path = root / "dsh-status-count"
+    count = int(counter_path.read_text()) if counter_path.exists() else 0
+    count += 1
+    counter_path.write_text(str(count))
+    mode = (root / "dsh-status-mode").read_text().strip() if (root / "dsh-status-mode").exists() else "finish"
+    state = "live:running" if (mode == "busy" or count == 1) else "live:idle"
+    print(json.dumps({"sessionId": sid, "state": state, "reason": f"tick {count}"}))
+else:
+    raise AssertionError(action)
+'''
+        self.env["SESSION_DNS_DSH_BRIDGE"] = self.executable("fake-dsh", fake_dsh)
+
+        # spawn --harness dsh --wait succeeds once status transitions from live:running to live:idle.
+        spawned = self.result(
+            "spawn", "room/dsh-worker", "--harness", "dsh", "--prompt", "run check",
+            "--wait", "--timeout", "5", "--interval", "0.02",
+        )
+        self.assertEqual(spawned["dispatch"]["delivery_status"], "queued")
+        self.assertFalse(spawned["wait"]["timed_out"])
+        self.assertEqual(spawned["wait"]["settled"], ["room/dsh-worker"])
+
+        # Standalone wait @room skips caller self and formats human-readable output cleanly.
+        (self.root / "dsh-status-count").unlink()
+        wait_text = self.cli("wait", "@room", "--timeout", "5", "--interval", "0.02").stdout
+        self.assertIn("wait: settled", wait_text)
+        self.assertIn("room/dsh-worker", wait_text)
+
+        # Timeout returns exit code 1 with timed_out=true.
+        (self.root / "dsh-status-mode").write_text("busy", encoding="utf-8")
+        timed = self.result("wait", "room/dsh-worker", "--timeout", "0.05", "--interval", "0.01", expected=1)
+        self.assertTrue(timed["timed_out"])
+        self.assertEqual(timed["pending"], ["room/dsh-worker"])
+
+        (self.root / "dsh-status-mode").unlink()
+        (self.root / "dsh-status-count").unlink()
+        direct = self.result("send", "dsh:unregistered", "--task", "run direct",
+                             "--idempotency-key", "direct", "--wait", "--timeout", "5", "--interval", "0.02")
+        self.assertIsNone(direct["to_member_id"])
+        self.assertEqual(direct["wait"]["settled"], ["dsh:session-unregistered"])
+        target = self.result("wait", "dsh:session-unregistered", "--interval", "0.02")
+        self.assertEqual(target["settled"], direct["wait"]["settled"])
+        self.assertIsNone(self.result("status", "dsh:unregistered", "--live")["members"][0]["id"])
+        self.assertEqual(self.result("read", "dsh:unregistered")["session"], "session-unregistered")
+
+    def test_cli_send_codex_uri_task_file_and_task_are_equivalent(self):
+        task_file = self.root / "task.txt"
+        task_file.write_text("direct task", encoding="utf-8")
+        uri = "codex://threads/30000000-0000-0000-0000-000000000000"
+        first = self.result("send", uri, "--task-file", str(task_file), "--idempotency-key", "direct")
+        self.assertEqual(first["target_native_id"], OTHER.removeprefix("codex:"))
+        self.assertIsNone(first["to_member_id"])
+        duplicate = self.result("send", OTHER, "--task", "direct task", "--idempotency-key", "direct")
+        self.assertTrue(duplicate["deduplicated"])
+        self.assertEqual(duplicate["dispatch_id"], first["dispatch_id"])
+        self.assertEqual(len((self.root / "bridge-calls.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(self.result("send", uri, "text", "--task", "duplicate", expected=2)["error"]["code"],
+                         "usage_error")

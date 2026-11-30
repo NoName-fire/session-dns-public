@@ -1,0 +1,375 @@
+"""SQLite persistence for the local session registry."""
+
+import fcntl
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .models import Error
+
+
+SCHEMA_VERSION = 2
+NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+
+_DISPATCHES = f"""
+    CREATE TABLE dispatches (
+        dispatch_id TEXT NOT NULL PRIMARY KEY,
+        idempotency_key TEXT NOT NULL,
+        host TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        from_member_id INTEGER,
+        to_member_id INTEGER,
+        delivery_status TEXT NOT NULL,
+        queue_id TEXT,
+        turn_id TEXT,
+        client_user_message_id TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL DEFAULT ({NOW}),
+        updated_at TEXT NOT NULL DEFAULT ({NOW}),
+        target_harness TEXT NOT NULL,
+        target_native_id TEXT NOT NULL,
+        UNIQUE (host, idempotency_key),
+        FOREIGN KEY (from_member_id, host) REFERENCES members (id, host),
+        FOREIGN KEY (to_member_id, host) REFERENCES members (id, host)
+    )
+"""
+_DISPATCHES_INDEX = "CREATE INDEX dispatches_host_created ON dispatches (host, created_at)"
+
+SCHEMA = (
+    f"""
+    CREATE TABLE groups (
+        id INTEGER PRIMARY KEY,
+        host TEXT NOT NULL,
+        name TEXT NOT NULL,
+        scopes TEXT NOT NULL DEFAULT '[]',
+        description TEXT,
+        created_at TEXT NOT NULL DEFAULT ({NOW}),
+        updated_at TEXT NOT NULL DEFAULT ({NOW}),
+        archived_at TEXT,
+        UNIQUE (id, host)
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX groups_active_name
+    ON groups (host, name) WHERE archived_at IS NULL
+    """,
+    f"""
+    CREATE TABLE members (
+        id INTEGER PRIMARY KEY,
+        group_id INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        role TEXT,
+        model TEXT,
+        scopes TEXT NOT NULL DEFAULT '[]',
+        status_note TEXT,
+        handoff_note TEXT,
+        checked_at TEXT,
+        created_at TEXT NOT NULL DEFAULT ({NOW}),
+        updated_at TEXT NOT NULL DEFAULT ({NOW}),
+        archived_at TEXT,
+        FOREIGN KEY (group_id, host) REFERENCES groups (id, host),
+        UNIQUE (id, host)
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX members_active_alias
+    ON members (group_id, alias) WHERE archived_at IS NULL
+    """,
+    """
+    CREATE UNIQUE INDEX members_active_native
+    ON members (host, harness, native_id) WHERE archived_at IS NULL
+    """,
+    f"""
+    CREATE TABLE checkins (
+        id INTEGER PRIMARY KEY,
+        member_id INTEGER NOT NULL REFERENCES members (id),
+        status_note TEXT NOT NULL,
+        handoff_note TEXT,
+        created_at TEXT NOT NULL DEFAULT ({NOW})
+    )
+    """,
+    "CREATE INDEX checkins_member ON checkins (member_id, id)",
+    _DISPATCHES,
+    _DISPATCHES_INDEX,
+    """
+    CREATE TABLE metadata_cache (
+        path TEXT NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        member_id INTEGER NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+        data TEXT NOT NULL,
+        PRIMARY KEY (path, mtime_ns, size, member_id)
+    )
+    """,
+    f"""
+    CREATE TABLE spawn_reservations (
+        group_id INTEGER NOT NULL REFERENCES groups (id) ON DELETE CASCADE,
+        alias TEXT NOT NULL,
+        token TEXT NOT NULL PRIMARY KEY,
+        created_at TEXT NOT NULL DEFAULT ({NOW}),
+        UNIQUE (group_id, alias)
+    )
+    """,
+)
+
+ACTIVE_MEMBER = """
+    SELECT m.*, g.name AS group_name
+    FROM members AS m JOIN groups AS g ON g.id = m.group_id
+    WHERE m.host = ? AND m.archived_at IS NULL AND g.archived_at IS NULL
+"""
+
+
+@contextmanager
+def _open_close_lock(path, mode):
+    # Coordinate database opens and closes, when SQLite can create or unlink
+    # WAL sidecars. Lock the directory so read-only calls need no lock file.
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _connect(path, *, uri=False):
+    db = sqlite3.connect(path, isolation_level=None, timeout=5, uri=uri)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA busy_timeout=5000")
+    return db
+
+
+def _as_record(row):
+    record = dict(row)
+    record["scopes"] = json.loads(record["scopes"])
+    return record
+
+
+class Store:
+    def __init__(self, path, host, readonly=False):
+        self.path = Path(path).expanduser().resolve()
+        self.host = host
+        self.readonly = readonly
+        if readonly:
+            self.db = self._open_readonly()
+        else:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with _open_close_lock(self.path, fcntl.LOCK_EX):
+                # SQLite derives sidecar permissions from the main database file.
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
+                self.db = _connect(self.path)
+                try:
+                    self._migrate()
+                except BaseException:
+                    self.db.close()
+                    raise
+
+    def _open_readonly(self):
+        if self.path.parent.is_dir():
+            with _open_close_lock(self.path, fcntl.LOCK_SH):
+                if self.path.exists():
+                    return self._read_existing()
+        db = _connect(":memory:")
+        for statement in SCHEMA:
+            db.execute(statement)
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        db.execute("PRAGMA query_only=ON")
+        return db
+
+    def _read_existing(self):
+        uri = self.path.as_uri() + "?mode=ro"
+        wal = Path(str(self.path) + "-wal")
+        shm = Path(str(self.path) + "-shm")
+        wal_exists = wal.exists()
+        shm_exists = shm.exists()
+        if (wal_exists and not shm_exists and wal.stat().st_size) or (shm_exists and not wal_exists):
+            raise Error(
+                "registry_recovery_required",
+                "Registry WAL/SHM sidecars are incomplete. Open the registry "
+                "with a write-capable command to recover it before using read-only discovery.",
+            )
+        live_wal = wal_exists and shm_exists
+        if not live_wal:
+            # A closed, cleanly checkpointed WAL database can be read without creating sidecars.
+            # Never use immutable mode while active WAL/SHM sidecars exist.
+            uri += "&immutable=1"
+        db = _connect(uri, uri=True)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (1, SCHEMA_VERSION):
+                self._schema_error(version)
+            if not live_wal:
+                # Keep a stable snapshot after releasing the directory lock,
+                # which lets other Store instances start writing again.
+                return self._snapshot(db)
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _snapshot(self, source):
+        snapshot = _connect(":memory:")
+        try:
+            source.backup(snapshot)
+            snapshot.execute("PRAGMA query_only=ON")
+        except BaseException:
+            snapshot.close()
+            raise
+        finally:
+            source.close()
+        return snapshot
+
+    def _schema_error(self, version):
+        raise Error(
+            "unsupported_schema",
+            f"Registry schema version {version} is unsupported",
+            version=version,
+        )
+
+    def _migrate(self):
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1, SCHEMA_VERSION):
+            self._schema_error(version)
+        mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if mode != "wal":
+            raise Error("wal_unavailable", f"Could not enable SQLite WAL mode ({mode})")
+        if version == SCHEMA_VERSION:
+            return
+        with self.write() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                for statement in SCHEMA:
+                    db.execute(statement)
+            elif version == 1:
+                db.execute("ALTER TABLE dispatches RENAME TO dispatches_v1")
+                db.execute(_DISPATCHES)
+                # Preserve every receipt, including ordering, the original idempotency hash,
+                # and references to members that have since been archived.
+                db.execute("""
+                    INSERT INTO dispatches (
+                        rowid, dispatch_id, idempotency_key, host, payload_hash, from_member_id,
+                        to_member_id, delivery_status, queue_id, turn_id, client_user_message_id,
+                        error, created_at, updated_at, target_harness, target_native_id
+                    )
+                    SELECT d.rowid, d.dispatch_id, d.idempotency_key, d.host, d.payload_hash,
+                        d.from_member_id, d.to_member_id, d.delivery_status, d.queue_id, d.turn_id,
+                        d.client_user_message_id, d.error, d.created_at, d.updated_at, m.harness, m.native_id
+                    FROM dispatches_v1 d
+                    LEFT JOIN members m ON m.id = d.to_member_id AND m.host = d.host
+                """)
+                db.execute("DROP TABLE dispatches_v1")
+                db.execute(_DISPATCHES_INDEX)
+            elif version != SCHEMA_VERSION:
+                self._schema_error(version)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    @contextmanager
+    def snapshot(self):
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.db.rollback()
+
+    @contextmanager
+    def write(self):
+        if self.readonly:
+            raise Error("readonly", "Registry was opened read-only")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    @contextmanager
+    def routing(self, *, membership=False, wait=True, timeout=None):
+        """Pin registered routes across bridge I/O without holding a SQLite writer lock."""
+        if self.readonly:
+            raise Error("readonly", "Registry was opened read-only")
+        lock_path = str(self.path) + ".routing-lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            mode = fcntl.LOCK_EX if membership else fcntl.LOCK_SH
+            if not wait:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise Error("routing_busy", "A delivery or membership update is in progress. Retry the edit.") from exc
+            elif timeout is not None:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise Error("routing_busy", "Timed out waiting for active deliveries to finish.") from exc
+                        time.sleep(0.02)
+            else:
+                fcntl.flock(fd, mode)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def close(self):
+        if self.readonly:
+            self.db.close()
+        else:
+            with _open_close_lock(self.path, fcntl.LOCK_EX):
+                self.db.close()
+
+    def group(self, name, archived=False):
+        sql = "SELECT * FROM groups WHERE host = ? AND name = ?"
+        if not archived:
+            sql += " AND archived_at IS NULL"
+        sql += " ORDER BY archived_at IS NOT NULL, id DESC LIMIT 1"
+        row = self.db.execute(sql, (self.host, name)).fetchone()
+        if row is None:
+            raise Error("group_not_found", f"Group {name!r} was not found", group=name)
+        return _as_record(row)
+
+    def groups(self, archived=False):
+        sql = "SELECT * FROM groups WHERE host = ?"
+        if not archived:
+            sql += " AND archived_at IS NULL"
+        sql += " ORDER BY name, archived_at IS NOT NULL, id DESC"
+        return [_as_record(row) for row in self.db.execute(sql, (self.host,))]
+
+    def member_by_native(self, harness, native_id):
+        row = self.db.execute(
+            ACTIVE_MEMBER + " AND m.harness = ? AND m.native_id = ?",
+            (self.host, harness, native_id),
+        ).fetchone()
+        return _as_record(row) if row else None
+
+    def member_by_alias(self, group_id, alias):
+        row = self.db.execute(
+            ACTIVE_MEMBER + " AND m.group_id = ? AND m.alias = ?",
+            (self.host, group_id, alias),
+        ).fetchone()
+        return _as_record(row) if row else None
+
+    def members(self, group_id):
+        rows = self.db.execute(
+            ACTIVE_MEMBER + " AND m.group_id = ? ORDER BY m.alias",
+            (self.host, group_id),
+        )
+        return [_as_record(row) for row in rows]

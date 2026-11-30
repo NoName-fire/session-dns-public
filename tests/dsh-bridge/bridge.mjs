@@ -1,0 +1,512 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import {join} from 'node:path';
+import {spawn} from 'node:child_process';
+import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {BridgeError, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
+import {parseSessionId, validateRequestId} from '../../bridges/dsh-bridge/lib/protocol.mjs';
+import {bindSocket, createBridgeServer} from '../../bridges/dsh-bridge/plugin/index.mjs';
+
+const SID_A = 'session-10000000-0000-4000-8000-00000000000a';
+const SID_B = 'session-20000000-0000-4000-8000-00000000000b';
+const ENTRY = fileURLToPath(new URL('../../bridges/dsh-bridge/lib/entry.mjs', import.meta.url));
+
+function createFakeHost(options = {}) {
+  const agents = new Map();
+  const listeners = new Map();
+  const calls = {create: [], selectModel: [], rename: [], prompt: []};
+  const workspaces = options.workspaces ?? [];
+  const archivedSessionIds = options.archivedSessionIds ?? [];
+  const knownSessions = new Set(options.knownSessions ?? []);
+  const defaultSelection = options.defaultSelection ?? {
+    provider: 'deepseek-official',
+    model: 'deepseek-flash',
+    reasoningEffort: 'high',
+  };
+
+  function emit(eventName, ...args) {
+    for (const fn of [...(listeners.get(eventName) ?? [])]) fn(...args);
+  }
+
+  function addAgent(id, {status = 'idle', cwd = '/tmp', origin = 'user', events = []} = {}) {
+    const record = {
+      id,
+      status,
+      session: {
+        id,
+        header: {id, cwd, origin},
+        events: [...events],
+        snapshotEvents() { return [...this.events]; },
+      },
+    };
+    agents.set(id, record);
+    knownSessions.add(id);
+    return record;
+  }
+
+  function pushSessionEvent(sessionId, event) {
+    const agent = agents.get(sessionId);
+    if (agent) agent.session.events.push(event);
+    emit('session/event', {id: sessionId}, event);
+  }
+
+  const ctx = {
+    agents: {
+      get: id => agents.get(id),
+    },
+    workspaceRegistry: {
+      list: () => workspaces,
+      archivedSessionIds,
+      sessionKnown: async id => knownSessions.has(id),
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({...defaultSelection}),
+    },
+    get(service) {
+      if (service === 'workspaceRegistry') return this.workspaceRegistry;
+      if (service === 'agentDefaultModel') return this.agentDefaultModel;
+      return undefined;
+    },
+    on(eventName, fn) {
+      if (!listeners.has(eventName)) listeners.set(eventName, new Set());
+      listeners.get(eventName).add(fn);
+      return () => listeners.get(eventName)?.delete(fn);
+    },
+    sessionController: {
+      async create(request) {
+        calls.create.push(request);
+        const id = options.nextSessionId ?? SID_B;
+        const cwd = request.workspaceId
+          ? workspaces.find(w => w.id === request.workspaceId)?.path ?? '/tmp'
+          : (request.cwd ?? '/tmp');
+        addAgent(id, {status: 'idle', cwd});
+        return {sessionId: id, agentPreset: request.agentPreset ?? 'standard'};
+      },
+      async selectModel(request) {
+        calls.selectModel.push(request);
+        return {
+          selected: {
+            provider: request.provider,
+            model: request.model,
+            ...(request.reasoningEffort ? {reasoningEffort: request.reasoningEffort} : {}),
+          },
+        };
+      },
+      async rename(request) {
+        calls.rename.push(request);
+        return {title: request.title, seq: 1};
+      },
+      async prompt(request, signal) {
+        if (!signal || typeof signal.throwIfAborted !== 'function') {
+          throw new TypeError("Cannot read properties of undefined (reading 'throwIfAborted')");
+        }
+        signal.throwIfAborted();
+        calls.prompt.push(request);
+        if (options.onPrompt) return options.onPrompt(request, {agents, pushSessionEvent, emit});
+        return {accepted: true};
+      },
+    },
+  };
+
+  return {ctx, agents, calls, listeners, addAgent, pushSessionEvent, emit};
+}
+
+async function withServer(ctx, fn) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-'));
+  const sock = join(dir, 'bridge.sock');
+  const server = createBridgeServer(ctx);
+  await bindSocket(server, sock);
+  try {
+    return await fn(sock);
+  } finally {
+    server.abortAll();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+test('parseSessionId and validateRequestId normalize and validate cleanly', () => {
+  assert.equal(parseSessionId(SID_A), SID_A);
+  assert.equal(parseSessionId('dsh:' + SID_A), SID_A);
+  const bareUppercase = SID_A.slice('session-'.length).toUpperCase();
+  assert.equal(parseSessionId(bareUppercase), SID_A);
+  assert.equal(parseSessionId('dsh:' + bareUppercase), SID_A);
+  assert.throws(() => parseSessionId('../bad'));
+  assert.throws(() => parseSessionId('codex:1234'));
+  assert.equal(validateRequestId('req-1_a:b.c'), 'req-1_a:b.c');
+  assert.throws(() => validateRequestId('bad space'));
+});
+
+test('health and read-only status cover live, archived, persisted, and unknown sessions', async () => {
+  const host = createFakeHost({
+    archivedSessionIds: ['session-archived-1'],
+    knownSessions: ['session-cold-1'],
+  });
+  host.addAgent(SID_A, {status: 'running', cwd: '/repo'});
+  host.addAgent(SID_B, {status: 'idle', cwd: '/repo'});
+
+  await withServer(host.ctx, async sock => {
+    const health = await runBridge({action: 'health', socketPath: sock});
+    assert.deepEqual(health, {ok: true, version: 1, delivery: 'dsh-host'});
+
+    const running = await runBridge({action: 'status', sessionId: 'dsh:' + SID_A, socketPath: sock});
+    assert.equal(running.state, 'live:running');
+    assert.equal(running.cwd, '/repo');
+
+    const idle = await runBridge({action: 'status', sessionId: SID_B, socketPath: sock});
+    assert.equal(idle.state, 'live:idle');
+
+    const archived = await runBridge({action: 'status', sessionId: 'session-archived-1', socketPath: sock});
+    assert.equal(archived.state, 'offline');
+    assert.equal(archived.archived, true);
+
+    const cold = await runBridge({action: 'status', sessionId: 'session-cold-1', socketPath: sock});
+    assert.equal(cold.state, 'offline');
+    assert.equal(cold.known, true);
+
+    const unknown = await runBridge({action: 'status', sessionId: 'session-missing-1', socketPath: sock});
+    assert.equal(unknown.state, 'offline');
+    assert.equal(unknown.known, false);
+
+    assert.equal(host.calls.prompt.length, 0);
+  });
+});
+
+test('new attaches matching workspace, configures model/effort/preset, and sets default title when empty', async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshws-'));
+  const realDir = fs.realpathSync(dir);
+  const host = createFakeHost({
+    workspaces: [{id: 'ws-42', path: realDir}],
+  });
+
+  try {
+    await withServer(host.ctx, async sock => {
+      const created = await runBridge({
+        action: 'new',
+        cwd: dir,
+        preset: 'standard-300k',
+        model: 'deepseek-chat',
+        effort: 'medium',
+        socketPath: sock,
+      });
+      assert.equal(created.status, 'created');
+      assert.equal(created.sessionId, SID_B);
+      assert.equal(created.workspaceId, 'ws-42');
+      assert.equal(created.agentPreset, 'standard-300k');
+      assert.equal(created.provider, 'deepseek-official');
+      assert.equal(created.model, 'deepseek-chat');
+      assert.equal(created.effort, 'medium');
+      assert.equal(created.title, 'DSH bridge');
+      assert.deepEqual(host.calls.create[0], {workspaceId: 'ws-42', agentPreset: 'standard-300k'});
+      assert.deepEqual(host.calls.selectModel[0], {
+        sessionId: SID_B,
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+        reasoningEffort: 'medium',
+      });
+      assert.deepEqual(host.calls.rename[0], {sessionId: SID_B, title: 'DSH bridge'});
+    });
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('send always queues, ignores unrelated active turn, and returns exact correlated turn reply', async () => {
+  const host = createFakeHost({
+    onPrompt(req, {pushSessionEvent}) {
+      assert.equal(req.mode, 'queue');
+      setTimeout(() => {
+        // Prior turn finishes first — must be ignored!
+        pushSessionEvent(req.sessionId, {
+          type: 'assistant/message',
+          data: {turn: 1, message: {content: [{type: 'text', text: 'wrong prior turn'}]}},
+        });
+        pushSessionEvent(req.sessionId, {type: 'turn/end', data: {turn: 1, reason: {kind: 'completed'}}});
+        // Now our queued turn runs:
+        pushSessionEvent(req.sessionId, {type: 'turn/start', data: {turn: 2}});
+        pushSessionEvent(req.sessionId, {
+          type: 'user/message',
+          data: {source: {kind: 'user', rpcId: req.requestId}},
+        });
+        pushSessionEvent(req.sessionId, {
+          type: 'assistant/message',
+          data: {
+            turn: 2,
+            message: {content: [{type: 'reasoning', text: 'thinking...'}, {type: 'tool-call'}]},
+          },
+        });
+        pushSessionEvent(req.sessionId, {
+          type: 'assistant/message',
+          data: {
+            turn: 2,
+            message: {content: [{type: 'reasoning', text: 'more'}, {type: 'text', text: 'Final verified answer'}]},
+          },
+        });
+        pushSessionEvent(req.sessionId, {type: 'turn/end', data: {turn: 2, reason: {kind: 'completed'}}});
+      }, 15);
+      return {accepted: true};
+    },
+  });
+  host.addAgent(SID_A, {
+    status: 'running',
+    events: [{type: 'turn/start', data: {turn: 1}}],
+  });
+
+  await withServer(host.ctx, async sock => {
+    const res = await runBridge({
+      action: 'send',
+      sessionId: SID_A,
+      text: 'check tests',
+      requestId: 'req-correlated-1',
+      socketPath: sock,
+      wait: true,
+    });
+    assert.equal(res.status, 'completed');
+    assert.equal(res.turn, 2);
+    assert.equal(res.reply, 'Final verified answer');
+    assert.equal(res.requestId, 'req-correlated-1');
+    assert.equal(res.sessionView, `session-view read dsh:${SID_A} --last 5`);
+    assert.equal(host.listeners.get('session/event')?.size ?? 0, 0);
+  });
+});
+
+test('send replays already-completed duplicate requestId from snapshot without hanging', async () => {
+  const host = createFakeHost();
+  host.addAgent(SID_A, {
+    status: 'idle',
+    events: [
+      {type: 'turn/start', data: {turn: 3}},
+      {type: 'user/message', data: {source: {kind: 'user', rpcId: 'dup-key-1'}}},
+      {type: 'assistant/message', data: {turn: 3, message: {content: [{type: 'text', text: 'Already done'}]}}},
+      {type: 'turn/end', data: {turn: 3, reason: {kind: 'completed'}}},
+    ],
+  });
+
+  await withServer(host.ctx, async sock => {
+    const res = await runBridge({
+      action: 'send',
+      sessionId: SID_A,
+      text: 'retry',
+      requestId: 'dup-key-1',
+      socketPath: sock,
+      wait: true,
+    });
+    assert.equal(res.status, 'completed');
+    assert.equal(res.turn, 3);
+    assert.equal(res.reply, 'Already done');
+  });
+});
+
+test('send --no-wait returns queued immediately; timeout after accept is confirmed (not unconfirmed)', async () => {
+  const host = createFakeHost();
+  host.addAgent(SID_A, {status: 'idle'});
+
+  await withServer(host.ctx, async sock => {
+    const queued = await runBridge({
+      action: 'send',
+      sessionId: SID_A,
+      text: 'async task',
+      requestId: 'req-nowait-1',
+      socketPath: sock,
+      wait: false,
+    });
+    assert.equal(queued.status, 'queued');
+    assert.equal(queued.requestId, 'req-nowait-1');
+
+    await assert.rejects(
+      runBridge({
+        action: 'send',
+        sessionId: SID_A,
+        text: 'slow task',
+        requestId: 'req-timeout-1',
+        socketPath: sock,
+        wait: true,
+        timeoutMs: 80,
+      }),
+      err => {
+        assert.ok(err instanceof BridgeError);
+        assert.equal(err.receipt.status, 'timed_out');
+        assert.equal(err.receipt.requestId, 'req-timeout-1');
+        assert.equal(err.receipt.unconfirmed, undefined);
+        return true;
+      },
+    );
+  });
+});
+
+test('subagent session is rejected and disconnect before accepted marks unconfirmed', async () => {
+  const host = createFakeHost();
+  host.addAgent(SID_A, {status: 'idle', origin: 'subagent'});
+
+  await withServer(host.ctx, async sock => {
+    await assert.rejects(
+      runBridge({action: 'send', sessionId: SID_A, text: 'hi', socketPath: sock}),
+      err => {
+        assert.ok(err instanceof BridgeError);
+        assert.equal(err.receipt.remoteCode, 'subagent_session_rejected');
+        assert.equal(err.receipt.unconfirmed, undefined);
+        return true;
+      },
+    );
+  });
+
+  // Disconnect before accepted must flag unconfirmed: 'prompt'
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-drop-'));
+  const sock = join(dir, 'drop.sock');
+  const dropServer = net.createServer(socket => {
+    socket.once('data', () => socket.destroy());
+  });
+  await new Promise(resolve => dropServer.listen(sock, resolve));
+  try {
+    await assert.rejects(
+      runBridge({action: 'send', sessionId: SID_A, text: 'hi', socketPath: sock}),
+      err => {
+        assert.ok(err instanceof BridgeError);
+        assert.equal(err.receipt.unconfirmed, 'prompt');
+        return true;
+      },
+    );
+  } finally {
+    await new Promise(resolve => dropServer.close(resolve));
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+function runCli(args, input) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [ENTRY, ...args], {stdio: ['pipe', 'pipe', 'pipe']});
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', d => { stderr += d.toString('utf8'); });
+    child.once('error', rejectPromise);
+    child.once('close', status => resolvePromise({status, stdout, stderr}));
+    if (input !== undefined) child.stdin.end(input);
+    else child.stdin.end();
+  });
+}
+
+test('CLI entry supports stdin, --json, and --help cleanly', async () => {
+  const help = await runCli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /dsh-bridge send SESSION TEXT/);
+
+  const host = createFakeHost();
+  host.addAgent(SID_A, {status: 'idle'});
+  await withServer(host.ctx, async sock => {
+    const res = await runCli(
+      ['send', SID_A, '-', '--no-wait', '--socket', sock, '--json', '--request-id', 'cli-req-1'],
+      'Hello from stdin\n',
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.status, 'queued');
+    assert.equal(parsed.requestId, 'cli-req-1');
+    assert.equal(host.calls.prompt[0].content[0].text, 'Hello from stdin\n');
+  });
+
+  // Reject empty --cwd and accept fractional --timeout
+  const badCwd = await runCli(['new', '--cwd', '', '--json']);
+  assert.equal(badCwd.status, 1);
+  assert.match(badCwd.stderr, /nonempty --cwd/);
+
+  const badFlag = await runCli(['status', SID_A, '--model', 'foo', '--json']);
+  assert.equal(badFlag.status, 1);
+  assert.match(badFlag.stderr, /only valid with new/);
+});
+
+test('multi-chunk UTF-8, post-create error metadata, pre-create validation, and regular-file socket safety', async () => {
+  // 1. bindSocket must refuse to unlink a regular file
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-reg-'));
+  const regFile = join(dir, 'not-a-socket');
+  fs.writeFileSync(regFile, 'keep-me');
+  const dummyServer = createBridgeServer(createFakeHost().ctx);
+  try {
+    await assert.rejects(bindSocket(dummyServer, regFile), /non-socket/);
+    assert.equal(fs.readFileSync(regFile, 'utf8'), 'keep-me');
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+
+  // 2. Pre-create validation rejects malformed model without creating an orphan session
+  const host1 = createFakeHost();
+  await withServer(host1.ctx, async sock => {
+    await assert.rejects(
+      runBridge({action: 'new', model: '/bad', socketPath: sock}),
+      err => {
+        assert.ok(err instanceof BridgeError);
+        assert.equal(err.receipt.remoteCode, 'invalid_model');
+        assert.equal(err.receipt.sessionId, undefined);
+        return true;
+      },
+    );
+    assert.equal(host1.calls.create.length, 0);
+  });
+
+  // 3. Post-create selectModel failure preserves created sessionId in error receipt
+  const host2 = createFakeHost();
+  host2.ctx.sessionController.selectModel = async () => {
+    const err = new Error('model unavailable');
+    err.code = 'session/model-unavailable';
+    throw err;
+  };
+  await withServer(host2.ctx, async sock => {
+    await assert.rejects(
+      runBridge({action: 'new', model: 'deepseek-chat', socketPath: sock}),
+      err => {
+        assert.ok(err instanceof BridgeError);
+        assert.equal(err.receipt.sessionId, SID_B);
+        assert.equal(err.receipt.remoteCode, 'session/model-unavailable');
+        return true;
+      },
+    );
+  });
+
+  // 4. Multi-chunk split UTF-8 (Chinese + emoji) and nested aborted turn reason
+  const longChinese = '跨会话测试🚀'.repeat(400);
+  const host3 = createFakeHost({
+    onPrompt(req, {pushSessionEvent}) {
+      assert.equal(req.content[0].text, longChinese);
+      setTimeout(() => {
+        pushSessionEvent(req.sessionId, {type: 'step/start', data: {turn: 9}});
+        pushSessionEvent(req.sessionId, {type: 'user/message', data: {source: {kind: 'user', rpcId: req.requestId}}});
+        pushSessionEvent(req.sessionId, {
+          type: 'assistant/message',
+          data: {turn: 9, message: {content: [{type: 'text', text: longChinese}]}},
+        });
+        pushSessionEvent(req.sessionId, {
+          type: 'turn/end',
+          data: {turn: 9, reason: {kind: 'aborted', reason: {kind: 'user'}}},
+        });
+      }, 10);
+      return {accepted: true};
+    },
+  });
+  host3.addAgent(SID_A, {status: 'idle'});
+  await withServer(host3.ctx, async sock => {
+    // Send request split byte-by-byte across multi-byte UTF-8 boundaries directly
+    const reqBuf = Buffer.from(JSON.stringify({
+      action: 'send', sessionId: SID_A, text: longChinese, requestId: 'utf8-req-1', wait: true,
+    }) + '\n', 'utf8');
+    const frames = await new Promise((resolvePromise, rejectPromise) => {
+      const sockClient = net.connect(sock);
+      const chunks = [];
+      sockClient.once('connect', () => {
+        // Split right inside a 4-byte UTF-8 emoji sequence
+        const cut = reqBuf.indexOf(Buffer.from('🚀')) + 2;
+        sockClient.write(reqBuf.subarray(0, cut));
+        setTimeout(() => sockClient.write(reqBuf.subarray(cut)), 5);
+      });
+      sockClient.on('data', c => chunks.push(c));
+      sockClient.once('end', () => resolvePromise(Buffer.concat(chunks).toString('utf8').trim().split('\n').map(l => JSON.parse(l))));
+      sockClient.once('error', rejectPromise);
+    });
+    assert.equal(frames[0].type, 'accepted');
+    assert.equal(frames[1].status, 'aborted');
+    assert.equal(frames[1].reply, longChinese);
+    assert.match(frames[1].error, /aborted \(user\)/);
+  });
+});

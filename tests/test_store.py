@@ -1,0 +1,255 @@
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import MagicMock
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from session_dns.config import Config
+from session_dns.models import Error
+from session_dns.service import Service
+from session_dns.store import SCHEMA_VERSION, Store
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        workspace = Path(__file__).resolve().parents[1]
+        parent = Path(os.environ.get("TMPDIR") or workspace / "tmp")
+        if not parent.is_dir() and (workspace / ".tmp").is_dir():
+            parent = workspace / ".tmp"
+        parent.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix="store-", dir=parent)
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / "registry ?#.sqlite3"
+
+    def open(self, host="mac", readonly=False):
+        store = Store(self.path, host, readonly)
+        self.addCleanup(store.close)
+        return store
+
+    def test_migration_wal_and_transaction_rollback(self):
+        store = self.open()
+        self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+        self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        self.assertEqual(store.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(store.db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        self.assertEqual(store.db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        with self.assertRaisesRegex(RuntimeError, "abort"), store.write() as db:
+            db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'aborted')")
+            raise RuntimeError("abort")
+        self.assertEqual(store.groups(), [])
+        with store.write() as db:
+            db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'kept')")
+        self.assertEqual(self.open().group("kept")["scopes"], [])
+
+    def test_unsupported_schema(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA user_version=42")
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly), self.assertRaises(Error) as failure:
+                self.open(readonly=readonly)
+            self.assertEqual(failure.exception.code, "unsupported_schema")
+
+    def test_v1_receipts_survive_migration_and_replay_without_resend(self):
+        with closing(Store(self.path, "mac")) as seed, seed.write() as db:
+            db.execute("INSERT INTO groups(id, host, name) VALUES (1, 'mac', 'room')")
+            db.execute("""
+                INSERT INTO members(id, group_id, host, alias, harness, native_id)
+                VALUES (10, 1, 'mac', 'worker', 'codex', 'thread'),
+                       (11, 1, 'mac', 'old', 'dsh', 'session-old')
+            """)
+            db.execute("UPDATE members SET archived_at='archived' WHERE id=11")
+            db.execute("INSERT INTO checkins(member_id,status_note) VALUES (10,'before migration')")
+            db.execute("DROP TABLE dispatches")
+            db.execute("""
+                CREATE TABLE dispatches (
+                    dispatch_id TEXT NOT NULL PRIMARY KEY, idempotency_key TEXT NOT NULL,
+                    host TEXT NOT NULL, payload_hash TEXT NOT NULL, from_member_id INTEGER,
+                    to_member_id INTEGER NOT NULL, delivery_status TEXT NOT NULL, queue_id TEXT,
+                    turn_id TEXT, client_user_message_id TEXT, error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE (host, idempotency_key),
+                    FOREIGN KEY (from_member_id, host) REFERENCES members (id, host),
+                    FOREIGN KEY (to_member_id, host) REFERENCES members (id, host)
+                )
+            """)
+            db.execute("CREATE INDEX dispatches_host_created ON dispatches(host,created_at)")
+            digest = hashlib.sha256(json.dumps(["agy:caller", None, 10, "task"]).encode()).hexdigest()
+            db.execute("""
+                INSERT INTO dispatches VALUES
+                    ('first','key','mac',?,NULL,10,'queued','q',NULL,'m',NULL,'created','updated'),
+                    ('second','old','mac','hash',10,11,'unknown',NULL,NULL,'old-m','timeout','c','u')
+            """, (digest,))
+            db.execute("PRAGMA user_version=1")
+        config = Config(str(self.path), "mac", "/unused", "/unused", "/unused")
+        with closing(Service(config, self_ref="agy:caller", readonly=True)) as reader:
+            self.assertEqual(reader.store.db.execute("PRAGMA user_version").fetchone()[0], 1)
+            original = reader.dispatches()["dispatches"]
+        with closing(Service(config, self_ref="agy:caller")) as writer:
+            bridge = MagicMock(supports_send=True)
+            writer.adapters["codex"] = bridge
+            dispatch = writer.send("codex:thread", "task", "key")
+            self.assertTrue(dispatch["deduplicated"])
+            bridge.send.assert_not_called()
+            self.assertEqual(writer.store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            migrated = writer.dispatches()["dispatches"]
+            self.assertEqual([{key: row[key] for key in before} for row, before in zip(migrated, original)],
+                             original)
+            self.assertEqual([row["target_native_id"] for row in migrated], ["session-old", "thread"])
+            self.assertEqual(writer.store.db.execute("SELECT COUNT(*) FROM checkins").fetchone()[0], 1)
+            self.assertEqual(writer.store.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with closing(Service(config, self_ref="agy:caller")) as reopened:
+            self.assertEqual(reopened.dispatches()["dispatches"], migrated)
+
+    def test_readonly_missing_registry_does_not_create_parent(self):
+        self.path = self.path.parent / "missing" / self.path.name
+        store = self.open(readonly=True)
+        self.assertEqual(store.groups(), [])
+        with self.assertRaises(Error):
+            with store.write():
+                self.fail("read-only Store accepted a transaction")
+        with self.assertRaises(sqlite3.OperationalError):
+            store.db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'invalid')")
+        self.assertFalse(self.path.parent.exists())
+
+    def test_readonly_checkpointed_registry_creates_no_sidecars(self):
+        with closing(Store(self.path, "mac")) as writer:
+            with writer.write() as db:
+                db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'stored')")
+            writer.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        # Apple's build can keep these files around after its final checkpoint.
+        for suffix in ("-wal", "-shm"):
+            Path(str(self.path) + suffix).unlink(missing_ok=True)
+        store = self.open(readonly=True)
+        self.assertEqual(store.group("stored")["name"], "stored")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        writer = self.open()
+        with writer.write() as db:
+            db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'newer')")
+        self.assertEqual([row["name"] for row in store.groups()], ["stored"])
+
+    def test_readonly_observes_committed_rows_in_live_wal(self):
+        writer = self.open()
+        with writer.write() as db:
+            db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'committed')")
+        reader = self.open(readonly=True)
+        self.assertEqual(reader.group("committed")["name"], "committed")
+        with writer.write() as db:
+            db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'still_pending')")
+            pending_reader = self.open(readonly=True)
+            self.assertEqual([group["name"] for group in pending_reader.groups()], ["committed"])
+        self.assertEqual([group["name"] for group in reader.groups()], ["committed"])
+
+    def test_readonly_recovery_and_shm_without_wal(self):
+        with closing(Store(self.path, "mac")) as writer:
+            with writer.write() as db:
+                db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'stored')")
+        wal = Path(str(self.path) + "-wal")
+        shm = Path(str(self.path) + "-shm")
+        # Non-empty WAL without SHM must require write-capable recovery.
+        shm.unlink(missing_ok=True)
+        wal.write_bytes(b"non-empty-wal-frame")
+        with self.assertRaises(Error) as failure:
+            self.open(readonly=True)
+        self.assertEqual(failure.exception.code, "registry_recovery_required")
+        # Orphan -shm without -wal must never fall back to immutable=1.
+        wal.unlink(missing_ok=True)
+        writer = self.open()
+        wal.unlink(missing_ok=True)
+        self.assertTrue(shm.exists())
+        with self.assertRaises(Error) as incomplete:
+            self.open(readonly=True)
+        self.assertEqual(incomplete.exception.code, "registry_recovery_required")
+        # Bounded routing timeout returns routing_busy instead of hanging.
+        with writer.routing(membership=False):
+            with self.assertRaises(Error) as busy:
+                with self.open().routing(membership=True, timeout=0.05):
+                    self.fail("routing timeout did not trigger")
+            self.assertEqual(busy.exception.code, "routing_busy")
+
+    def test_host_foreign_keys_and_active_uniqueness(self):
+        store = self.open()
+        with store.write() as db:
+            db.execute(
+                "INSERT INTO groups(id, host, name, scopes) VALUES (1, 'mac', 'room', ?)",
+                ('["/repo"]',),
+            )
+            db.execute("INSERT INTO groups(id, host, name) VALUES (2, 'mac', 'other')")
+            db.execute("INSERT INTO groups(id, host, name) VALUES (3, 'gpu-host', 'room')")
+            db.execute(
+                "INSERT INTO members(id, group_id, host, alias, harness, native_id) "
+                "VALUES (10, 1, 'mac', 'lead', 'codex', 'thread')"
+            )
+            db.execute(
+                "INSERT INTO members(id, group_id, host, alias, harness, native_id) "
+                "VALUES (11, 3, 'gpu-host', 'lead', 'codex', 'thread')"
+            )
+        self.assertEqual(store.group("room")["scopes"], ["/repo"])
+        self.assertEqual(store.member_by_native("codex", "thread")["group_name"], "room")
+        self.assertEqual(self.open("gpu-host").member_by_native("codex", "thread")["id"], 11)
+        self.assertIsNone(store.member_by_alias(3, "lead"))
+        self.assertEqual(store.members(3), [])
+        invalid_statements = [
+            "INSERT INTO groups(host, name) VALUES ('mac', 'room')",
+            (
+                "INSERT INTO members(group_id, host, alias, harness, native_id) "
+                "VALUES (1, 'mac', 'lead', 'dsh', 'different')"
+            ),
+            (
+                "INSERT INTO members(group_id, host, alias, harness, native_id) "
+                "VALUES (2, 'mac', 'new', 'codex', 'thread')"
+            ),
+            (
+                "INSERT INTO members(group_id, host, alias, harness, native_id) "
+                "VALUES (3, 'mac', 'new', 'codex', 'different')"
+            ),
+            (
+                "INSERT INTO dispatches(dispatch_id, idempotency_key, host, payload_hash, "
+                "from_member_id, to_member_id, delivery_status, target_harness, target_native_id) "
+                "VALUES ('dispatch', 'key', 'mac', 'hash', 10, 11, 'queued', 'codex', 'thread')"
+            ),
+        ]
+        for sql in invalid_statements:
+            with self.subTest(sql=sql), store.write() as db:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+        with store.write() as db:
+            db.execute("UPDATE groups SET archived_at='archived' WHERE id=1")
+            db.execute("UPDATE members SET archived_at='archived' WHERE id=10")
+            db.execute("INSERT INTO groups(id, host, name) VALUES (4, 'mac', 'room')")
+            db.execute(
+                "INSERT INTO members(group_id, host, alias, harness, native_id) "
+                "VALUES (4, 'mac', 'lead', 'codex', 'thread')"
+            )
+        self.assertEqual(store.group("room")["id"], 4)
+        self.assertEqual(len(store.groups(archived=True)), 3)
+        self.assertEqual(store.member_by_native("codex", "thread")["group_id"], 4)
+
+    def test_concurrent_creation_and_write(self):
+        barrier = Barrier(4)
+
+        def add_group(index):
+            barrier.wait(timeout=10)
+            store = Store(self.path, "mac")
+            try:
+                with store.write() as db:
+                    db.execute(
+                        "INSERT INTO groups(host, name) VALUES ('mac', ?)", (f"room-{index}",)
+                    )
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(add_group, range(4)))
+        self.assertEqual(
+            [row["name"] for row in self.open().groups()],
+            ["room-0", "room-1", "room-2", "room-3"],
+        )
