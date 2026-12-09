@@ -413,6 +413,17 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
             self.assertEqual(self.result(*args, expected=1)["error"]["code"], code)
         self.assertIn("room/claude | retired", self.cli("leave").stdout)
 
+    def test_default_codex_socket_is_left_for_the_bridge_to_select(self):
+        self.create_room_and_join()
+        self.result("join", "room/peer", OTHER)
+        self.result("send", "peer", "--task", "explicit socket")
+        # Without an explicit socket the bridge selects the default one and may start the managed daemon.
+        del self.env["SESSION_DNS_CODEX_SOCKET"]
+        self.result("send", "peer", "--task", "managed socket")
+        explicit, managed = (call["argv"] for call in self.read_log("bridge-calls.jsonl"))
+        self.assertEqual(explicit[explicit.index("--socket") + 1], str(self.root / "absent.sock"))
+        self.assertNotIn("--socket", managed)
+
     def test_bridge_pins_route_after_caller_process_dies(self):
         self.create_room_and_join()
         self.result("join", "room/helper", OTHER)

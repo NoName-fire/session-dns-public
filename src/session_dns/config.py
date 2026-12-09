@@ -39,6 +39,8 @@ class Config:
     dsh_bridge: Optional[str] = None
     dsh_socket: Optional[str] = None
     agy: Optional[str] = None
+    # Set when socket_path is the managed Codex daemon's default socket under this directory.
+    codex_home: Optional[str] = None
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -58,4 +60,5 @@ class Config:
                    "~/.local/bin/dsh-bridge", "~/bin/dsh-bridge"),
             (env.get("SESSION_DNS_DSH_SOCKET") or "").strip() or (env.get("DSH_BRIDGE_SOCKET") or "").strip() or None,
             env.get("SESSION_DNS_AGY") or shutil.which("agy"),
+            None if env.get("SESSION_DNS_CODEX_SOCKET") else str(codex_home),
         )

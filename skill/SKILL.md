@@ -22,7 +22,7 @@ description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消
 
 Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.2-astra` 适合复杂实现和根因追查。
 
-使用 `session-dns` 创建 Codex 会话或投递前，确认本机 App Server 已在配置的 socket 上监听。直接使用 `codex-bridge` 的默认 socket 时，bridge 可自动启动受管 daemon。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex、DSH 和 AGY 支持新建和投递。AGY 经本机 `agy` CLI 建会话和续接回合，会话正被另一个 agy 进程打开时投递返回 `target_busy`。Kimi 可登记和查阅历史。Claude Code 会话（`claude:<UUID>`）可登记进房、签到和查阅主对话文本，不能接收投递、被 `spawn` 创建或被 `wait` 等待。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
+使用默认 socket 时，bridge 可自动启动受管 daemon；daemon 比 Codex CLI 旧而导致 bridge 调用失败时，`session-dns` 会在没有回合运行时更新 daemon 并重试一次，无法自动修复时错误信息会给出原因和手动命令。设置了 `SESSION_DNS_CODEX_SOCKET` 时，创建 Codex 会话或投递前要确认该 socket 上的 App Server 已在监听。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex、DSH 和 AGY 支持新建和投递。AGY 经本机 `agy` CLI 建会话和续接回合，会话正被另一个 agy 进程打开时投递返回 `target_busy`。Kimi 可登记和查阅历史。Claude Code 会话（`claude:<UUID>`）可登记进房、签到和查阅主对话文本，不能接收投递、被 `spawn` 创建或被 `wait` 等待。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
 
 - 参数、示例与退出码见 [命令速查](references/commands.md)。
 - 模型档位、队列回执、等待和故障恢复见 [投递语义](references/semantics.md)。

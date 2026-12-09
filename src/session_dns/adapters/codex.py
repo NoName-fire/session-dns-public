@@ -1,6 +1,11 @@
 import json
+import os
+from pathlib import Path
 import re
+import shutil
+import socket
 import subprocess
+import sys
 from typing import Optional
 
 from ..models import Error
@@ -11,6 +16,11 @@ from .base import HarnessAdapter
 _THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _BRIDGE_TIMEOUT = 15
 _SOURCE = "codex.app-server"
+# Relative to CODEX_HOME. The managed daemon runs its own Codex package, which
+# stays at the version it was pinned to while the CLI is upgraded.
+_SOCKET = "app-server-control/app-server-control.sock"
+_MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex"
+_UPDATE_TIMEOUT = 300
 _LEGACY_NAME_ERRORS = (
     "Unknown option '--name'",
     "Unknown option '--name'.",
@@ -81,6 +91,103 @@ def _probe_thread(rpc, thread_id):
     return "unknown", "App Server did not report a recognized thread status."
 
 
+def _version(binary):
+    try:
+        done = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding="utf-8", timeout=10, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\d+(?:\.\d+)+[0-9A-Za-z.+-]*", done.stdout)
+    return found.group(0) if found else None
+
+
+def _release(version):
+    return tuple(int(part) for part in re.match(r"\d+(?:\.\d+)*", version).group(0).split("."))
+
+
+def _listening(path):
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(2)
+        probe.connect(str(path))
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        probe.close()
+
+
+def _versions(codex_home, env):
+    cli = shutil.which("codex", path=env.get("PATH"))
+    managed = Path(codex_home) / _MANAGED_CODEX
+    cli_version = _version(cli) if cli else None
+    server_version = _version(managed) if managed.is_file() else None
+    stale = bool(cli_version and server_version and _release(server_version) < _release(cli_version))
+    return cli, cli_version, server_version, stale
+
+
+def _stale_advice(server_version, cli_version):
+    return (f"The managed Codex app-server is {server_version}, older than the Codex CLI {cli_version}. "
+            "Re-pin it with: codex app-server daemon update --from-cli")
+
+
+def app_server_report(codex_home, env=None):
+    """Describe the App Server that queued Codex delivery depends on, with advice when it needs attention."""
+    env = os.environ if env is None else env
+    override = env.get("SESSION_DNS_CODEX_SOCKET")
+    path = Path(override) if override else Path(codex_home) / _SOCKET
+    report = {"socket": str(path), "listening": _listening(path), "advice": []}
+    if override:
+        if not report["listening"]:
+            report["advice"].append("Nothing is listening on SESSION_DNS_CODEX_SOCKET. "
+                                    "Start that app-server before send or spawn.")
+        return report
+    _cli, cli_version, server_version, stale = _versions(codex_home, env)
+    report["cli_version"], report["app_server_version"] = cli_version, server_version
+    if stale:
+        report["advice"].append(_stale_advice(server_version, cli_version))
+    return report
+
+
+def _busy(socket_path):
+    """Whether a thread loaded by the App Server at socket_path may be running a turn."""
+    if not _listening(socket_path):
+        return False
+    try:
+        with AppServerRpc(str(socket_path), timeout=10) as rpc:
+            threads, cursor, cursors = [], None, set()
+            while True:
+                page = rpc.request("thread/loaded/list", {**({"cursor": cursor} if cursor else {}), "limit": 100})
+                threads.extend(page["data"])
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+                if cursor in cursors:
+                    return True
+                cursors.add(cursor)
+            return any(_probe_thread(rpc, thread)[0] not in ("live:idle", "offline") for thread in threads)
+    except Exception:
+        # An App Server that cannot be inspected is not restarted under its threads.
+        return True
+
+
+def _update_daemon(cli, codex_home, socket_path, before):
+    """Re-pin the managed package from the CLI. Return why it was not, or None once updated."""
+    if _busy(socket_path):
+        return "a Codex turn may be running on the app-server"
+    try:
+        done = subprocess.run([cli, "app-server", "daemon", "update", "--from-cli", "--yes"],
+                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                              timeout=_UPDATE_TIMEOUT, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "codex app-server daemon update could not run"
+    if done.returncode:
+        return f"codex app-server daemon update failed (exit {done.returncode})"
+    after = _version(Path(codex_home) / _MANAGED_CODEX)
+    print(f"session-dns: updated the managed Codex app-server from {before} to {after}.", file=sys.stderr)
+    return None
+
+
 class CodexAdapter(HarnessAdapter):
     harness = "codex"
     supports_probe = True
@@ -90,6 +197,8 @@ class CodexAdapter(HarnessAdapter):
     def __init__(self, config):
         self.executable = config.codex_bridge
         self.socket_path = config.socket_path
+        # Set when socket_path is the managed daemon's default socket, not a socket the user selected.
+        self.codex_home = getattr(config, "codex_home", None)
 
     def probe(self, native_id: str) -> dict:
         thread_id = _thread_id(native_id)
@@ -113,6 +222,36 @@ class CodexAdapter(HarnessAdapter):
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
     ) -> dict:
+        return self._managed(lambda: self._spawn(cwd, model, effort, name))
+
+    def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
+        return self._managed(lambda: self._send(native_id, text, routing_fd))
+
+    def _managed(self, call):
+        """Run a bridge call. After a failure against a daemon older than the CLI, update it and retry once."""
+        if not self.codex_home:
+            return call()
+        try:
+            return call()
+        except Error as exc:
+            if not exc.code.startswith("bridge_"):
+                raise
+            cli, cli_version, server_version, stale = _versions(self.codex_home, os.environ)
+            if not stale:
+                raise
+            if exc.details.get("unconfirmed"):
+                why = "the failed call may already have taken effect"
+            else:
+                why = _update_daemon(cli, self.codex_home, self.socket_path, server_version)
+                if why is None:
+                    try:
+                        return call()
+                    except Error:
+                        why = "the call failed again after the update"
+            raise Error(exc.code, f"{exc.message} {_stale_advice(server_version, cli_version)} "
+                        f"It was not repaired automatically because {why}.", **exc.details) from exc
+
+    def _spawn(self, cwd, model, effort, name):
         args = ["new", "--cwd", cwd]
         if model is not None:
             args.append(f"--model={model}")
@@ -127,7 +266,7 @@ class CodexAdapter(HarnessAdapter):
             raise self._invalid_receipt("new", receipt)
         return receipt
 
-    def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
+    def _send(self, native_id, text, routing_fd):
         thread_id = _thread_id(native_id)
         if not thread_id:
             raise Error("invalid_ref", "Queued delivery requires a full Codex thread UUID.")
@@ -149,7 +288,8 @@ class CodexAdapter(HarnessAdapter):
         if not self.executable:
             raise Error("bridge_unavailable", "codex-bridge executable is unavailable.")
         argv = [self.executable, *args, "--json", "--no-wait", "--timeout", str(_BRIDGE_TIMEOUT)]
-        if self.socket_path:
+        # The bridge starts the managed daemon only when it selects the default socket itself.
+        if self.socket_path and not self.codex_home:
             argv.extend(("--socket", self.socket_path))
         stdin_options = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
         try:
