@@ -158,7 +158,7 @@ def _build_parser():
     paging(search)
 
     send = command(commands, "send", "Queue a message at a turn boundary", "send")
-    send.add_argument("ref", help="member alias, group/alias, or a native Codex/DSH reference")
+    send.add_argument("ref", help="member alias, group/alias, or a native HARNESS:ID reference")
     message = send.add_mutually_exclusive_group(required=True)
     message.add_argument("text", nargs="?", metavar="TEXT|-", help="message text, or '-' to read stdin")
     message.add_argument("--task", help="message text")

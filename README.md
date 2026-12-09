@@ -49,7 +49,7 @@ session-dns read demo/reviewer --last 2
 session-dns dispatches
 ```
 
-一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
+一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>` 和 `agy:<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
 
 ## 命令速查
 
@@ -60,7 +60,7 @@ session-dns dispatches
 | 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
 | 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY`。Claude Code 的截断页按结果给出的命令用 `--offset`、`--budget-chars`、`--snapshot` 续读 |
-| 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
+| 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
@@ -73,9 +73,9 @@ session-dns dispatches
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
-Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测，AGY 支持实时状态探测。
+Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 
 Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能接收投递，也不能由 `spawn` 创建。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
 

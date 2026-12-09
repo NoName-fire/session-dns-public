@@ -93,7 +93,7 @@ session-dns check-scope --text "帮我改一下 waystone 的配置" --json
 ## 5. 新建会话、排队派活与对账
 
 ```sh
-# 在房间内拉起新 Codex 或 DSH 会话并自动登记（默认 --harness codex，附带房间身份前言，可用 --no-preamble 关闭；加 --wait 等待本轮结束）
+# 在房间内拉起新 Codex、DSH 或 AGY 会话并自动登记（默认 --harness codex，附带房间身份前言，可用 --no-preamble 关闭；加 --wait 等待本轮结束）
 session-dns spawn proj-x/backend --cwd /path/to/proj-x --role 后端实现 \
   --model gpt-6.2-astra --effort high --task-file task.md
 session-dns spawn proj-x/qa --harness dsh --cwd /path/to/proj-x --role 测试与审查 \
@@ -119,7 +119,7 @@ session-dns dispatches --limit 10
 session-dns spawn-cancel proj-x/backend --token <token-from-group-show>
 ```
 
-Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
+Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题，AGY 只把它写进建会话的首条消息。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 
 完整 UUID 接受 `codex:<UUID>` 和 `codex://threads/<UUID>`。DSH 的 `dsh:<ID>` 可带或省略 `session-`。Claude Code 只接受完整的 `claude:<UUID>`。一次性联系未登记的会话可直接使用这些原生引用。已有房间成员仍按其当前登记确定路由和跨组校验。查阅和等待也可用原生引用。
 
@@ -129,4 +129,4 @@ Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色�
 - **常用环境变量**：
   - `SESSION_DNS_DB`：覆盖默认注册库路径（默认 `~/.local/share/session-dns/registry.sqlite3`）。
   - `SESSION_DNS_HOST`：覆盖主机名。
-  - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET`：覆盖依赖命令或本机 bridge Unix socket 路径。
+  - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET` / `SESSION_DNS_AGY`：覆盖依赖命令或本机 bridge Unix socket 路径。

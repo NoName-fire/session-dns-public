@@ -29,6 +29,7 @@ OTHER_ID = "12345678-9abc-def0-1234-56789abcdef0"
 
 def config(**changes):
     defaults = {
+        "db": "/example/state/registry.sqlite3",
         "session_view": "fake-session-view",
         "codex_bridge": "fake-bridge",
         "socket_path": "/example/socket",
@@ -346,7 +347,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_other_harnesses_do_not_offer_mutation(self):
         adapters = adapters_for(config())
-        for harness in ("agy", "kimi"):
+        for harness in ("kimi", "claude"):
             adapter = adapters[harness]
             self.assertFalse(adapter.supports_send)
             self.assertFalse(adapter.supports_spawn)

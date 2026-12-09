@@ -38,6 +38,7 @@ class Config:
     agy_token: Optional[str] = None
     dsh_bridge: Optional[str] = None
     dsh_socket: Optional[str] = None
+    agy: Optional[str] = None
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -56,4 +57,5 @@ class Config:
             binary("SESSION_DNS_DSH_BRIDGE", "dsh-bridge",
                    "~/.local/bin/dsh-bridge", "~/bin/dsh-bridge"),
             (env.get("SESSION_DNS_DSH_SOCKET") or "").strip() or (env.get("DSH_BRIDGE_SOCKET") or "").strip() or None,
+            env.get("SESSION_DNS_AGY") or shutil.which("agy"),
         )

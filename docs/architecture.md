@@ -15,7 +15,7 @@
 
 新注册库文件权限为 0600。卡片、缓存摘要和错误回执都可能含私有内容。SQLite schema 版本存放在 `user_version`，未知版本会报错。归档时间和创建时间均为 UTC。归档房间同时停用其全部成员。重用名字会得到新行 ID，历史回执仍指向原成员。成员对房间、投递对成员的外键同时检查记录 ID 和 host。接替已占别名需 `--replace`，迁移另一条活动绑定需 `--move`，同时发生时可指定两者。替换失败会回滚旧绑定。 [数据模型](../src/session_dns/store.py)
 
-同一主机的会话至多参加一个活动房间。DSH 的 `session-` 前缀和 Kimi 的 `session_`、主代理 `/main` 写法统一归一化，Kimi 子代理各有身份。Claude Code 只接受 `claude:<UUID>`，统一为小写。已登记调用者的裸别名只在自己房间内解析，找不到时列出候选供明确选择。原生引用可用于直接查阅，也可用来等待支持实时探测的目标。Codex 和 DSH 另支持向无活动登记的原生 ID 投递。 [身份与引用](../src/session_dns/identity.py)
+同一主机的会话至多参加一个活动房间。DSH 的 `session-` 前缀和 Kimi 的 `session_`、主代理 `/main` 写法统一归一化，Kimi 子代理各有身份。Claude Code 只接受 `claude:<UUID>`，统一为小写。已登记调用者的裸别名只在自己房间内解析，找不到时列出候选供明确选择。原生引用可用于直接查阅，也可用来等待支持实时探测的目标。Codex、DSH 和 AGY 另支持向无活动登记的原生 ID 投递。 [身份与引用](../src/session_dns/identity.py)
 
 ## 事务、建会话与恢复
 
@@ -32,7 +32,7 @@
 
 ## 投递、重试与跨组
 
-每次允许执行的投递先提交 `pending`，再由对应 bridge 在轮次边界排队。Codex 调用 App Server 的 `thread/queue/add`，DSH 调用宿主的 `sessionController.prompt({mode: "queue"})`。适配器核对目标及队列回执。已登记调用者向其他房间投递须传 `--cross-group`，无论目标用别名或原生 ID 指定。普通终端可显式选择目标。路由守卫依赖本机可信身份参数，供协作防误发使用。 [Codex Bridge](../bridges/codex-bridge/lib/bridge.mjs) · [DSH 宿主插件](../bridges/dsh-bridge/plugin/index.mjs)
+每次允许执行的投递先提交 `pending`，再由对应 bridge 在轮次边界排队。Codex 调用 App Server 的 `thread/queue/add`，DSH 调用宿主的 `sessionController.prompt({mode: "queue"})`。AGY 没有队列接口，适配器为每次投递启动一个脱离当前命令的回合进程，用会话级 flock 让同一会话的回合依次执行。适配器核对目标及队列回执。已登记调用者向其他房间投递须传 `--cross-group`，无论目标用别名或原生 ID 指定。普通终端可显式选择目标。路由守卫依赖本机可信身份参数，供协作防误发使用。 [Codex Bridge](../bridges/codex-bridge/lib/bridge.mjs) · [DSH 宿主插件](../bridges/dsh-bridge/plugin/index.mjs)
 
 | 状态 | 证据与处理 |
 | --- | --- |
@@ -53,12 +53,12 @@
 | SessionView.find/info/read/search | 统一使用 `--format json`。find 读 candidates；info 提取 path、last_time 或 view_last_time；read 读 messages，search 读 matches。校验 harness 和完整目标，保留歧义错误。读页与搜索传调用者的 cursor scope，字符受限的身份使用确定性散列 |
 | HarnessAdapter | `supports_spawn`、`supports_send`、`supports_probe`、`spawn(cwd, model, effort, name=…)`、`send(native_id, text, routing_fd=…)`、`probe(native_id)`。新增 harness 实现后在工厂登记。能力缺失返回结构化错误 |
 | Codex | 在 Unix socket 上向 `/` 发 HTTP WebSocket Upgrade，核验 101 与 accept。客户端掩码，文本帧携带 JSON-RPC 2.0，支持分片和 ping/pong。发送 `initialize`（experimentalApi）、`initialized` 通知，分页 `thread/loaded/list`，再 `thread/read`（includeTurns=false）。只读探测不恢复线程。创建和发送均由 bridge 负责 |
-| AGY | 带 CSRF 头，经 loopback 直连 POST `/product.v1.ConversationService/GetConversation`，验证返回 Conversation 的 id 和 state.runState。禁用代理转发与重定向。当前支持读取与状态探测 |
+| AGY | 创建运行 `agy [--model M] [--effort E] --output-format json -p=<首条消息>`，从 JSON 结果取 `conversation_id`，并在注册库同目录的 `agy/<UUID>.json` 记录 cwd、模型和档位。投递启动 `_agy_turn.py`：它取得 `agy/<UUID>.lock` 或排在其后，报告 `running` / `waiting` 后转入后台，以记录的目录和参数运行 `agy --conversation <UUID>`，输出写入 `agy/<UUID>.log`。回合进程不继承路由锁。回执的 `queue_id` 与 `clientUserMessageId` 由适配器生成。`~/.gemini/antigravity-cli/presence/<UUID>.lock` 被其他 agy 进程持有时拒绝投递。探测先看回合锁；环境带语言服务器地址与 CSRF token 时，带 CSRF 头经 loopback 直连 POST `/product.v1.ConversationService/GetConversation`，验证返回 Conversation 的 id 和 state.runState，禁用代理转发与重定向；否则按建会话记录或 `~/.gemini/antigravity-cli/conversations/<UUID>.db` 是否存在判断 |
 | DSH | 通过 session-view 读取历史。创建、排队和实时探测经由 `dsh-bridge` 连接本机 DSH 宿主的 Cordis 插件。适配器校验会话与 `requestId`，将 `requestId` 归入账本的队列与消息标识 |
 | Kimi | 通过 session-view 读取历史及记录时间 |
 | Claude Code | 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下 `projects/*/<UUID>.jsonl` 的主对话，不经过 session-view。逐级以不跟随符号链接的方式打开目录和文件，不进入子代理目录，同一 UUID 出现在多个项目目录时报歧义。沿 `parentUuid` 取文件中最新的对话分支，只保留用户与助手的文本块，丢弃工具调用与结果、思考、元消息、侧链以及带注入标记的文本块。结果带快照 SHA-256，按字符预算分页，续页时核对快照。只读，不支持投递、创建和实时探测 |
 
-`status` 和 `whoami` 加 `--live` 才访问实时端点。Codex 已知 active 且无待处理标记为 `live:running`，idle 为 `live:idle`，仅确认加载或等待某个步骤为 `live:loaded`，notLoaded 为 `offline`。AGY 的 RUNNING 和 CANCELLING 返回 `live:running` 并说明原因，IDLE 返回 `live:idle`，接口明确报告会话不存在时返回 `offline`。DSH 宿主可返回 `live:running`、`live:idle` 或 `offline`。这些状态描述被查询的本地服务。探测失败保留来源和原因，并退回 transcript 证据。过去 24 小时内的记录为 `recent`，缺少可信时间或更旧为 `unknown`。文件 mtime 只用于缓存失效。缓存命中还要求 size、mtime_ns 匹配且获取未满 60 秒，限制新增日志分支导致的陈旧窗口。checkin 是独立的自报层。Claude Code 成员的状态卡每次重新读取 transcript，文本不进入 `metadata_cache`，配置目录也在每次调用时解析。Claude Code 调用者读取其他 harness 时，传给 session-view 的 cursor scope 为 `manual:dns-claude-<UUID>`。
+`status` 和 `whoami` 加 `--live` 才访问实时端点。Codex 已知 active 且无待处理标记为 `live:running`，idle 为 `live:idle`，仅确认加载或等待某个步骤为 `live:loaded`，notLoaded 为 `offline`。AGY 有 session-dns 回合在运行时返回 `live:running`。语言服务器的 RUNNING 和 CANCELLING 返回 `live:running` 并说明原因，IDLE 返回 `live:idle`，接口明确报告会话不存在时返回 `offline`。没有语言服务器信息时，本机有该会话记录为 `live:idle`，否则为 `offline`。DSH 宿主可返回 `live:running`、`live:idle` 或 `offline`。这些状态描述被查询的本地服务。探测失败保留来源和原因，并退回 transcript 证据。过去 24 小时内的记录为 `recent`，缺少可信时间或更旧为 `unknown`。文件 mtime 只用于缓存失效。缓存命中还要求 size、mtime_ns 匹配且获取未满 60 秒，限制新增日志分支导致的陈旧窗口。checkin 是独立的自报层。Claude Code 成员的状态卡每次重新读取 transcript，文本不进入 `metadata_cache`，配置目录也在每次调用时解析。Claude Code 调用者读取其他 harness 时，传给 session-view 的 cursor scope 为 `manual:dns-claude-<UUID>`。
 
 `suggest` 根据 cwd、Git 根目录及 `session-view find` 返回房间与未登记会话。各次查找共用超时预算，失败和截断由 `warnings`、`truncated` 和 `discovery_complete` 报告。支持子代理筛选的 session-view 可通过 `--include-subagents` 扩大宽泛查找范围。完整 ID 仍用于精确查找。 [会话发现](../src/session_dns/adapters/session_view.py)
 

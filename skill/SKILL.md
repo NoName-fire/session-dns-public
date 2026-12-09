@@ -14,7 +14,7 @@ description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消
 3. **开工前防发错对话**：当请求涉及具体文件/目录，或疑似属于另一个项目时，先跑 `session-dns check-scope --path <路径> --json`（仅提到项目名时用 `--text <文本>`）。仅 `verdict == "match"` 时直接执行；若是 `outside_scope_known_group` 或其它非匹配结果，先告知用户命中的房间与队友，确认后再动手。
 4. **里程碑签到（轻记忆）**：完成阶段目标或准备交接前，运行 `session-dns checkin "<一句话近况>" [--handoff "<下一步交接>"]`，刷新卡片供队友直接查看。
 5. **跨会话协作**：
-   - 在房间内拉起新 Codex 或 DSH 专家会话：`session-dns spawn <room>/<alias> [--harness codex|dsh] --role <角色> --cwd <目录> [--model <模型> --effort <档位>] --task-file <文件> [--wait]`（`--harness` 默认 `codex`）。
+   - 在房间内拉起新 Codex、DSH 或 AGY 专家会话：`session-dns spawn <room>/<alias> [--harness codex|dsh|agy] --role <角色> --cwd <目录> [--model <模型> --effort <档位>] --task-file <文件> [--wait]`（`--harness` 默认 `codex`）。
    - 按别名读队友近况：`session-dns read <room>/<alias> --last 3` 或全组搜索 `session-dns search @<room> "<关键词>"`。
    - 队尾排队派活（绝不半路 `steer`）：`session-dns send <room>/<alias> --task-file <文件> --idempotency-key <键> [--wait]`。一次性联系可用 `session-dns send codex:<UUID> --task <文本>` 或 `session-dns send dsh:<ID> --task-file <文件>`，无须建房。已登记的 ID 仍受房间校验，跨组发送需显式加 `--cross-group`。
    - 等待一个或多个队友完工（适合放后台自动唤醒，无需手动定时轮询）：`session-dns wait <room>/<alias> [...] [--all|--any] [--timeout 1800]`，或直接 `session-dns wait @<room>` 等待房间内其他所有活跃队友。
@@ -22,7 +22,7 @@ description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消
 
 Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.2-astra` 适合复杂实现和根因追查。
 
-使用 `session-dns` 创建 Codex 会话或投递前，确认本机 App Server 已在配置的 socket 上监听。直接使用 `codex-bridge` 的默认 socket 时，bridge 可自动启动受管 daemon。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex 和 DSH 支持新建和投递。AGY 可登记进房、签到、查阅历史和探测状态，Kimi 可登记和查阅历史。Claude Code 会话（`claude:<UUID>`）可登记进房、签到和查阅主对话文本，不能接收投递、被 `spawn` 创建或被 `wait` 等待。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
+使用 `session-dns` 创建 Codex 会话或投递前，确认本机 App Server 已在配置的 socket 上监听。直接使用 `codex-bridge` 的默认 socket 时，bridge 可自动启动受管 daemon。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex、DSH 和 AGY 支持新建和投递。AGY 经本机 `agy` CLI 建会话和续接回合，会话正被另一个 agy 进程打开时投递返回 `target_busy`。Kimi 可登记和查阅历史。Claude Code 会话（`claude:<UUID>`）可登记进房、签到和查阅主对话文本，不能接收投递、被 `spawn` 创建或被 `wait` 等待。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
 
 - 参数、示例与退出码见 [命令速查](references/commands.md)。
 - 模型档位、队列回执、等待和故障恢复见 [投递语义](references/semantics.md)。

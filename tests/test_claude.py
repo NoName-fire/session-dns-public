@@ -177,7 +177,8 @@ class ClaudeHistoryTests(unittest.TestCase):
 
     def test_adapter_offers_history_only(self):
         adapter = adapters_for(type("Config", (), {
-            "codex_bridge": None, "socket_path": None, "agy_address": None, "agy_token": None,
+            "db": str(self.root / "registry.sqlite3"), "codex_bridge": None, "socket_path": None,
+            "agy_address": None, "agy_token": None,
         }))["claude"]
         self.assertFalse(adapter.supports_send or adapter.supports_spawn or adapter.supports_probe)
         self.assertEqual(adapter.probe(self.session)["state"], "unknown")

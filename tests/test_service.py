@@ -99,7 +99,8 @@ class ServiceTests(unittest.TestCase):
     def test_dedup_cross_group_and_unsupported(self):
         self.error("cross_group", self.service.send, "b/worker", "task")
         self.error("cross_group", self.service.send, "codex:foreign", "task")
-        self.error("unsupported_send", self.service.send, "a/lead", "task")
+        self.service.join("a/reader", "kimi:reader")
+        self.error("unsupported_send", self.service.send, "a/reader", "task")
         self.error("unsupported_spawn", self.service.spawn, "a/test", harness="kimi")
         self.assertEqual(self.service.dispatches()["dispatches"], [])
         first = self.service.send("b/worker", "task", "milestone", cross_group=True)
@@ -120,7 +121,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(again["dispatch_id"], first["dispatch_id"])
         self.assertEqual(self.open().dispatches()["dispatches"], [first])
         self.error("idempotency_conflict", self.service.send, "codex:other", "task", "direct")
-        self.error("unsupported_send", self.service.send, "agy:unregistered", "task")
+        self.error("unsupported_send", self.service.send, "kimi:unregistered", "task")
         self.assertIsNone(self.service.resolve(f"codex:{native_id}")["id"])
         self.service.join("b/direct", f"codex:{native_id}")
         self.error("cross_group", self.service.send, f"codex://threads/{native_id}", "task", "direct")

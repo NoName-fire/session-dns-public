@@ -7,7 +7,7 @@
   - `unknown`：超过 24 小时或无法读取时间戳。
 - 加 `--live` 时，按 harness 探测本地控制面，探测失败会退回 transcript 证据并保留失败原因：
   - **Codex**：通过本地 App Server Unix socket 只读查询 `thread/loaded/list` 与 `thread/read`（不恢复线程）：`live:running`（活动轮次无挂起标记）、`live:idle`、`live:loaded`（已加载或有待处理步骤）、`offline`（`notLoaded`）。
-  - **AGY**：若当前环境有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，直连本机 `ConversationService/GetConversation`：`live:running`（`RUNNING`/`CANCELLING`）、`live:idle`、`offline`（`404 not_found`）。
+  - **AGY**：有 session-dns 投递的回合在运行时为 `live:running`。否则若当前环境有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，直连本机 `ConversationService/GetConversation`：`live:running`（`RUNNING`/`CANCELLING`）、`live:idle`、`offline`（`404 not_found`）。没有这两个变量时，本机有该会话记录为 `live:idle`，否则为 `offline`。这种情况下看不到用户在 agy 里手动发起的回合。
   - **DSH**：若本机安装并启用了 `dsh-bridge` 宿主插件，通过 `dsh-bridge status` 只读查询运行中的 Desktop App / `dsh web`：`live:running`、`live:idle`、`offline`；宿主未开启或插件未挂接时退回 transcript 证据并说明原因。
   - **Kimi**：仅提供 transcript 历史读取，不伪造 `live`。
   - **Claude Code**：仅提供主对话文本的离线读取，不伪造 `live`，因此不能作为 `wait` 的目标。状态卡每次重新读取 transcript，不缓存文本。
@@ -26,8 +26,8 @@
 
 ## 3. 投递安全、幂等与崩溃恢复
 
-- **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY / Kimi / Claude Code 在 V1 诚实返回 `unsupported_send`。
-- **跨组护栏**：已入组的调用者向其它房间发消息会被 `cross_group` 拒绝，除非显式传 `--cross-group`。原生 ID 先按本机活跃成员查找，匹配时走同样的校验。无活跃登记的 Codex 或 DSH 目标可直接发送。调用者应核对完整目标 ID 和任务范围。
+- **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY 投递由后台进程以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行；会话正被另一个 agy 进程打开时返回 `target_busy`，不会排队。Kimi / Claude Code 在 V1 诚实返回 `unsupported_send`。
+- **跨组护栏**：已入组的调用者向其它房间发消息会被 `cross_group` 拒绝，除非显式传 `--cross-group`。原生 ID 先按本机活跃成员查找，匹配时走同样的校验。无活跃登记的 Codex、DSH 或 AGY 目标可直接发送。调用者应核对完整目标 ID 和任务范围。
 - **幂等键（`--idempotency-key`）**：
   - 同一主机上，键、发送者、目标和正文相同，且原回执为 `queued`/`completed` 时，返回原回执并标记 `deduplicated`。房间目标按成员记录识别，直发目标按规范化的原生 ID 识别。
   - 同键的发送者、目标、正文或登记关系变化时，报 `idempotency_conflict`。
@@ -49,5 +49,7 @@ Codex 的 `--model` 与 `--effort` 用于 `spawn`，省略时继承本机 Codex 
 Codex 投递使用本机受管 App Server。默认 socket 尚未就绪时会自动启动。由桥创建的持久会话即使已卸载，续发时也会在受管 App Server 上恢复。Mac 上其它来源的未加载持久会话走 Desktop 队列，由持有会话的客户端消费。它可能先显示 `offline` 并结束状态等待。出现审批或待处理标记时，在目标客户端核对。
 
 DSH 投递需要本机正在运行的 Desktop 或 Web 宿主，并已启用 Cordis 插件。创建时沿用宿主的默认 preset、模型和推理设置，显式传 `--model` 或 `--effort` 可能更新宿主的默认配置。较长任务可写入受控工作区文件，使用 `--task-file`，或用短消息指明目标文件。
+
+AGY 投递需要本机 `agy` CLI。`spawn --harness agy` 会先跑完一轮只回复 READY 的建会话消息，最长等待 180 秒，`--model` 与 `--effort` 原样传给 `agy` 并用于该会话之后的每一轮。回执为 `queued` 只表示后台回合已取得或排入会话锁，回合的输出在注册库同目录的 `agy/<UUID>.log`，结果用 `read` 核对。
 
 本地超时或断连后，目标仍可能继续运行。已确认的 `queue_id` 可用来核对队列，`turn_id` 和 `client_user_message_id` 可用来定位相应轮次与消息。收到 `unconfirmed` 或 `unknown` 时先结合回执、记录和状态核对，再决定是否重试。
