@@ -12,6 +12,7 @@ Session DNS 通过 Python 3.9+ 标准库实现 `Service`。用户与脚本可以
 | DSH | `DSH_SESSION_ID` | 历史，以及由本机宿主插件提供的实时状态、创建和排队投递 |
 | AGY | `ANTIGRAVITY_CONVERSATION_ID` | 历史与本机实时状态 |
 | Kimi | `--self kimi:ID` | 历史与记录时间 |
+| Claude Code | `CLAUDE_CODE_SESSION_ID` | 进程内离线读取的主对话文本 |
 
 历史经 `session-view` 读取，Codex 和 DSH 各自用 bridge 写入。CLI 通过当前用户的环境、PATH 和可访问的本机端点运行。宿主的 shell 审批、沙箱和文件权限仍然适用。 [配置与能力](../README.md) · [状态与协议](architecture.md)
 

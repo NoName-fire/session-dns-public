@@ -58,6 +58,12 @@ def _target(member):
     return f"{member['harness']}:{member['native_id']}"
 
 
+def _page(budget, offset, snapshot):
+    # Continuation options of the in-process Claude Code reader. Other readers never see them.
+    page = {"budget": budget, "offset": offset, "snapshot": snapshot}
+    return {key: value for key, value in page.items() if value is not None}
+
+
 def _require_text(value, label):
     if not isinstance(value, str) or not value.strip():
         raise Error("empty_input", f"{label} must contain text.")
@@ -413,17 +419,22 @@ class Service:
                 find("query", query, None)
         return pages, warnings
 
-    def read(self, ref, last=5):
+    def read(self, ref, last=5, budget=None, offset=None, snapshot=None):
         if not isinstance(last, int) or last < 1:
             raise Error("invalid_last", "--last must be positive.")
-        return self.view.read(_target(self.resolve(ref)), last=last, scope=self._reader())
+        page = _page(budget, offset, snapshot)
+        return self.view.read(_target(self.resolve(ref)), last=last, scope=self._reader(), **page)
 
-    def search(self, ref, query):
+    def search(self, ref, query, budget=None, offset=None, snapshot=None):
         _require_text(query, "Query")
         reader = self._reader()
+        page = _page(budget, offset, snapshot)
         if not ref.startswith("@"):
             member = self.resolve(ref)
-            return {"results": [{"target": _target(member), "result": self.view.search(_target(member), query, scope=reader)}]}
+            return {"results": [{"target": _target(member),
+                                 "result": self.view.search(_target(member), query, scope=reader, **page)}]}
+        if page:
+            raise Error("invalid_argument", "Continue a page with the session it names, not @GROUP.")
         with self.store.snapshot():
             group = self.store.group(identity.slug(ref[1:]))
             members = self.store.members(group["id"])
@@ -438,6 +449,12 @@ class Service:
         return {"results": results}
 
     def _metadata(self, member, reader):
+        if member["harness"] == "claude":
+            # Never cache Claude Code text, and resolve its configuration directory on every call.
+            page = self.view.read(_target(member), last=1)
+            messages = page["messages"]
+            return {"last_active": page["last_time"],
+                    "snippet": _clean_snippet(messages[0]["text"]) if messages else None}
         db = self.store.db
         cached = db.execute("SELECT * FROM metadata_cache WHERE member_id=?", (member["id"],)).fetchone()
         if cached:

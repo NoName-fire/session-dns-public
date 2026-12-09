@@ -5,6 +5,7 @@ from typing import Optional
 
 from ..identity import HARNESSES, native
 from ..models import Error
+from . import claude
 
 
 _PARENT_ID_PART = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
@@ -115,14 +116,21 @@ class SessionView:
     def info(self, ref: str, scope: Optional[str] = None) -> dict:
         return self._target("info", ref, scope=scope)
 
-    def read(self, ref: str, last: int = 5, scope: Optional[str] = None) -> dict:
-        return self._target("read", ref, options=("--last", str(last)), scope=scope)
+    def read(self, ref: str, last: int = 5, scope: Optional[str] = None, **page) -> dict:
+        return self._target("read", ref, options=("--last", str(last)), scope=scope, last=last, **page)
 
-    def search(self, ref: str, query: str, scope: Optional[str] = None) -> dict:
-        return self._target("search", ref, query, scope=scope)
+    def search(self, ref: str, query: str, scope: Optional[str] = None, **page) -> dict:
+        return self._target("search", ref, query, scope=scope, **page)
 
-    def _target(self, action, ref, *values, options=(), scope=None):
+    def _target(self, action, ref, *values, options=(), scope=None, **page):
         target = native(ref)
+        if target.harness == "claude":
+            # session-view has no Claude Code reader. The transcript is read in this
+            # process on every call, without a cursor scope or a cache.
+            return claude.page(action, target.native_id, *values, **page)
+        if any(page.get(key) is not None for key in ("budget", "offset", "snapshot")):
+            raise Error("invalid_argument",
+                        "--budget-chars, --offset and --snapshot apply to Claude Code sessions only.")
         result = self._run(action, str(target), *values, options=options, scope=scope)
         if _descriptor_native(result) != target:
             raise Error(

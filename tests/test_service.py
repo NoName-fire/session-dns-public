@@ -263,6 +263,51 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(status()["state"], "unknown")
         self.assertEqual(view.info.call_count, 2)
 
+    def test_claude_member_reads_history_without_cache_or_delivery(self):
+        native = "02345678-1234-1234-1234-123456789abc"
+        target = f"claude:{native}"
+        member = self.service.join("a/claude", target.upper().replace("CLAUDE", "claude"))
+        self.assertEqual((member["harness"], member["native_id"]), ("claude", native))
+        self.error("invalid_target", self.service.join, "a/bad", "claude:abc")
+        view = self.service.view
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        view.read.return_value = {"last_time": stamp, "messages": [{"text": "latest  reply"}]}
+        for _ in range(2):
+            card = self.service.status("claude", live=True)["members"][0]
+            self.assertEqual((card["state"], card["snippet"]), ("recent", "latest reply"))
+            self.assertEqual(card["probe"]["state"], "unknown")
+        # Each card reads the transcript again and leaves no text in the registry.
+        self.assertEqual(view.read.call_args_list, [((target,), {"last": 1})] * 2)
+        view.info.assert_not_called()
+        self.assertEqual(self.service.store.db.execute("SELECT COUNT(*) FROM metadata_cache").fetchone()[0], 0)
+        view.read.return_value = {"last_time": None, "messages": []}
+        self.assertIsNone(self.service.status("claude")["members"][0]["snippet"])
+        view.read.side_effect = Error("session_not_found", "No local main transcript for this Claude UUID.")
+        self.assertIn("No local main transcript", self.service.status("claude")["members"][0]["reason"])
+
+        self.error("unsupported_send", self.service.send, "claude", "task")
+        self.error("unsupported_send", self.service.send, f"claude:{native[:-1]}0", "task")
+        self.error("unsupported_wait", self.service.wait, ["claude"])
+        self.error("unsupported_spawn", self.service.spawn, "a/new", harness="claude")
+        self.assertEqual(self.service.store.db.execute("SELECT COUNT(*) FROM dispatches").fetchone()[0], 0)
+
+    def test_claude_caller_scope_and_page_continuation(self):
+        native = "02345678-1234-1234-1234-123456789abc"
+        caller = self.open(f"claude:{native}")
+        caller.join("a/claude")
+        caller.view = view = MagicMock()
+        view.info.side_effect = Error("missing", "Transcript unavailable.")
+        self.assertEqual(caller.whoami()["self"]["alias"], "claude")
+        caller.read("worker", last=2)
+        view.read.assert_called_with("codex:worker", last=2, scope=f"manual:dns-claude-{native}")
+        caller.read("claude", offset=256, snapshot="digest")
+        view.read.assert_called_with(f"claude:{native}", last=5, scope=ANY, offset=256, snapshot="digest")
+        caller.search("claude", "needle", budget=512)
+        view.search.assert_called_with(f"claude:{native}", "needle", scope=ANY, budget=512)
+        view.search.reset_mock()
+        self.error("invalid_argument", caller.search, "@a", "needle", offset=256)
+        view.search.assert_not_called()
+
     def test_suggest_no_registry_side_effects_and_partial_search(self):
         db = self.path / "missing" / "db"
         svc = Service(Config(str(db), "test", "view", "bridge", "sock"), self_ref="agy:lead")

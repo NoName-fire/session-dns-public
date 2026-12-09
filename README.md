@@ -10,7 +10,7 @@
 
 ## 快速上手
 
-房间、别名和签到只需要 Python 3.9+ 标准库。从本仓根目录将命令加入 `PATH`。以下示例在有会话身份的 agy、Codex 或 DSH 终端里运行。
+房间、别名和签到只需要 Python 3.9+ 标准库。从本仓根目录将命令加入 `PATH`。以下示例在有会话身份的 agy、Codex、DSH 或 Claude Code 终端里运行。
 
 ```sh
 export PATH="$PWD/bin:$PATH"
@@ -59,7 +59,7 @@ session-dns dispatches
 | 发现与登记 | `suggest [QUERY] [--cwd DIR] [--include-subagents] [--timeout SECONDS]`、`join GROUP/ALIAS [self\|HARNESS:ID] [--scope DIR] [--replace] [--move]`、`leave [REF]` |
 | 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
-| 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY` |
+| 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY`。Claude Code 的截断页按结果给出的命令用 `--offset`、`--budget-chars`、`--snapshot` 续读 |
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
@@ -75,7 +75,9 @@ session-dns dispatches
 
 默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
-Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测，AGY 支持实时状态探测。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
+Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测，AGY 支持实时状态探测。
+
+Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能接收投递，也不能由 `spawn` 创建。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
 
 首次写入会把 v1 注册库原地升级到 v2，保留房间、成员和旧回执。新版本可以直接只读查询 v1。旧版 CLI 不支持 v2，回退工具版本前需考虑这点。
 

@@ -57,6 +57,13 @@ def _build_parser():
             help="bound directory or repository (repeat to specify multiple paths)",
         )
 
+    def paging(child):
+        continued = child.add_argument_group("continuing a truncated Claude Code page")
+        continued.add_argument("--budget-chars", dest="budget", type=int, metavar="N",
+                               help="characters per page, 256 to 64000 (default: 5000)")
+        continued.add_argument("--offset", type=int, metavar="N", help="characters already shown")
+        continued.add_argument("--snapshot", metavar="SHA256", help="fail if the transcript changed since that page")
+
     group = command(commands, "group", "Manage session groups")
     group_commands = group.add_subparsers(title="commands", dest="group_command", required=True)
 
@@ -143,10 +150,12 @@ def _build_parser():
     read = command(commands, "read", "Read recent messages from a session", "read")
     read.add_argument("ref")
     read.add_argument("--last", type=int, default=5, metavar="N", help="messages to read (default: 5)")
+    paging(read)
 
     search = command(commands, "search", "Search a session or all active members of a group", "search")
     search.add_argument("ref", metavar="REF|@GROUP")
     search.add_argument("query")
+    paging(search)
 
     send = command(commands, "send", "Queue a message at a turn boundary", "send")
     send.add_argument("ref", help="member alias, group/alias, or a native Codex/DSH reference")
@@ -177,6 +186,11 @@ def _build_parser():
 def _prepare_arguments(parser, args):
     if args.operation == "read" and args.last < 1:
         parser.error("--last must be a positive integer")
+    if args.operation in ("read", "search"):
+        if args.budget is not None and not 256 <= args.budget <= 64000:
+            parser.error("--budget-chars must be between 256 and 64000")
+        if args.offset is not None and args.offset < 0:
+            parser.error("--offset must not be negative")
     if args.operation == "dispatches" and args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
     if args.operation == "suggest":

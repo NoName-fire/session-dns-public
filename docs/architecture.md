@@ -15,7 +15,7 @@
 
 新注册库文件权限为 0600。卡片、缓存摘要和错误回执都可能含私有内容。SQLite schema 版本存放在 `user_version`，未知版本会报错。归档时间和创建时间均为 UTC。归档房间同时停用其全部成员。重用名字会得到新行 ID，历史回执仍指向原成员。成员对房间、投递对成员的外键同时检查记录 ID 和 host。接替已占别名需 `--replace`，迁移另一条活动绑定需 `--move`，同时发生时可指定两者。替换失败会回滚旧绑定。 [数据模型](../src/session_dns/store.py)
 
-同一主机的会话至多参加一个活动房间。DSH 的 `session-` 前缀和 Kimi 的 `session_`、主代理 `/main` 写法统一归一化，Kimi 子代理各有身份。已登记调用者的裸别名只在自己房间内解析，找不到时列出候选供明确选择。原生引用可用于直接查阅，也可用来等待支持实时探测的目标。Codex 和 DSH 另支持向无活动登记的原生 ID 投递。 [身份与引用](../src/session_dns/identity.py)
+同一主机的会话至多参加一个活动房间。DSH 的 `session-` 前缀和 Kimi 的 `session_`、主代理 `/main` 写法统一归一化，Kimi 子代理各有身份。Claude Code 只接受 `claude:<UUID>`，统一为小写。已登记调用者的裸别名只在自己房间内解析，找不到时列出候选供明确选择。原生引用可用于直接查阅，也可用来等待支持实时探测的目标。Codex 和 DSH 另支持向无活动登记的原生 ID 投递。 [身份与引用](../src/session_dns/identity.py)
 
 ## 事务、建会话与恢复
 
@@ -56,8 +56,9 @@
 | AGY | 带 CSRF 头，经 loopback 直连 POST `/product.v1.ConversationService/GetConversation`，验证返回 Conversation 的 id 和 state.runState。禁用代理转发与重定向。当前支持读取与状态探测 |
 | DSH | 通过 session-view 读取历史。创建、排队和实时探测经由 `dsh-bridge` 连接本机 DSH 宿主的 Cordis 插件。适配器校验会话与 `requestId`，将 `requestId` 归入账本的队列与消息标识 |
 | Kimi | 通过 session-view 读取历史及记录时间 |
+| Claude Code | 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下 `projects/*/<UUID>.jsonl` 的主对话，不经过 session-view。逐级以不跟随符号链接的方式打开目录和文件，不进入子代理目录，同一 UUID 出现在多个项目目录时报歧义。沿 `parentUuid` 取文件中最新的对话分支，只保留用户与助手的文本块，丢弃工具调用与结果、思考、元消息、侧链以及带注入标记的文本块。结果带快照 SHA-256，按字符预算分页，续页时核对快照。只读，不支持投递、创建和实时探测 |
 
-`status` 和 `whoami` 加 `--live` 才访问实时端点。Codex 已知 active 且无待处理标记为 `live:running`，idle 为 `live:idle`，仅确认加载或等待某个步骤为 `live:loaded`，notLoaded 为 `offline`。AGY 的 RUNNING 和 CANCELLING 返回 `live:running` 并说明原因，IDLE 返回 `live:idle`，接口明确报告会话不存在时返回 `offline`。DSH 宿主可返回 `live:running`、`live:idle` 或 `offline`。这些状态描述被查询的本地服务。探测失败保留来源和原因，并退回 transcript 证据。过去 24 小时内的记录为 `recent`，缺少可信时间或更旧为 `unknown`。文件 mtime 只用于缓存失效。缓存命中还要求 size、mtime_ns 匹配且获取未满 60 秒，限制新增日志分支导致的陈旧窗口。checkin 是独立的自报层。
+`status` 和 `whoami` 加 `--live` 才访问实时端点。Codex 已知 active 且无待处理标记为 `live:running`，idle 为 `live:idle`，仅确认加载或等待某个步骤为 `live:loaded`，notLoaded 为 `offline`。AGY 的 RUNNING 和 CANCELLING 返回 `live:running` 并说明原因，IDLE 返回 `live:idle`，接口明确报告会话不存在时返回 `offline`。DSH 宿主可返回 `live:running`、`live:idle` 或 `offline`。这些状态描述被查询的本地服务。探测失败保留来源和原因，并退回 transcript 证据。过去 24 小时内的记录为 `recent`，缺少可信时间或更旧为 `unknown`。文件 mtime 只用于缓存失效。缓存命中还要求 size、mtime_ns 匹配且获取未满 60 秒，限制新增日志分支导致的陈旧窗口。checkin 是独立的自报层。Claude Code 成员的状态卡每次重新读取 transcript，文本不进入 `metadata_cache`，配置目录也在每次调用时解析。Claude Code 调用者读取其他 harness 时，传给 session-view 的 cursor scope 为 `manual:dns-claude-<UUID>`。
 
 `suggest` 根据 cwd、Git 根目录及 `session-view find` 返回房间与未登记会话。各次查找共用超时预算，失败和截断由 `warnings`、`truncated` 和 `discovery_complete` 报告。支持子代理筛选的 session-view 可通过 `--include-subagents` 扩大宽泛查找范围。完整 ID 仍用于精确查找。 [会话发现](../src/session_dns/adapters/session_view.py)
 

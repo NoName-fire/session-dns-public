@@ -4,9 +4,10 @@ import re
 
 from .models import Error, Native
 
-HARNESSES = {"codex", "agy", "dsh", "kimi"}
+HARNESSES = {"codex", "agy", "dsh", "kimi", "claude"}
+# Each harness exports its native session ID to the commands it runs.
 _ENV = {"CODEX_THREAD_ID": "codex", "DSH_SESSION_ID": "dsh",
-        "ANTIGRAVITY_CONVERSATION_ID": "agy"}
+        "ANTIGRAVITY_CONVERSATION_ID": "agy", "CLAUDE_CODE_SESSION_ID": "claude"}
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}")
 _UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
@@ -32,11 +33,15 @@ def native(ref):
             raise Error("invalid_target", "Expected codex://threads/<UUID>.")
         return Native("codex", thread.lower())
     harness, sep, value = ref.partition(":")
+    if harness == "claude":
+        if not _UUID.fullmatch(value):
+            raise Error("invalid_target", "Expected claude:<UUID>.")
+        return Native("claude", value.lower())
     parts = value.split("/")
     if not (sep and harness in HARNESSES and
             (len(parts) == 1 or (harness == "kimi" and len(parts) == 2)) and
             all(_ID.fullmatch(part) for part in parts)):
-        raise Error("invalid_target", "Expected harness:native-id for codex, agy, dsh or kimi.")
+        raise Error("invalid_target", "Expected harness:native-id for codex, agy, dsh, kimi or claude.")
     prefix = {"dsh": "session-", "kimi": "session_"}.get(harness, "")
     core = parts[0][len(prefix):] if prefix and parts[0].startswith(prefix) else parts[0]
     if not core or not _ID.fullmatch(core):
@@ -64,6 +69,9 @@ def caller(override=None, env=None):
 def reader_scope(caller):
     if caller is None:
         return "manual:terminal"
+    if caller.harness == "claude":
+        # session-view accepts only its own harness names or a manual scope.
+        return "manual:dns-claude-" + caller.native_id
     # session-view cursor scopes cannot contain a slash, period, or more than 160 characters.
     if re.fullmatch(r"[A-Za-z0-9_-]{1,160}", caller.native_id):
         return str(caller)

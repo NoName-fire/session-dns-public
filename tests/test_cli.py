@@ -1,11 +1,15 @@
 import json
 import os
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from test_claude import write_fixture
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -103,7 +107,8 @@ class CliTests(unittest.TestCase):
         (self.root / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
         self.env = os.environ.copy()
         for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
-                     "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):
+                     "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
+                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"):
             self.env.pop(name, None)
         self.env.update({
             "HOME": str(self.root),
@@ -340,6 +345,73 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
         self.result("group", "archive", "other")
         self.assertEqual([g["name"] for g in self.result("group", "list")["groups"]], ["room"])
         self.assertIn("other [archived]", self.cli("group", "list", "--archived").stdout)
+
+    def test_claude_code_room_member_history_and_paging(self):
+        session = "50000000-0000-4000-8000-000000000005"
+        target = f"claude:{session}"
+        write_fixture(self.root / ".claude/projects", session)
+        self.create_room_and_join()
+        # A Claude Code shell identifies its own session. Two identities stay ambiguous.
+        self.env["CLAUDE_CODE_SESSION_ID"] = session.upper()
+        self.assertEqual(self.result("whoami", expected=1)["error"]["code"], "ambiguous_self")
+        del self.env["CODEX_THREAD_ID"]
+        joined = self.result("join", "room/claude", "self", "--role", "Reviewer")
+        self.assertEqual((joined["harness"], joined["native_id"]), ("claude", session))
+        self.assertEqual(self.result("whoami")["self"]["alias"], "claude")
+        self.assertEqual(self.result("join", "room/bad", "claude:abc", expected=1)["error"]["code"], "invalid_target")
+        self.result("checkin", "Offline fixture finished", "--handoff", "Use the read result")
+
+        room = self.result("read", "claude")
+        self.assertEqual([m["role"] for m in room["messages"]], ["user", "assistant", "assistant"])
+        self.assertNotIn("canary", json.dumps(room))
+        text = self.cli("read", target, "--last", "1").stdout
+        self.assertEqual(text.split("\n\n")[0], target)
+        self.assertIn("final visible", text)
+        found = self.result("search", "@room", "FINAL")["results"]
+        match = next(item["result"] for item in found if item["target"] == target)
+        self.assertEqual([m["text"] for m in match["matches"]], ["final visible"])
+        # Peers are still read through session-view, under a scope it accepts.
+        scopes = {call[call.index("--scope") + 1] for call in self.read_log("view-calls.jsonl") if "--scope" in call}
+        self.assertEqual(scopes, {f"manual:dns-claude-{session}"})
+        self.assertFalse(any(target in call for call in self.read_log("view-calls.jsonl")))
+
+        first = self.result("search", "claude", "approved", "--budget-chars", "256")["results"][0]["result"]
+        self.assertTrue(first["truncated"])
+        command = shlex.split(first["next_command"])
+        self.assertEqual(command[:2], ["session-dns", "search"])
+        rest = self.result(*command[1:])["results"][0]["result"]
+        self.assertFalse(rest["truncated"])
+        self.assertEqual(rest["matches"][0]["char_offset"], 256)
+        self.assertIn(first["next_command"], self.cli("search", "claude", "approved", "--budget-chars", "256").stdout)
+        # A query that looks like an option follows "--", so --json has to precede it.
+        dashed = json.loads(self.cli("search", "--json", "--budget-chars", "256", "--", "claude", "-a").stdout)
+        command = shlex.split(dashed["results"][0]["result"]["next_command"])
+        rest = json.loads(self.cli(command[1], "--json", *command[2:]).stdout)["results"][0]["result"]
+        self.assertEqual((rest["truncated"], rest["matches"][0]["char_offset"]), (False, 256))
+        page = self.result("read", "claude", "--last", "2", "--budget-chars", "256")
+        self.assertEqual(self.result(*shlex.split(page["next_command"])[1:])["messages"][0]["char_offset"], 256)
+        stale = self.result("read", "claude", "--offset", "256", "--snapshot", "0" * 64, expected=1)
+        self.assertEqual(stale["error"]["code"], "snapshot_changed")
+        self.assertEqual(self.result("read", "lead", "--offset", "256", expected=1)["error"]["code"], "invalid_argument")
+        for options in (("--budget-chars", "255"), ("--offset", "-1")):
+            self.assertEqual(self.result("read", "claude", *options, expected=2)["error"]["code"], "usage_error")
+
+        card = self.result("status", "claude", "--live")["members"][0]
+        self.assertEqual((card["snippet"], card["probe"]["state"], card["status_note"]),
+                         ("final visible", "unknown", "Offline fixture finished"))
+        with sqlite3.connect(self.registry) as db:
+            cached = db.execute("SELECT data FROM metadata_cache").fetchall()
+        self.assertNotIn("final visible", json.dumps(cached))
+        # The configuration directory is read on every call.
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.root / "empty-home")
+        self.assertEqual(self.result("read", "claude", expected=1)["error"]["code"], "session_not_found")
+        del self.env["CLAUDE_CONFIG_DIR"]
+
+        for code, args in (("unsupported_send", ("send", "claude", "--task", "fixture")),
+                           ("unsupported_wait", ("wait", "claude")),
+                           ("unsupported_spawn", ("spawn", "room/new", "--harness", "claude", "--cwd", self.scope))):
+            self.assertEqual(self.result(*args, expected=1)["error"]["code"], code)
+        self.assertIn("room/claude | retired", self.cli("leave").stdout)
 
     def test_bridge_pins_route_after_caller_process_dies(self):
         self.create_room_and_join()

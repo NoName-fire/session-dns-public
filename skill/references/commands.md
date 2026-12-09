@@ -36,7 +36,7 @@ session-dns suggest --cwd /path/to/proj-x --include-subagents
 ## 2. 登记、退出与签到
 
 ```sh
-# 登记当前会话（自动读取 CODEX_THREAD_ID / DSH_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID）
+# 登记当前会话（自动读取 CODEX_THREAD_ID / DSH_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID）
 session-dns join proj-x/lead self --role 架构协调
 
 # 登记其它已有会话（支持可选窄范围 --scope、--replace 顶替别名、--move 迁移已有绑定）
@@ -73,7 +73,12 @@ session-dns read "dsh:$session_id" --last 5
 # 搜索单个成员或整个房间所有活跃成员
 session-dns search proj-x/backend "migration"
 session-dns search @proj-x "migration"
+
+# Claude Code 会话由 session-dns 在进程内离线读取，只含用户与助手的文本
+session-dns read "claude:$session_id" --last 5
 ```
+
+Claude Code 的一页默认最多 5000 个字符。结果被截断时，文本末尾和 JSON 的 `next_command` 给出续页命令，形如 `session-dns read claude:<UUID> --budget-chars 5000 --offset 5000 --snapshot <SHA256> --last 5`。`--snapshot` 与上一页不一致时报 `snapshot_changed`，应从第一页重新读取。这三个选项只适用于 Claude Code 会话。
 
 ## 4. 防发错对话检查
 
@@ -116,7 +121,7 @@ session-dns spawn-cancel proj-x/backend --token <token-from-group-show>
 
 Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 
-完整 UUID 接受 `codex:<UUID>` 和 `codex://threads/<UUID>`。DSH 的 `dsh:<ID>` 可带或省略 `session-`。一次性联系未登记的会话可直接使用这些原生引用。已有房间成员仍按其当前登记确定路由和跨组校验。查阅和等待也可用原生引用。
+完整 UUID 接受 `codex:<UUID>` 和 `codex://threads/<UUID>`。DSH 的 `dsh:<ID>` 可带或省略 `session-`。Claude Code 只接受完整的 `claude:<UUID>`。一次性联系未登记的会话可直接使用这些原生引用。已有房间成员仍按其当前登记确定路由和跨组校验。查阅和等待也可用原生引用。
 
 ## 6. 退出码与环境变量
 

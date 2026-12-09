@@ -32,6 +32,22 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(child, identity.native("kimi:abc"))
         self.assertRegex(identity.reader_scope(child), r"^manual:dns-[0-9a-f]{64}$")
 
+    def test_claude_code_caller_and_reference(self):
+        raw = "02345678-1234-1234-1234-123456789abc"
+        caller = identity.caller(env={"CLAUDE_CODE_SESSION_ID": raw.upper()})
+        self.assertEqual((caller.harness, caller.native_id), ("claude", raw))
+        self.assertEqual(identity.native(f"claude:{raw.upper()}"), caller)
+        # session-view only accepts its own harness names or a manual scope.
+        self.assertEqual(identity.reader_scope(caller), f"manual:dns-claude-{raw}")
+        with self.assertRaises(Error) as ctx:
+            identity.caller(env={"CLAUDE_CODE_SESSION_ID": raw, "CODEX_THREAD_ID": raw})
+        self.assertEqual(ctx.exception.code, "ambiguous_self")
+        self.assertEqual(sorted(ctx.exception.details["variables"]), ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"])
+        self.assertEqual(identity.caller(f"claude:{raw}", {"CODEX_THREAD_ID": raw}), caller)
+        for bad in ("claude:abc", "claude:", f"claude:{raw}/main", f"claude:session-{raw}", f"claude:../{raw}"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(Error, "claude:<UUID>"):
+                identity.native(bad)
+
     def test_invalid_identifiers(self):
         for bad in ["", "two/rooms/here", "../qa", "room/-bad", "m ix/x"]:
             with self.subTest(bad=bad), self.assertRaises(Error):

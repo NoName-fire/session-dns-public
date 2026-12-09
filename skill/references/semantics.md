@@ -10,6 +10,7 @@
   - **AGY**：若当前环境有 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，直连本机 `ConversationService/GetConversation`：`live:running`（`RUNNING`/`CANCELLING`）、`live:idle`、`offline`（`404 not_found`）。
   - **DSH**：若本机安装并启用了 `dsh-bridge` 宿主插件，通过 `dsh-bridge status` 只读查询运行中的 Desktop App / `dsh web`：`live:running`、`live:idle`、`offline`；宿主未开启或插件未挂接时退回 transcript 证据并说明原因。
   - **Kimi**：仅提供 transcript 历史读取，不伪造 `live`。
+  - **Claude Code**：仅提供主对话文本的离线读取，不伪造 `live`，因此不能作为 `wait` 的目标。状态卡每次重新读取 transcript，不缓存文本。
 - **签到层（`checkin`）独立于实时探测**：只记录你主动写下的 `status_note`（一句话近况）和 `handoff_note`（交接事项），零额外后台模型费用。
 
 ## 2. 身份、别名与作用域判定
@@ -25,7 +26,7 @@
 
 ## 3. 投递安全、幂等与崩溃恢复
 
-- **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY / Kimi 在 V1 诚实返回 `unsupported_send`。
+- **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY / Kimi / Claude Code 在 V1 诚实返回 `unsupported_send`。
 - **跨组护栏**：已入组的调用者向其它房间发消息会被 `cross_group` 拒绝，除非显式传 `--cross-group`。原生 ID 先按本机活跃成员查找，匹配时走同样的校验。无活跃登记的 Codex 或 DSH 目标可直接发送。调用者应核对完整目标 ID 和任务范围。
 - **幂等键（`--idempotency-key`）**：
   - 同一主机上，键、发送者、目标和正文相同，且原回执为 `queued`/`completed` 时，返回原回执并标记 `deduplicated`。房间目标按成员记录识别，直发目标按规范化的原生 ID 识别。
