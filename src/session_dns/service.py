@@ -46,6 +46,15 @@ def _saw_end(waited):
                                            for m in waited["members"])
 
 
+def _helper_interval(default):
+    """The polling interval of a detached helper: SESSION_DNS_HELPER_INTERVAL (seconds, for tests) or default."""
+    try:
+        value = float(os.environ.get("SESSION_DNS_HELPER_INTERVAL", ""))
+    except ValueError:
+        return default
+    return value if 0 < value < default else default
+
+
 def _scope(foreign):
     """Where the mail check lists comes from, and where a reply goes: facts, not instructions."""
     return ("Mail here is from sessions registered in this machine's registry"
@@ -762,6 +771,7 @@ class Service:
                         seen.add(key)
                         targets.append(member)
             else:
+                self._refuse_remote(ref, None, command="wait")
                 member = self._resolve(ref)
                 key = (member["harness"], member["native_id"])
                 if key not in seen:
@@ -1000,7 +1010,8 @@ class Service:
 
     def _message(self, row):
         sender = self._sender(row)
-        message = {"id": row["dispatch_id"], "kind": row["kind"], "form": row["form"],
+        message = {"id": row["dispatch_id"], "dispatch_id": row["dispatch_id"], "kind": row["kind"],
+                   "form": row["form"],
                    "from": self._sender_label(row), "to": self._addressee_label(row),
                    "created_at": row["created_at"], "body": row["body"], "reply_to": row["reply_to"],
                    "read_at": row["read_at"], "delivery_status": row["delivery_status"],
@@ -1318,11 +1329,15 @@ class Service:
             raise Error("machine_not_found", f"No machine {name} is registered. Add it with machine add.")
         return dict(row)
 
-    def _refuse_remote(self, ref, hint, code="remote_ref"):
+    def _refuse_remote(self, ref, hint, code="remote_ref", command=None):
         """Commands other than send and reply work on this machine only."""
         prefix = ref.partition(":")[0]
         if ":" in ref and prefix not in identity.HARNESSES and self.store.version >= 4 and self.store.db.execute(
                 "SELECT 1 FROM machines WHERE host=? AND name=?", (self.config.host, prefix)).fetchone():
+            if command:
+                # Not a lookup that `on` could answer: the command itself does not reach other machines.
+                raise Error(code, f"{command} is not available for a session on another machine ({ref}).",
+                            machine=prefix)
             raise Error(code, f"{prefix} is another machine. {hint}", machine=prefix)
 
     def _destination(self, ref):
@@ -1645,6 +1660,7 @@ class Service:
         """Deliver the mail notice again to a target with unread wake mail."""
         with self.store.routing() as routing_fd:
             with self.store.snapshot():
+                self._refuse_remote(ref, None, command="nudge")
                 member = self.resolve(ref)
                 target = Native(member["harness"], member["native_id"])
                 rows = [] if self.store.version < 3 else self.store.db.execute(
@@ -2051,7 +2067,7 @@ class Service:
         log_path = watch / f"{dispatch_id}.log"
         caller = self._caller()
         job = {"config": dataclasses.asdict(self.config), "self": str(caller) if caller else None,
-               "dispatch_id": dispatch_id, "timeout": _SUPERVISE_TIMEOUT}
+               "dispatch_id": dispatch_id, "timeout": _SUPERVISE_TIMEOUT, "interval": _helper_interval(5.0)}
         record = {"dispatch_id": dispatch_id, "log": str(log_path)}
         return {**record, **self._detach(_SUPERVISOR, job, log_path, "the supervisor")}
 
@@ -2143,11 +2159,13 @@ class Service:
         record = {"target": str(target), "log": str(log_path)}
         if _held(path):
             return {**record, "status": "running"}
-        job = {"config": dataclasses.asdict(self.config), "target": str(target)}
-        return {**record, **(self._detach(_WAKER, job, log_path, "the waker") or {"status": "started"})}
+        job = {"config": dataclasses.asdict(self.config), "target": str(target),
+               "interval": _helper_interval(_WAKE_INTERVAL)}
+        return {**record, **self._detach(_WAKER, job, log_path, "the waker")}
 
     def _detach(self, bootstrap, job, log_path, what):
-        """Run bootstrap in a new session that outlives the CLI. Returns {"error": ...} on failure, else {}."""
+        """Run bootstrap in a new session that outlives the CLI. Returns {"status": "started"}, or
+        {"status": "failed", "error": ...}."""
         try:
             log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -2168,8 +2186,8 @@ class Service:
                 runner.wait()
                 raise
         except (OSError, subprocess.SubprocessError) as exc:
-            return {"error": f"Could not start {what}: {exc}"}
-        return {}
+            return {"status": "failed", "error": f"Could not start {what}: {exc}"}
+        return {"status": "started"}
 
     # Other machines: registration, the outbox, pulling it, following remote dispatches
 
@@ -2561,8 +2579,9 @@ class Service:
         record = {"machine": machine, "log": str(log_path)}
         if _held(path):
             return {**record, "status": "running"}
-        job = {"config": dataclasses.asdict(self.config), "machine": machine}
-        return {**record, **(self._detach(_FOLLOWER, job, log_path, "the follower") or {"status": "started"})}
+        job = {"config": dataclasses.asdict(self.config), "machine": machine,
+               "interval": _helper_interval(_FOLLOW_INTERVAL)}
+        return {**record, **self._detach(_FOLLOWER, job, log_path, "the follower")}
 
     def spawn_cancel(self, ref, token):
         name, alias = identity.qualified(ref)
@@ -2688,7 +2707,8 @@ def _supervise_main():
     print(json.dumps({"event": "started", "dispatch_id": job["dispatch_id"], "pid": os.getpid()}), flush=True)
     # Wait on a read-only registry, so the supervisor creates no files until it has something to send.
     service = Service(Config(**job["config"]), self_ref=job["self"], readonly=True)
-    _helper(service, lambda s: s.supervise(job["dispatch_id"], timeout=job["timeout"]))
+    _helper(service, lambda s: s.supervise(job["dispatch_id"], timeout=job["timeout"],
+                                           interval=job.get("interval") or 5.0))
     return 0
 
 
@@ -2706,7 +2726,8 @@ def _wake_main():
     _detached()
     print(json.dumps({"event": "started", "target": job["target"], "pid": os.getpid()}), flush=True)
     # The waker acts for no session. An explicit self keeps the inherited environment from naming one.
-    _helper(Service(Config(**job["config"]), self_ref=job["target"]), lambda s: s.wake_later(job["target"]))
+    _helper(Service(Config(**job["config"]), self_ref=job["target"]),
+            lambda s: s.wake_later(job["target"], interval=job.get("interval") or _WAKE_INTERVAL))
     return 0
 
 
@@ -2717,5 +2738,5 @@ def _follow_main():
     print(json.dumps({"event": "started", "machine": job["machine"], "pid": os.getpid()}), flush=True)
     service = Service(Config(**job["config"]))
     service.remember = False
-    _helper(service, lambda s: s.follow(job["machine"]))
+    _helper(service, lambda s: s.follow(job["machine"], interval=job.get("interval") or _FOLLOW_INTERVAL))
     return 0

@@ -126,7 +126,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用已安装的 `herdr`、`orca`，`claude-inbox` 须写明才启用；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用已安装的 `herdr`、`orca`，`claude-inbox` 须写明才启用；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HELPER_INTERVAL` 调小后台进程的轮询间隔，供测试使用；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
 Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 

@@ -588,9 +588,11 @@ def _receipt(result):
 
 
 def _watch_line(watch):
+    # A remote dispatch is watched by the follower of its machine, a local one by its own supervisor.
+    name = "follower" if watch.get("machine") else "supervisor"
     if watch.get("error"):
-        return f"supervisor: {_one_line(watch['error'])}"
-    return f"supervisor: started, log {watch['log']}"
+        return f"{name}: {_one_line(watch['error'])}"
+    return f"{name}: {watch.get('status') or 'started'}, log {watch['log']}"
 
 
 def _message_text(message, sent=False):

@@ -131,6 +131,8 @@ class CliTests(unittest.TestCase):
             "SESSION_DNS_TEST_ROOT": str(self.root),
             # A front-end on the machine running the tests must not take part.
             "SESSION_DNS_HOSTS": "",
+            # Detached helpers poll at 0.2 s, so a test waits for their outcome, not for their interval.
+            "SESSION_DNS_HELPER_INTERVAL": "0.2",
             "PYTHONDONTWRITEBYTECODE": "1",
             **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.root)),
         })
@@ -775,5 +777,7 @@ else:
                                                "these machines."))
         message, = self.result("check")["messages"]
         self.assertEqual(message["reply_to"], receipt["dispatch_id"])
+        self.assertEqual(message["dispatch_id"], message["id"])
+        self.assertEqual(receipt["watch"]["status"], "started")
         self.assertEqual(self.result("check")["messages"], [])
         self.assertEqual(self.result("whoami")["self"]["unread"], 0)

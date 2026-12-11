@@ -85,7 +85,7 @@ class RemoteCase(unittest.TestCase):
         self.command = " ".join(shlex.quote(part) for part in CLI)
         self.beta_env = {
             "SESSION_DNS_DB": str(self.path / "beta.sqlite3"), "SESSION_DNS_HOST": "beta-host",
-            "SESSION_DNS_HOSTS": "", "SESSION_DNS_SSH": self.ssh,
+            "SESSION_DNS_HOSTS": "", "SESSION_DNS_SSH": self.ssh, "SESSION_DNS_HELPER_INTERVAL": "0.2",
             "SESSION_DNS_DSH_BRIDGE": self.executable("dsh-bridge", FAKE_DSH),
             "SESSION_DNS_SESSION_VIEW": str(self.path / "absent-view"), "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -293,7 +293,11 @@ class MailTests(RemoteCase):
         self.error("unsupported_wait", self.lead.send, "beta:room/worker", "x", wait=True)
         self.error("unsupported_spawn", self.lead.spawn, "beta:room/child", prompt="x")
         self.error("remote_ref", self.lead.status, "beta:room/worker")
-        self.error("remote_ref", self.lead.nudge, "beta:room/worker")
+        # nudge and wait do not reach another machine at all; on would not help.
+        for method in (self.lead.nudge, self.lead.wait):
+            refused = self.error("remote_ref", method, "beta:room/worker")
+            self.assertEqual(refused.message, f"{method.__name__} is not available for a session on another "
+                                              "machine (beta:room/worker).")
         self.error("unknown_machine", self.lead.send, "gamma:room/worker", "x")
         self.error("idempotency_conflict", self.lead.send, "beta:room/worker", "other", idempotency_key="k1",
                    notify=False)

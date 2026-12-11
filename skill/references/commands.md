@@ -160,6 +160,7 @@ session-dns tree --watch          # 每 3 秒重绘，Ctrl-C 结束；可加 --l
 session-dns send proj-x/backend --kind note '主干已合并，可以 rebase'
 
 # 目标停下却未汇报时，给自己留一封 settled 信件（spawn 在有身份时默认开启，--no-notify 关闭）
+# 回执的 watch 带 status 和 log；文本输出本机目标显示 supervisor: started，其他机器的目标显示 follower: started|running
 session-dns send proj-x/backend --task-file task.md --notify
 session-dns spawn proj-x/qa --role 测试 --task-file qa.md --no-notify
 ```
@@ -185,9 +186,9 @@ session-dns on lab -- tree
 session-dns on lab -- read proj-x/backend --last 3
 ```
 
-对方收到的信件 `from` 为 `机器名:别名`（对方登记了本机时）或 `本机主机名:harness:原生ID`。对方回复或用 `report --done '<摘要>' --to <本机主机名>:<harness>:<原生ID>` 汇报时，信件存在对方的发件箱里，等本机 `sync` 或跟进进程取回。本机回复取回的信件时自动经 ssh 送回。ssh 未能运行命令时回执为 `failed`，命令开始后超时为 `unknown`，用同一 `--idempotency-key` 重试不会重复投递。远程目标不支持 `--wait`、`spawn`、`nudge`；`on` 只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。
+对方收到的信件 `from` 为 `机器名:别名`（对方登记了本机时）或 `本机主机名:harness:原生ID`。对方回复或用 `report --done '<摘要>' --to <本机主机名>:<harness>:<原生ID>` 汇报时，信件存在对方的发件箱里，等本机 `sync` 或跟进进程取回。本机回复取回的信件时自动经 ssh 送回。ssh 未能运行命令时回执为 `failed`，命令开始后超时为 `unknown`，用同一 `--idempotency-key` 重试不会重复投递。远程目标不支持 `--wait`、`spawn`；`nudge` 和 `wait` 对远程目标报 `remote_ref`：`… is not available for a session on another machine`；`on` 只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。
 
-`check` 的每条信件包含 `id`、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，若已启用的宿主（Herdr、Orca，或写明后的 Claude Code 收件箱）能定位它就经宿主送达提示；否则 `task` 报 `unsupported_send`，`question` 留信。`note` 总是留信且不提示，`--kind note --form inline` 报 `invalid_form`。前端都回答忙时回执为 `stored`，`notice.deferred` 为真，`notice.waker` 给出后台唤醒进程的日志路径。`tree` 的节点带 `shown`（如 `herdr w1:p2`），文本输出末行给出 `session-dns read <ref> --last N`。
+`check` 的每条信件包含 `id`（另有同值的 `dispatch_id`）、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，若已启用的宿主（Herdr、Orca，或写明后的 Claude Code 收件箱）能定位它就经宿主送达提示；否则 `task` 报 `unsupported_send`，`question` 留信。`note` 总是留信且不提示，`--kind note --form inline` 报 `invalid_form`。前端都回答忙时回执为 `stored`，`notice.deferred` 为真，`notice.waker` 给出后台唤醒进程的日志路径。`tree` 的节点带 `shown`（如 `herdr w1:p2`），文本输出末行给出 `session-dns read <ref> --last N`。
 
 Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题，AGY 只把它写进建会话的首条消息。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 
@@ -202,4 +203,5 @@ Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色�
   - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET` / `SESSION_DNS_AGY`：覆盖依赖命令或本机 bridge Unix socket 路径。
   - `SESSION_DNS_HOSTS`：逗号分隔的宿主名（`claude-inbox`、`herdr`、`orca`），空值停用；未设置时启用已安装的 `herdr`、`orca`。`claude-inbox` 默认关闭：Claude Code 会把这类消息扣下等用户批准，除非接收会话的 `crossSessionInbound` 设置接受，这由用户决定；写明后才启用，`queued` 只表示已写入 socket。
   - `SESSION_DNS_SSH`：到其他机器所用的 ssh 可执行文件，未设置时从 PATH 查找。
+  - `SESSION_DNS_HELPER_INTERVAL`：后台监督、唤醒和跟进进程的轮询间隔（秒），只能比默认值小，供测试使用。
   - `SESSION_DNS_HERDR` / `SESSION_DNS_ORCA`：前端可执行文件，未设置时从 PATH 查找。

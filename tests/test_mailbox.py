@@ -807,9 +807,29 @@ class MailboxTests(unittest.TestCase):
         self.assertIn("session-dns inbox", ctx.exception.message)
         self.assertIn("--to REF", ctx.exception.message)
 
+    def test_watchers_are_named_and_poll_as_the_job_says(self):
+        from session_dns.cli import _watch_line
+        self.assertEqual(_watch_line({"dispatch_id": "d", "log": "w/d.log", "status": "started"}),
+                         "supervisor: started, log w/d.log")
+        self.assertEqual(_watch_line({"machine": "beta", "log": "w/m.log", "status": "running"}),
+                         "follower: running, log w/m.log")
+        self.assertEqual(_watch_line({"machine": "beta", "log": "w/m.log", "status": "failed", "error": "no fork"}),
+                         "follower: no fork")
+        jobs = []
+        with patch.object(Service, "_detach", side_effect=lambda boot, job, log, what: jobs.append(job) or
+                          {"status": "started"}):
+            with patch.dict(os.environ, {"SESSION_DNS_HELPER_INTERVAL": "0.2"}):
+                self.assertEqual(self.lead._start_supervisor("d")["status"], "started")
+                self.lead._start_follower("beta")
+                self.lead._start_waker(Native("codex", "worker"))
+            with patch.dict(os.environ, {"SESSION_DNS_HELPER_INTERVAL": "nonsense"}):
+                self.lead._start_supervisor("d")
+        self.assertEqual([job["interval"] for job in jobs], [0.2, 0.2, 0.2, 5.0])
+
     def test_check_says_where_mail_comes_from(self):
         self.lead.send("worker", "plan", form="wake")
         checked = self.worker.check()
+        self.assertEqual(checked["messages"][0]["dispatch_id"], checked["messages"][0]["id"])
         self.assertEqual(checked["scope"], "Mail here is from sessions registered in this machine's registry. "
                                            "session-dns reply writes to the same registry; it does not leave "
                                            "these machines.")
