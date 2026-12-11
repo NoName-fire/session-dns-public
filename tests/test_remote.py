@@ -406,7 +406,7 @@ class FollowTests(RemoteCase):
         self.downgrade()
         started = self.lead._start_follower("beta")
         log = Path(started["log"])
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60  # Bounds a broken run only; the loop ends as soon as the log does.
         while time.monotonic() < deadline and "registry_changed" not in log.read_text(encoding="utf-8"):
             time.sleep(0.1)
         events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -556,7 +556,7 @@ class FollowTests(RemoteCase):
         started = self.lead._start_follower("beta")
         log = Path(started["log"])
         self.assertEqual((started["status"], log.parent), ("started", self.path / "watch"))
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60  # Bounds a broken run only; the loop ends as soon as the log does.
         while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
             time.sleep(0.1)
         self.assertIn('"status": "done"', log.read_text(encoding="utf-8"))

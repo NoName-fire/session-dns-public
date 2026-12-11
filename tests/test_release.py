@@ -153,8 +153,8 @@ class ReleaseTests(unittest.TestCase):
         args = [sys.executable, "-B", str(SCRIPT), *map(str, self.args("install"))]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
             with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as second:
-                first_out, first_err = first.communicate(timeout=15)
-                second_out, second_err = second.communicate(timeout=15)
+                first_out, first_err = first.communicate(timeout=60)
+                second_out, second_err = second.communicate(timeout=60)
         self.assertEqual(0, first.returncode, first_err)
         self.assertEqual(0, second.returncode, second_err)
         self.assertEqual(json.loads(first_out), json.loads(second_out))

@@ -15,6 +15,9 @@ from test_claude import write_fixture
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 CALLER = "codex:10000000-0000-0000-0000-000000000000"
+# Detached helpers and fake bridges are checked by polling for their outcome. The deadline only bounds a broken
+# run, so it is generous: a loaded machine must not turn a slow helper into a failure.
+PATIENCE = 60
 SPAWNED = "20000000-0000-0000-0000-000000000000"
 OTHER = "codex:30000000-0000-0000-0000-000000000000"
 
@@ -142,7 +145,7 @@ class CliTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(WORKSPACE / "bin/session-dns"), *map(str, args)],
             cwd=self.scope, env=self.env, input=stdin, encoding="utf-8", capture_output=True,
-            timeout=15, check=False,
+            timeout=PATIENCE, check=False,
         )
         self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
         return result
@@ -503,13 +506,13 @@ import os, time
 from pathlib import Path
 root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
 (root / "ready").touch()
-deadline = time.monotonic() + 6
+deadline = time.monotonic() + 120
 while time.monotonic() < deadline and not (root / "finish").exists():
     time.sleep(0.01)
 (root / "finished").touch()
 """)
         def await_file(name):
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + PATIENCE
             while not (self.root / name).exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue((self.root / name).exists(), name)
@@ -522,7 +525,7 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         try:
             await_file("ready")
             process.kill()
-            process.wait(timeout=5)
+            process.wait(timeout=PATIENCE)
             refusal = self.result("join", "next/helper", OTHER, "--move", expected=1)
             self.assertEqual(refusal["error"]["code"], "routing_busy")
             replay = self.result("send", "helper", "fixture", "--idempotency-key", "interrupted", expected=1)
@@ -531,17 +534,18 @@ while time.monotonic() < deadline and not (root / "finish").exists():
             (self.root / "finish").touch()
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=PATIENCE)
             await_file("finished")
         # The helper writes its marker just before exiting and closing inherited descriptors.
-        for _ in range(20):
+        deadline = time.monotonic() + PATIENCE
+        while True:
             result = subprocess.run([sys.executable, str(WORKSPACE / "bin/session-dns"), "join",
                                      "next/helper", OTHER, "--move", "--json"], cwd=self.scope, env=self.env,
-                                    capture_output=True, timeout=5)
-            if result.returncode == 0:
+                                    capture_output=True, timeout=PATIENCE)
+            if result.returncode == 0 or time.monotonic() > deadline:
                 break
             self.assertEqual(json.loads(result.stdout)["error"]["code"], "routing_busy")
-            time.sleep(0.01)
+            time.sleep(0.05)
         self.assertEqual(result.returncode, 0)
 
     def test_fake_spawn_task_and_guarded_delivery(self):
@@ -704,9 +708,9 @@ else:
         self.assertIn("target busy, notice deferred", self.cli("send", "claude", "ok?", "--kind", "question").stdout)
         self.assertIn("quiet note, no notice", self.cli("send", "claude", "fyi", "--kind", "note").stdout)
         agents("idle")
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + PATIENCE
         while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
-            time.sleep(0.2)
+            time.sleep(0.1)
         self.assertIn('"status": "notified"', log.read_text(encoding="utf-8"))
         prompts = [argv for argv in self.read_log("herdr-calls.jsonl") if "prompt" in argv]
         self.assertEqual(len(prompts), 1)
@@ -722,13 +726,15 @@ else:
                       text)
         self.assertTrue(text.rstrip().endswith("History of a node: session-dns read <ref> --last N"))
         self.assertEqual(self.result("tree", "--watch", "0", expected=2)["error"]["code"], "usage_error")
+        # A suite started as a background job runs with SIGINT ignored, and a child inherits that: give the
+        # watcher the default disposition so the Ctrl-C below reaches it.
         watcher = subprocess.Popen([sys.executable, str(WORKSPACE / "bin/session-dns"), "tree", "--watch", "0.2"],
                                    cwd=self.scope, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   encoding="utf-8")
+                                   encoding="utf-8", preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(watcher.kill)
         frames = [watcher.stdout.readline() for _ in range(40)]
         watcher.send_signal(signal.SIGINT)
-        out, err = watcher.communicate(timeout=10)
+        out, err = watcher.communicate(timeout=PATIENCE)
         self.assertEqual((watcher.returncode, err), (0, ""))
         output = "".join(frames) + out
         self.assertGreaterEqual(output.count("session-dns tree, every 0.2s"), 2)
@@ -750,7 +756,7 @@ else:
         self.assertEqual(log.parent, self.registry.parent / "watch")
         # The supervisor holds no routing lock while it waits.
         self.result("join", "room/helper", OTHER)
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + PATIENCE
         while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
             time.sleep(0.1)
         self.assertIn('"status": "settled"', log.read_text(encoding="utf-8"))

@@ -85,7 +85,7 @@ class AgyAdapterTests(AgyCase):
                         agy=str(executable or self.executable), **changes)
         return adapters_for(config)["agy"]
 
-    def settle(self, native, timeout=20):
+    def settle(self, native, timeout=60):
         deadline = time.monotonic() + timeout
         while self.adapter.probe(native)["state"] == "live:running":
             self.assertLess(time.monotonic(), deadline, "the fake turn did not finish")
@@ -150,7 +150,7 @@ class AgyAdapterTests(AgyCase):
         os.environ["FAKE_AGY_SLEEP"] = "1"
         self.assertEqual(self.adapter.send(native, "first")["status"], "queued")
         self.assertEqual(self.adapter.send(native, "second")["status"], "queued")
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         while len(self.calls()) < 3:
             self.assertLess(time.monotonic(), deadline, "both turns were not delivered")
             time.sleep(0.05)
@@ -177,7 +177,7 @@ class AgyAdapterTests(AgyCase):
             self.adapter.send(native, "hello")
         finally:
             os.chdir(previous)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while not self.calls():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
@@ -200,7 +200,7 @@ class AgyAdapterTests(AgyCase):
             os.close(ours)
         finally:
             os.close(holder)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while len(self.calls()) < 2:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
