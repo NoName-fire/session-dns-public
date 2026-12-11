@@ -50,7 +50,7 @@
 
 幂等键在主机内匹配由发送身份、发送成员行、接收目标和正文共同计算的 SHA-256。kind 不是 `task` 或带 `reply_to` 时，二者也计入摘要，原有回执的摘要不变。`stored` 与 `queued`、`completed` 一样视为已完成，重复请求返回原回执。已登记目标使用成员行，直发使用规范化原生 ID。相同请求已有 `queued` 或 `completed` 时返回原回执并标记 `deduplicated`。同键异请求报冲突，其余已尝试状态均阻止同键再次投递。未指定键时每次生成新 UUID。进程可能在外部接受写入之后、回填账本之前退出，人工确认前应保留原键。守卫拒绝发生在投递之前，此时没有 dispatch 行。
 
-`wait` 在开始时将引用解析为原生会话，随后轮询适配器，支持 `--all` 和 `--any`。房间引用 `@GROUP` 会跳过调用者自己。`send --wait` 和 `spawn --wait` 在保存投递回执并释放路由锁后等待，并留出短暂的启动宽限期。返回的 `settled` 表示会话达到 `live:idle`、`offline` 或 `live:loaded`。特定消息的处理结果可结合账本回执与历史记录核对。 [等待与恢复](../skill/references/semantics.md)
+`wait` 在开始时将引用解析为原生会话，随后每轮对每个目标调用与监督进程相同的 `_observation`，并以每个目标一个 `_Watch` 判断是否结束，支持 `--all` 和 `--any`。房间引用 `@GROUP` 会跳过调用者自己。`send --wait` 和 `spawn --wait` 在保存投递回执并释放路由锁后等待，并留出短暂的启动宽限期。返回的 `settled` 表示目标按该规则结束：harness 的 `live:idle`/`live:loaded`，前端判定的 `idle` 或 `gone`（卡片带 `observed` 前端名），见过 live 之后的 `offline`，或从未见过 live 的 `offline`（卡片 `observed` 为 false，结束未被观察到）。harness 与前端都无法显示的目标报 `unsupported_wait`。特定消息的处理结果可结合账本回执与历史记录核对。 [等待与恢复](../skill/references/semantics.md)
 
 ## 派生关系与完工通知
 

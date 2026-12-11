@@ -409,6 +409,91 @@ class FrontEndSupervisorTests(HostCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM dispatches WHERE kind='settled'").fetchone()[0], 0)
 
 
+class FakeTime:
+    """Stands in for the service module's time: monotonic moves only when the service sleeps."""
+
+    def __init__(self, on_sleep=None):
+        self.now, self.on_sleep, self.sleeps = 0.0, on_sleep, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep(len(self.sleeps))
+
+    def __getattr__(self, name):
+        import time
+        return getattr(time, name)
+
+
+class WaitTests(HostCase):
+    """wait follows the same end-of-turn rule as the supervisor."""
+
+    def setUp(self):
+        super().setUp()
+        self.lead = Service(self.config, self_ref="agy:lead")
+        self.addCleanup(self.lead.close)
+        self.lead.group_create("room", [self.path])
+        self.lead.join("room/lead")
+        self.lead.join("room/claude", str(NATIVE))
+
+    def shows(self, status):
+        agents = [agent("w1:p2", status, SESSION)] if status else []
+        self.state("herdr", sessions=[{"name": "main", "running": True}], agents={"main": agents})
+
+    def wait(self, states, **options):
+        states = list(states)
+        self.shows(states.pop(0) if len(states) > 1 else states[0])
+        clock = FakeTime(lambda n: self.shows(states.pop(0) if len(states) > 1 else states[0]))
+        with patch("session_dns.service.time", clock):
+            result = self.lead.wait(["room/claude"], timeout=options.pop("timeout", 600), interval=5, **options)
+        return result, result["members"][0], clock
+
+    def test_a_session_only_a_front_end_shows_is_waitable(self):
+        result, card, clock = self.wait(["working", "working", "idle", "idle"])
+        self.assertEqual((result["settled"], result["timed_out"], clock.now), (["room/claude"], False, 15.0))
+        self.assertEqual((card["state"], card["observed"], card["source"]), ("idle", "herdr", "herdr"))
+        from session_dns.cli import _wait_result
+        self.assertIn("room/claude: idle, observed in herdr", _wait_result(result))
+        # A closed pane ends the wait as gone.
+        result, card, _ = self.wait(["working", None])
+        self.assertEqual((card["state"], card["observed"]), ("gone", "herdr"))
+        # Idle from the start ends after the front-end grace period.
+        _, card, clock = self.wait(["idle"])
+        self.assertEqual((card["state"], clock.now), ("idle", 20.0))
+
+    def test_no_probe_and_no_front_end_cannot_be_waited_on(self):
+        with self.assertRaises(Error) as ctx:
+            self.wait([None])
+        self.assertEqual(ctx.exception.code, "unsupported_wait")
+        self.assertIn("room/claude", ctx.exception.message)
+        self.assertIn("no front-end shows it", ctx.exception.message)
+
+    def test_offline_never_seen_live_returns_but_says_so(self):
+        adapter = MagicMock(supports_probe=True)
+        adapter.probe.return_value = {"state": "offline", "source": "claude", "reason": "not loaded"}
+        self.lead.adapters["claude"] = adapter
+        result, card, _ = self.wait([None])
+        self.assertEqual((result["settled"], card["state"], card["observed"]), (["room/claude"], "offline", False))
+        from session_dns.cli import _wait_result
+        self.assertIn("room/claude: not seen live; a session hosted in a terminal outside Herdr and Orca may still "
+                      "be working", _wait_result(result))
+        # Offline while a front-end shows it working: the front-end decides.
+        result, card, clock = self.wait(["working", "idle", "idle"])
+        self.assertEqual((card["state"], card["observed"], clock.now), ("idle", "herdr", 10.0))
+        # Seen running, then offline: the turn ended, observed by the harness.
+        states = iter([{"state": "live:running", "source": "claude", "reason": "busy"},
+                       {"state": "offline", "source": "claude", "reason": "unloaded"}])
+        adapter.probe.side_effect = lambda _: next(states)
+        self.lead.hosts = hosts.enabled(self.config)  # Hosts that never showed this session.
+        _, card, _ = self.wait([None])
+        self.assertEqual(card["state"], "offline")
+        self.assertNotIn("observed", card)
+
+
 class Inbox:
     """A Unix socket server standing in for a Claude Code session's inbox."""
 

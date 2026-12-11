@@ -697,6 +697,12 @@ def _wait_result(result):
     if pending:
         header += f" | pending={', '.join(pending)}"
     cards = _status({"members": result.get("members", [])})
+    for member in result.get("members", []):
+        ref = _member_ref(member) or _native_ref(member)
+        if member.get("observed") is False:
+            cards += f"\n  {ref}: not seen live; a session hosted in a terminal outside Herdr and Orca may still be working"
+        elif member.get("observed"):
+            cards += f"\n  {ref}: {member.get('state')}, observed in {member['observed']}"
     return f"{header}\n{cards}" if cards else header
 
 

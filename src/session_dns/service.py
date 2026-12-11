@@ -750,50 +750,54 @@ class Service:
         with self.store.snapshot():
             targets = self._wait_targets(refs)
 
-        for member in targets:
-            adapter = self.adapters.get(member["harness"])
-            if not adapter or not getattr(adapter, "supports_probe", False):
-                raise Error("unsupported_wait", f"{member['harness']} does not support live state probing.")
-
+        # The same end-of-turn rule as the supervisor: the harness while it reports a live state, else the
+        # front-ends; offline proves an end only after this wait saw the target live.
         started = time.monotonic()
         deadline = started + timeout
         grace_until = started + min(start_grace, timeout)
-        saw_running = {}
-        unknown_streaks = {}
-        last_probes = {}
+        watches = {(m["harness"], m["native_id"]): {"watch": _Watch(started, start_grace, 1), "unknown": 0,
+                                                     "shown": False, "probe": None, "end": None} for m in targets}
         settled_keys = set()
         timed_out = False
 
         while True:
-            now = time.monotonic()
             for member in targets:
                 key = (member["harness"], member["native_id"])
                 if key in settled_keys:
                     continue
-                try:
-                    probe = self.adapters[member["harness"]].probe(member["native_id"])
-                except Error as exc:
-                    probe = {"state": "unknown", "reason": exc.message, "source": member["harness"]}
-                last_probes[key] = probe
-                state = probe.get("state", "unknown")
-                if state in _ACTIVE_WAIT_STATES:
-                    saw_running[key] = True
-                    unknown_streaks[key] = 0
-                elif state in _SETTLED_WAIT_STATES:
-                    unknown_streaks[key] = 0
-                    if saw_running.get(key) or now >= grace_until:
-                        settled_keys.add(key)
-                else:
-                    streak = unknown_streaks.get(key, 0) + 1
-                    unknown_streaks[key] = streak
-                    if streak >= _WAIT_MAX_UNKNOWN_STREAK:
+                native = Native(*key)
+                entry = watches[key]
+                with self.store.snapshot():
+                    recorded = {h.name: self._recorded(native, h.name) for h in self.hosts}
+                seen = self._observation(native, recorded)
+                now = time.monotonic()
+                entry["probe"] = seen.get("probe")
+                entry["shown"] = entry["shown"] or seen["host"] is not None
+                verdict = entry["watch"].see(seen, now)
+                if isinstance(verdict, tuple):
+                    entry["end"] = {"state": verdict[0], "observed": verdict[1]} if verdict[1] else None
+                    settled_keys.add(key)
+                    continue
+                if verdict != "unobservable":
+                    entry["unknown"] = 0
+                    continue
+                label = self._wait_ref_label(member)
+                if seen["adapter"] is None and not entry["shown"]:
+                    raise Error("unsupported_wait", f"{label}: {member['harness']} does not support live state "
+                                                    "probing, and no front-end shows it.", target=label)
+                if seen["adapter"] == "unknown":
+                    entry["unknown"] += 1
+                    if entry["unknown"] >= _WAIT_MAX_UNKNOWN_STREAK:
                         raise Error(
                             "wait_probe_failed",
-                            f"Live probe for {self._wait_ref_label(member)} returned unknown "
-                            f"{streak} consecutive times: {probe.get('reason', 'unknown error')}",
-                            target=self._wait_ref_label(member),
-                            probe=probe,
-                        )
+                            f"Live probe for {label} returned unknown {entry['unknown']} consecutive times: "
+                            f"{seen.get('reason') or 'unknown error'}", target=label, probe=entry["probe"])
+                elif seen["adapter"] == "offline" or seen["host_state"] == "gone":
+                    # Offline and never seen live, or a front-end that no longer shows it: an unloaded finished
+                    # thread is the common case, so the wait ends, and says the end was not observed.
+                    if now >= grace_until:
+                        entry["end"] = {"state": seen["host_state"] or "offline", "observed": False}
+                        settled_keys.add(key)
 
             if (mode == "all" and len(settled_keys) == len(targets)) or (mode == "any" and settled_keys):
                 break
@@ -802,10 +806,7 @@ class Service:
                 timed_out = True
                 break
             in_grace = now < grace_until and any(
-                (m["harness"], m["native_id"]) not in settled_keys
-                and not saw_running.get((m["harness"], m["native_id"]))
-                for m in targets
-            )
+                key not in settled_keys and not watches[key]["watch"].working for key in watches)
             step = min(interval, 0.25) if in_grace else interval
             sleep_for = min(step, max(0.0, deadline - now))
             if sleep_for > 0:
@@ -827,7 +828,15 @@ class Service:
         pending = []
         for member in refreshed:
             key = (member["harness"], member["native_id"])
-            card = self._enrich(member, True, reader, probe=last_probes.get(key))
+            entry = watches[key]
+            end = entry["end"]
+            probe = entry["probe"] or {"state": "unknown", "source": member["harness"],
+                                       "reason": "The harness cannot report its state."}
+            if end:
+                probe = {"state": end["state"], "source": end["observed"] or probe.get("source"),
+                         "reason": "Seen through the front-end." if end["observed"]
+                         else "Not seen live in this wait.", "observed": end["observed"]}
+            card = self._enrich(member, True, reader, probe=probe)
             enriched.append(card)
             label = self._wait_ref_label(member)
             if key in settled_keys:
@@ -1739,8 +1748,8 @@ class Service:
             try:
                 probe = adapter.probe(target.native_id)
             except Error as exc:
-                probe = {"state": "unknown", "reason": exc.message}
-            seen["adapter"], seen["reason"] = probe.get("state", "unknown"), probe.get("reason")
+                probe = {"state": "unknown", "reason": exc.message, "source": target.harness}
+            seen["adapter"], seen["reason"], seen["probe"] = probe.get("state", "unknown"), probe.get("reason"), probe
         if seen["adapter"] not in _LIVE:
             for host in self.hosts:
                 try:
@@ -1994,6 +2003,7 @@ class Service:
                 recorded = {h.name: self._recorded(native, h.name) for h in self.hosts}
             seen = self._observation(native, recorded)
             seen.pop("reason", None)
+            seen.pop("probe", None)
             observed[str(native)] = {**seen, "on": self.config.host}
             # states keeps the older answer: one state word, the front-end's mapped onto the harness's words.
             states[str(native)] = {"working": "live:running", "blocked": "live:running", "idle": "live:idle",
