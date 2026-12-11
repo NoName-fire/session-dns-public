@@ -562,6 +562,105 @@ class MailboxTests(unittest.TestCase):
         self.lead.group_list()
         self.assertEqual(self.lead.store.version, 4)
 
+    def idle_view(self, service):
+        service.view = MagicMock()
+        service.view.info.return_value = {"path": None, "last_time": None}
+
+    def test_a_refused_report_is_kept_as_mail_and_only_mail_that_can_reach_counts(self):
+        with patch.object(Service, "_start_supervisor"):
+            spawned = self.lead.spawn("a/child", prompt="do it")
+        dispatch = spawned["dispatch"]["dispatch_id"]
+        child = self.open("codex:child")
+        self.lead_bridge.send.side_effect = Error("bridge_failed", "thread already has an active writer")
+        with patch.object(Service, "_start_waker", return_value={"status": "started"}) as waker:
+            report = child.report("all done, the result is 42")["dispatch"]
+        # Stored as wake mail the lead reads with check; the waker announces it once the queue accepts.
+        self.assertEqual((report["form"], report["delivery_status"]), ("wake", "stored"))
+        self.assertEqual(report["error"], "thread already has an active writer")
+        self.assertEqual((report["notice"]["deferred"], report["notice"]["refused"]["code"]), (True, "bridge_failed"))
+        waker.assert_called_once_with(Native("agy", "lead"))
+        message, = self.lead.check(peek=True)["messages"]
+        self.assertEqual((message["kind"], message["body"]), ("done", "all done, the result is 42"))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.idle_view(self.lead)
+        self.assertEqual(self.lead.supervise(dispatch, timeout=5, interval=0.01, start_grace=0)["status"], "reported")
+        # An answer that failed inline and never became mail is not an answer: the sender hears of the stop.
+        with self.lead.store.write() as db:
+            db.execute("UPDATE dispatches SET form='inline',delivery_status='failed' WHERE dispatch_id=?",
+                       (report["dispatch_id"],))
+        self.lead_bridge.send.side_effect = None
+        result = self.lead.supervise(dispatch, timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["settled"]["kind"]), ("settled", "settled"))
+
+    def test_a_notice_the_harness_refuses_goes_through_a_front_end(self):
+        refusal = Error("bridge_failed", "thread/resume: thread worker already has an active writer")
+        self.bridge.send.side_effect = refusal
+        host = FakeHost(located={"codex:worker"})
+        self.lead.hosts = [host]
+        # A terminal UI holds the thread; the pane that shows it takes the notice.
+        wake = self.lead.send("worker", "review the diff", form="wake")
+        self.assertEqual((wake["delivery_status"], wake["wake_count"], wake["notice"]["route"]),
+                         ("queued", 1, "host:fake"))
+        self.assertEqual(wake["notice"]["refused"]["message"], refusal.message)
+        self.worker.check()
+        # An inline task refused the same way becomes wake mail plus a notice through the pane.
+        inline = self.lead.send("worker", "short task")
+        self.assertEqual((inline["form"], inline["delivery_status"], inline["notice"]["route"]),
+                         ("wake", "queued", "host:fake"))
+        self.assertEqual(host.woken[-1], ("codex:worker", NOTICE.format(count=1, sender="a/lead")))
+        self.assertEqual(self.worker.check()["messages"][0]["body"], "short task")
+        # A refused task that no front-end shows may have no session at all: it fails as before.
+        self.lead.hosts = []
+        self.assertEqual(self.error("bridge_failed", self.lead.send, "worker", "nobody")["dispatch"]["form"], "inline")
+        self.lead.hosts = [host]
+        # nudge routes the same way.
+        self.lead.send("worker", "more", form="wake", rewake=True)
+        self.assertEqual(self.lead.nudge("worker")["route"], "host:fake")
+        self.worker.check()
+        # No front-end shows it either: stored, readable, the refusal kept, and the waker tries later.
+        self.lead.hosts = []
+        with patch.object(Service, "_start_waker", return_value={"status": "started"}) as waker:
+            stored = self.lead.send("worker", "later", form="wake")
+        self.assertEqual((stored["delivery_status"], stored["error"], stored["notice"]["deferred"]),
+                         ("stored", refusal.message, True))
+        waker.assert_called_once_with(Native("codex", "worker"))
+        calls = self.bridge.send.call_count
+        self.assertEqual(self.lead.wake_later("codex:worker", timeout=0.05, interval=0.01)["status"], "timed_out")
+        self.assertEqual(self.bridge.send.call_count, calls + 1)  # A refusing harness is asked once a minute.
+        self.bridge.send.side_effect = None
+        self.assertEqual(self.lead.wake_later("codex:worker", interval=0.01)["status"], "notified")
+        self.assertEqual(self.row(stored["dispatch_id"])["wake_count"], 1)
+        # An unconfirmed notice may have arrived: it is not repeated by a waker.
+        self.bridge.send.side_effect = Error("bridge_timeout", "no answer", unconfirmed=True)
+        with patch.object(Service, "_start_waker") as waker:
+            details = self.error("bridge_timeout", self.lead.send, "worker", "again", form="wake", rewake=True)
+        self.assertEqual(details["dispatch"]["delivery_status"], "unknown")
+        waker.assert_not_called()
+
+    def test_a_waker_announces_mail_that_arrived_while_it_delivered(self):
+        host = FakeHost(located={CLAUDE}, status=["busy", "queued", "busy", "queued"])
+        self.lead.hosts = [host]
+        with patch.object(Service, "_start_waker"):
+            first = self.lead.send("claude", "first")
+        sender = self.open("agy:lead")
+        sender.hosts = [host]
+        annotate = self.lead._annotate
+
+        def meanwhile(*natives):
+            # Mail sent just after the waker's notice finds the waker running and starts none.
+            if len(host.woken) == 2:
+                with patch.object(Service, "_start_waker", return_value={"status": "running"}):
+                    sender.send("claude", "meanwhile")
+            annotate(*natives)
+        self.lead._annotate = meanwhile
+        result = self.lead.wake_later(CLAUDE, timeout=5, interval=0.01)
+        self.assertEqual(result["status"], "notified")
+        self.assertEqual(len(result["dispatches"]), 2)
+        self.assertEqual(result["dispatches"][0], first["dispatch_id"])
+        self.assertEqual([row["wake_count"] > 0 for row in self.lead.store.db.execute(
+            "SELECT wake_count FROM dispatches WHERE target_native_id=? ORDER BY rowid",
+            (CLAUDE.split(":", 1)[1],))], [True, True])
+
     def test_front_end_locations_are_recorded_and_shown(self):
         os.environ.update({"CODEX_THREAD_ID": "worker", "HERDR_PANE_ID": "w1:p2", "HERDR_WORKSPACE_ID": "w1",
                            "HERDR_TAB_ID": "w1:t1", "HERDR_SESSION": "work",

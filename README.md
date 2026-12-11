@@ -80,7 +80,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 不在 Herdr / Orca 中的 Claude Code 会话可以用 Claude Code hook 收到提示：在 `settings.json` 的 `Stop` 与 `UserPromptSubmit` 中分别配置 `session-dns hook claude-stop` 和 `session-dns hook claude-prompt`，回合结束或提交新提示时，有新信件就把提示行交给会话，同一批信件只提示一次。
 
-某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
+某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。harness 的队列拒绝提示时（例如终端界面占着 Codex 线程），同样改由前端宿主键入，都不显示时由后台唤醒进程稍后再试；被拒绝的全文改存为信件，回复和汇报不会因此丢失。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
 
 `SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为已安装的 `herdr`、`orca`，空值停用，逗号分隔的名称按顺序选择，`claude-inbox` 只在这里写明时使用。
 
@@ -95,7 +95,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 - **地址**：`MACHINE:房间/别名` 和 `MACHINE:harness:原生ID`。第一段是已登记的机器名时为远程地址，本地地址不变。
 - **发出**：`send MACHINE:REF` 先在本地记一行，再在对方运行 `send`，正文经 stdin 传递，幂等键相同。对方以外来身份（本机主机名加会话）存信并按自己的路由投递。ssh 没能运行命令时状态为 `failed`，命令开始后超时为 `unknown`；用同一个 `--idempotency-key` 重试两边都只投递一次。远程目标不支持 `--wait`。`spawn` 只在本机创建会话。
 - **收信显示**：对方把外来发件人显示为 `机器名:别名`（来源主机是对方登记的机器时），否则显示为 `来源主机:harness:原生ID`，`check` 照常给出回复命令。
-- **发起方拉取**：能开 ssh 的一方才主动连接。发给外来身份的信件（回复、`report --to 来源主机:harness:原生ID`）在对方存为 `stored`，等在发件箱里。发起方用 `sync [MACHINE...]` 取回，导入为本机收件人的 `wake` 信件并按本机路由提示，然后确认；重复导入不产生新信件。回复导入的信件会自动经 ssh 送回。
+- **发起方拉取**：能开 ssh 的一方才主动连接。发给外来身份的信件（回复、`report --to 来源主机:harness:原生ID`）在对方存为 `stored`，等在发件箱里；对方登记了本机时先经 ssh 直接送回，ssh 连不上时同样留在发件箱。发起方用 `sync [MACHINE...]` 取回，导入为本机收件人的 `wake` 信件并按本机路由提示，然后确认；重复导入不产生新信件。回复导入的信件会自动经 ssh 送回。
 - **跟进**：调用者有身份时，远程 `send` 默认启动后台跟进进程（`--no-notify` 关闭）。每台机器一个，每 15 秒用一次 ssh 拉取对方发件箱并读取目标实时状态。目标汇报 `done`/`failed`、连续两轮处于停止状态（此时在本机写一封 `settled` 信件）、超过 24 小时或连续 20 次 ssh 失败（写一封状态为 `unreachable` 的 `settled` 信件）时结束该投递。日志在 `watch/machine-<名称>.log`。
 - **查看**：`on MACHINE -- COMMAND ...` 在对方运行只读命令并原样输出，只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。本机 `tree` 把会话发往其他机器的目标列为叶子。
 

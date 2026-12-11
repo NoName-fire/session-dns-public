@@ -99,7 +99,14 @@ class _Watch:
 # A deferred notice waits for a busy target this long, checking every few seconds.
 _WAKE_TIMEOUT = 6 * 3600.0
 _WAKE_INTERVAL = 5.0
+_WAKE_ADAPTER_PAUSE = 60.0
 _UNREAD = "host=? AND target_harness=? AND target_native_id=? AND form='wake' AND read_at IS NULL"
+# Mail that can reach its addressee: wake mail, which check reads whatever became of its notice, or text a
+# harness queued, or mail stored for another machine to fetch. An inline text that failed or is unconfirmed
+# may never have arrived.
+_REACHES = "(form='wake' OR delivery_status IN ('queued','completed','stored','fetched'))"
+# Kinds that answer a message or end a piece of work. Their text must never be lost to a refused queue.
+_ANSWERS = ("reply", "done", "failed", "settled")
 # A delivered notice announces all unread mail. Notes count in it but never record a notice.
 _COUNT_NOTICE = (f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) "
                  f"WHERE {_UNREAD} AND kind!='note'")
@@ -1010,6 +1017,11 @@ class Service:
         """Routes that can show a notice: the native queue, else every host that locates the session."""
         if adapter.supports_send:
             return "adapter", None
+        found = self._showing(native)
+        return ("host", found) if found else (None, None)
+
+    def _showing(self, native):
+        """(host, location) of every front-end that locates the session now."""
         found = []
         for host in self.hosts:
             try:
@@ -1018,13 +1030,15 @@ class Service:
                 continue
             if where:
                 found.append((host, where))
-        return ("host", found) if found else (None, None)
+        return found
 
-    def _hand_off(self, route, adapter, native, text, routing_fd):
+    def _hand_off(self, route, adapter, native, text, routing_fd, fallback=True, refused=None):
         """Deliver text by route. Returns (delivery_status, receipt, error or None).
 
         When every host that located the session is busy, nothing is typed and the status is stored with
-        receipt["deferred"] set.
+        receipt["deferred"] set. A notice the harness refuses goes to the front-ends that show the session
+        (fallback); when none does, the mail is stored and deferred, so the waker tries again later. refused
+        is a harness refusal that happened before this call; it is kept in the receipt.
         """
         kind, found = route
         if kind == "adapter":
@@ -1033,8 +1047,23 @@ class Service:
             except Error as exc:
                 receipt = exc.details.get("receipt") or {}
                 status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
-                return status, {**receipt, "route": "adapter"}, exc
-            return receipt["status"], {**receipt, "route": "adapter"}, None
+                found = self._showing(native) if fallback else []
+                if not found:
+                    if status == "unknown" or not fallback:
+                        # It may have arrived: never repeat it every few seconds through the waker.
+                        return status, {**receipt, "route": "adapter"}, exc
+                # e.g. another client holds the thread ("already has an active writer").
+                refused = {"route": "adapter", "status": status, "code": exc.code, "message": exc.message}
+            else:
+                return receipt["status"], {**receipt, "route": "adapter"}, None
+        status, receipt, failure = self._wake_hosts(found or [], native, text)
+        if refused:
+            receipt["refused"] = refused
+            if status == "stored":
+                receipt["deferred"] = True
+        return status, receipt, failure
+
+    def _wake_hosts(self, found, native, text):
         busy, failures, skipped = [], [], []
         for host, where in found:
             name = f"host:{host.name}"
@@ -1269,10 +1298,26 @@ class Service:
                 machine = self._machine(machine) if machine else None
             if machine is None:
                 return self._outbox(host_name, native, text, idempotency_key, kind, reply_to)
-            away = ("remote", machine, str(native))
+            try:
+                return self._send_remote(machine, str(native), text, idempotency_key, kind, form, rewake, reply_to,
+                                         remote_reply_to, follow)
+            except Error as exc:
+                if exc.details.get("written") is not False or not exc.details.get("dispatch"):
+                    raise
+                # Nothing reached that machine. Its follower or sync fetches the mail from the outbox instead.
+                return self._into_outbox(exc.details["dispatch"]["dispatch_id"], host_name, exc)
         _, machine, ref = away
         return self._send_remote(machine, ref, text, idempotency_key, kind, form, rewake, reply_to,
                                  remote_reply_to, follow)
+
+    def _into_outbox(self, dispatch_id, host_name, push):
+        """Turn a remote dispatch whose push failed before reaching the other machine into outbox mail."""
+        with self.store.write() as db:
+            db.execute(f"UPDATE dispatches SET form='outbox',target_host=?,delivery_status='stored',follow=0,"
+                       f"error=?,updated_at=({NOW}) WHERE dispatch_id=?", (host_name, push.message, dispatch_id))
+            saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        return {**saved, "notice": {"route": "outbox", "text": None, "coalesced": False,
+                                    "push": {"code": push.code, "message": push.message}}}
 
     def _outbox(self, host_name, native, text, idempotency_key, kind, reply_to):
         """Store mail for a session on another machine. That machine fetches it with outbox."""
@@ -1343,10 +1388,11 @@ class Service:
         if remote_reply_to:
             args += ["--reply-to", remote_reply_to]
         receipt, failure = {}, None
+        written = None
         try:
             reply = remote.run(self.config, machine, [*args, "--json"], stdin=text)
         except Error as exc:
-            status, failure = "failed", exc
+            status, failure, written = "failed", exc, exc.details.get("written")
         else:
             document, error = reply.document, reply.error
             if reply.code is None:
@@ -1383,7 +1429,8 @@ class Service:
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         saved["notice"] = {"route": f"machine:{machine['name']}", "remote": receipt.get("notice")}
         if failure:
-            raise Error(failure.code, failure.message, dispatch=saved, machine=machine["name"]) from failure
+            extra = {} if written is None else {"written": written}
+            raise Error(failure.code, failure.message, dispatch=saved, machine=machine["name"], **extra) from failure
         return saved
 
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
@@ -1486,12 +1533,31 @@ class Service:
                 notice["quiet"] = True
             return {**saved, "notice": notice}
         status, receipt, failure = self._hand_off(("adapter", None) if form == "inline" else route,
-                                                  adapter, target, payload, routing_fd)
+                                                  adapter, target, payload, routing_fd, fallback=form != "inline")
+        found = None
+        if form == "inline" and status in ("failed", "unknown"):
+            # An answer is always kept; other mail only when a front-end shows the session, since a target the
+            # harness refuses and nothing shows may not exist at all.
+            found = self._showing(target) if kind in _ANSWERS or status == "failed" else []
+        if found is not None and (kind in _ANSWERS or found):
+            # The harness refused the text (another client may hold the thread) or cannot confirm an answer:
+            # keep it as wake mail, which check reads, and announce it through a front-end or the waker.
+            refused = {"route": "adapter", "status": status, "code": failure.code, "message": failure.message}
+            form = "wake"
+            with self.store.write() as db:
+                db.execute(f"UPDATE dispatches SET form='wake',error=?,updated_at=({NOW}) WHERE dispatch_id=?",
+                           (failure.message, dispatch_id))
+                rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
+                                  (self.config.host, target.harness, target.native_id)).fetchall()
+                payload = _notice(len(rows), self._senders(rows), _notice_number(rows))
+            status, receipt, failure = self._hand_off(("host", found), adapter, target, payload, routing_fd,
+                                                      refused=refused)
+        refusal = (receipt.get("refused") or {}).get("message")
         with self.store.write() as db:
             db.execute(f"UPDATE dispatches SET delivery_status=?,queue_id=?,turn_id=?,client_user_message_id=?,"
                        f"error=?,updated_at=({NOW}) WHERE dispatch_id=?",
                        (status, receipt.get("queue_id"), receipt.get("turnId"), receipt.get("clientUserMessageId"),
-                        failure.message if failure else None, dispatch_id))
+                        failure.message if failure else refusal, dispatch_id))
             if form == "wake" and status in ("queued", "completed"):
                 db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
@@ -1499,6 +1565,8 @@ class Service:
             saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
             if receipt.get("deferred"):
                 saved["notice"].update(deferred=True, busy=receipt.get("busy"))
+            if receipt.get("refused"):
+                saved["notice"]["refused"] = receipt["refused"]
             if receipt.get("receipt"):
                 # The host's own word on confirmation, e.g. none when queued only means written.
                 saved["notice"]["receipt"] = receipt["receipt"]
@@ -1529,6 +1597,8 @@ class Service:
                     db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
         result.update(route=receipt.get("route"), delivery_status=status, queue_id=receipt.get("queue_id"),
                       client_user_message_id=receipt.get("clientUserMessageId"))
+        if receipt.get("refused"):
+            result["refused"] = receipt["refused"]
         if receipt.get("deferred"):
             result.update(deferred=True, busy=receipt.get("busy"), waker=self._start_waker(target))
         if failure:
@@ -1733,13 +1803,7 @@ class Service:
             # Read after the ending observation: a reply is often the last thing a turn does.
             with writer.store.snapshot():
                 # The target reported, or answered this very message.
-                reported = writer.store.db.execute(
-                    "SELECT dispatch_id FROM dispatches WHERE host=? "
-                    "AND (kind IN ('done','failed') OR (reply_to=? AND kind!='settled')) "
-                    "AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
-                    "AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=?",
-                    (self.config.host, dispatch_id, dispatch_id, target.harness, target.native_id,
-                     sender.harness, sender.native_id)).fetchone()
+                reported = writer._answer(dispatch_id, target, sender)
                 earlier = writer.store.db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
                                                   (self.config.host, f"settled-{dispatch_id}")).fetchone()
                 label = writer._label(target)
@@ -1830,6 +1894,18 @@ class Service:
                 return "timeout", host
             self.sleep(min(interval, max(0.0, deadline - now)))
 
+    def _answer(self, dispatch_id, target, sender):
+        """The first report of target to sender, or answer to dispatch_id, written since that dispatch and able
+        to reach the sender, or None. A report or reply that failed on the way does not count."""
+        return self.store.db.execute(
+            "SELECT dispatch_id FROM dispatches WHERE host=? "
+            "AND (kind IN ('done','failed') OR (reply_to=? AND kind!='settled')) "
+            "AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
+            f"AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=? AND {_REACHES} "
+            "ORDER BY rowid LIMIT 1",
+            (self.config.host, dispatch_id, dispatch_id, target.harness, target.native_id,
+             sender.harness, sender.native_id)).fetchone()
+
     def _log(self, event):
         """One line in a detached helper's log; nothing in other processes."""
         if self.helper:
@@ -1871,6 +1947,8 @@ class Service:
         deadline = time.monotonic() + timeout
         adapter = self.adapters[target.harness]
         attempts = 0
+        notified = None
+        adapter_after = 0.0
         if not adapter.supports_send and not self.hosts:
             return {"target": str(target), "status": "unroutable", "attempts": attempts}
         while True:
@@ -1879,17 +1957,24 @@ class Service:
             with self.store.snapshot():
                 waiting, rows = self._pending_notice(target)
             if not waiting:
-                return {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
+                # After a notice, look again before ending: mail sent meanwhile found this waker running.
+                return notified or {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
             route = self._route(adapter, target)
+            if route[0] == "adapter" and time.monotonic() < adapter_after:
+                # The harness refused lately: ask it again only once a minute, the front-ends every round.
+                found = self._showing(target)
+                route = ("host", found) if found else (None, None)
             if route[0] is not None:
                 attempts += 1
                 with self.store.routing() as routing_fd:
                     with self.store.snapshot():
                         waiting, rows = self._pending_notice(target)
                     if not waiting:
-                        return {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
+                        return notified or {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
                     text = _notice(len(rows), self._senders(rows), _notice_number(rows))
                     status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
+                    if receipt.get("refused") and route[0] == "adapter":
+                        adapter_after = time.monotonic() + _WAKE_ADAPTER_PAUSE
                     if status != "stored":
                         with self.store.write() as db:
                             # Recorded as an immediate notice is: the delivery status on the mail it announces
@@ -1908,7 +1993,11 @@ class Service:
                               "dispatches": [row["dispatch_id"] for row in waiting]}
                     if failure:
                         result["error"] = {"code": failure.code, "message": failure.message}
-                    return result
+                        return result
+                    if notified:
+                        result["dispatches"] = notified["dispatches"] + result["dispatches"]
+                    notified = result
+                    continue
             if time.monotonic() + interval > deadline:
                 return {"target": str(target), "status": "timed_out", "attempts": attempts}
             time.sleep(interval)
@@ -2194,12 +2283,14 @@ class Service:
                 row = self._machine(machine)
                 rows = self._open_remote(machine)
             if not rows:
-                if pending:
-                    try:
-                        self._pull(row, ack=pending)
-                    except Error:
-                        pass  # The next sync imports them again, which is a no-op.
-                return {"machine": machine, "status": "done", "rounds": rounds, "ended": ended}
+                if not pending:
+                    return {"machine": machine, "status": "done", "rounds": rounds, "ended": ended}
+                # Acknowledge, then look again: a dispatch followed meanwhile found this follower running.
+                try:
+                    pending = self._pull(row, ack=pending)["ack"]
+                except Error:
+                    pending = []  # The next sync imports them again, which is a no-op.
+                continue
             probe = sorted({f"{r['target_harness']}:{r['target_native_id']}" for r in rows if r["target_harness"]})
             rounds += 1
             try:
@@ -2255,12 +2346,8 @@ class Service:
     def _answered(self, row):
         """Whether the target of a dispatch has reported to its sender since, or answered it."""
         with self.store.snapshot():
-            return self.store.db.execute(
-                "SELECT 1 FROM dispatches WHERE host=? AND (kind IN ('done','failed') "
-                "OR (reply_to=? AND kind!='settled')) AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
-                "AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=?",
-                (self.config.host, row["dispatch_id"], row["dispatch_id"], row["target_harness"],
-                 row["target_native_id"], row["from_harness"], row["from_native_id"])).fetchone() is not None
+            return self._answer(row["dispatch_id"], Native(row["target_harness"], row["target_native_id"]),
+                                Native(row["from_harness"], row["from_native_id"])) is not None
 
     def _close_remote(self, row, state):
         """End following a remote dispatch without telling its sender."""

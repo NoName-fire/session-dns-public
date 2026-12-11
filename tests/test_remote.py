@@ -292,6 +292,29 @@ class MailTests(RemoteCase):
         self.error("idempotency_conflict", self.lead.send, "beta:room/worker", "other", idempotency_key="k1",
                    notify=False)
 
+    def test_an_answer_to_a_machine_that_cannot_be_reached_waits_in_the_outbox(self):
+        sent = self.lead.send("beta:room/worker", "please review", form="wake", notify=False)
+        message, = self.beta("check", identity="session-worker")["messages"]
+        # Both sides registered each other, but this machine is asleep when the answer is pushed.
+        self.beta("machine", "add", "home", "--ssh", "alpha-dest", "--command", self.command)
+        self.beta("machine", "check", "home")
+        self.machines({"alpha-dest": {"down": True}})
+        reply = self.beta("reply", message["id"], "looks good", identity="session-worker")
+        self.assertEqual((reply["form"], reply["delivery_status"], reply["target_host"]),
+                         ("outbox", "stored", "alpha-host"))
+        self.assertIn("Connection refused", reply["error"])
+        self.assertEqual(reply["notice"]["push"]["code"], "machine_unreachable")
+        # The origin fetches it like any outbox mail.
+        self.assertEqual(len(self.lead.sync()["machines"][0]["imported"]), 1)
+        answer, = self.lead.check()["messages"]
+        self.assertEqual((answer["kind"], answer["body"], answer["reply_to"]), ("reply", "looks good",
+                                                                                 sent["dispatch_id"]))
+        # With the machine back, the push is the fast path again.
+        self.machines({})
+        back = self.lead.reply(answer["id"], "thanks")
+        direct = self.beta("reply", back["remote_dispatch_id"], "welcome", identity="session-worker")
+        self.assertEqual((direct["form"], direct["delivery_status"]), ("remote", "queued"))
+
     def test_on_runs_only_read_only_commands_there(self):
         self.lead.close()
         tree = self.alpha_cli("on", "beta", "--", "tree")
@@ -368,6 +391,28 @@ class FollowTests(RemoteCase):
         result = self.lead.follow("beta", timeout=0, interval=0.01)
         self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]], [(old["dispatch_id"], "timeout")])
         self.assertIn("is still running (timeout)", self.lead.check()["messages"][0]["body"])
+
+    def test_a_dispatch_followed_during_the_last_acknowledgement_is_served(self):
+        first = self.send("first")
+        self.beta("report", "--done", "built", "--to", "alpha-host:dsh:session-lead", identity="session-worker")
+        self.dsh("live:idle")
+        pull, added = Service._pull, []
+
+        def acknowledging(service, machine, probe=(), ack=()):
+            result = pull(service, machine, probe=probe, ack=ack)
+            if ack and not probe and not added:
+                # The lead sends again while the follower runs its last call; it finds the follower running.
+                added.append(self.send("second"))
+            return result
+        with patch.object(Service, "_pull", acknowledging):
+            result = self.lead.follow("beta", interval=0.01)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]],
+                         [(added[0]["dispatch_id"], "idle")])
+        self.assertEqual(self.lead._open_remote("beta"), [])
+        self.assertEqual([m["reply_to"] for m in self.lead.check()["messages"]],
+                         [None, added[0]["dispatch_id"]])
+        self.assertNotEqual(first["dispatch_id"], added[0]["dispatch_id"])
 
     def downgrade(self):
         db = sqlite3.connect(self.config.db)
