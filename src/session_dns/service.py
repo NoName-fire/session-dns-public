@@ -1,4 +1,5 @@
 """Host-scoped session directory. Public methods return JSON-serializable records."""
+import dataclasses
 import errno
 import hashlib
 import json
@@ -6,16 +7,18 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import identity, scope
+from . import hosts, identity, scope
 from .adapters import SessionView, adapters_for
-from .config import discovery_timeout
-from .models import Error
-from .store import NOW, Store
+from .config import Config, discovery_timeout
+from .models import Error, Native
+from .store import ACTIVE_MEMBER, NOW, Store
 
 
 _ISO_FRAC = re.compile(r"\.(\d+)(?=[Zz]|[+-]\d{2}:?\d{2}$|$)")
@@ -23,6 +26,15 @@ _ACTIVE_WAIT_STATES = frozenset({"live:running"})
 _SETTLED_WAIT_STATES = frozenset({"live:idle", "offline", "live:loaded"})
 _WAIT_MAX_UNKNOWN_STREAK = 3
 _WAIT_DISPATCH_START_GRACE = 2.0
+_SEND_KINDS = ("task", "note", "question")
+_KINDS = _SEND_KINDS + ("reply", "done", "failed", "settled")
+_FORMS = ("auto", "inline", "wake")
+_INLINE_LIMIT = 4000
+_SUPERVISE_TIMEOUT = 86400.0
+_UNREAD = "host=? AND target_harness=? AND target_native_id=? AND form='wake' AND read_at IS NULL"
+# The detached supervisor imports this package from the same source tree as its parent.
+_SUPERVISOR = ("import sys; sys.path.insert(0, sys.argv[1]); "
+               "from session_dns.service import _supervise_main; sys.exit(_supervise_main())")
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|$)", re.DOTALL)
 _WRAPPER_BLOCK = re.compile(
     r"<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>.*?(?:</(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>|$)",
@@ -70,6 +82,16 @@ def _require_text(value, label):
     return value
 
 
+def _notice(count, senders):
+    names = ", ".join(senders[:3]) + (f" and {len(senders) - 3} more" if len(senders) > 3 else "")
+    return (f"[session-dns] {count} new message(s) from {names or 'terminal'}. "
+            "Run `session-dns check` to read and handle them.")
+
+
+def _reply_command(dispatch_id):
+    return f"session-dns reply {dispatch_id} '<text>'"
+
+
 def _suggest_directory(value):
     path = scope.normalize(value)
     try:
@@ -114,6 +136,7 @@ class Service:
         self._store = None
         self.view = SessionView(config)
         self.adapters = adapters_for(config)
+        self.hosts = hosts.enabled(config)
 
     @property
     def store(self):
@@ -206,7 +229,7 @@ class Service:
         self._available(member["group_id"], member["alias"])
         self.store.db.execute(f"UPDATE members SET archived_at=({NOW}),updated_at=({NOW}) WHERE id=?", (member["id"],))
 
-    def _register(self, group, alias, native, role, model, roots, note, replace, move):
+    def _register(self, group, alias, native, role, model, roots, note, replace, move, spawned_by=None):
         by_alias = self.store.member_by_alias(group["id"], alias)
         by_native = self.store.member_by_native(native.harness, native.native_id)
         if by_alias and not replace:
@@ -216,8 +239,10 @@ class Service:
         for old in {m["id"]: m for m in (by_alias, by_native) if m}.values():
             self._retire(old)
         self.store.db.execute(
-            "INSERT INTO members(group_id,host,alias,harness,native_id,role,model,scopes) VALUES(?,?,?,?,?,?,?,?)",
-            (group["id"], self.config.host, alias, native.harness, native.native_id, role, model, json.dumps(roots)))
+            "INSERT INTO members(group_id,host,alias,harness,native_id,role,model,scopes,spawned_by)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (group["id"], self.config.host, alias, native.harness, native.native_id, role, model, json.dumps(roots),
+             spawned_by))
         member = self.store.member_by_native(native.harness, native.native_id)
         if note:
             self._record_note(member, note, None)
@@ -232,8 +257,10 @@ class Service:
         with self.store.routing(membership=True, wait=False), self.store.write():
             group = self.store.group(name)
             self._available(group["id"], alias)
-            return self._register(group, alias, native, role, model, scope.narrow(scopes, group["scopes"]),
-                                  note, replace, move)
+            member = self._register(group, alias, native, role, model, scope.narrow(scopes, group["scopes"]),
+                                    note, replace, move)
+        self._annotate(native)
+        return member
 
     def resolve(self, ref):
         with self.store.snapshot():
@@ -272,7 +299,8 @@ class Service:
             if member["id"] is None:
                 raise Error("member_not_found", "Target is unregistered.")
             self._retire(member)
-            return {"retired": f"{member['group_name']}/{member['alias']}", "id": member["id"]}
+        self._annotate(Native(member["harness"], member["native_id"]))
+        return {"retired": f"{member['group_name']}/{member['alias']}", "id": member["id"]}
 
     def _record_note(self, member, note, handoff):
         _require_text(note, "Check-in")
@@ -674,7 +702,8 @@ class Service:
         reader = self._reader()
         with self.store.snapshot():
             members = self._status_members(ref)
-        return {"members": [self._enrich(m, live, reader) for m in members]}
+            unread = [self._unread(m["harness"], m["native_id"]) for m in members]
+        return {"members": [{**self._enrich(m, live, reader), "unread": count} for m, count in zip(members, unread)]}
 
     def _status_members(self, ref):
         if ref is None:
@@ -694,8 +723,125 @@ class Service:
             group = self.store.group(member["group_name"])
             others = [{"name": g["name"], "scopes": g["scopes"]} for g in self.store.groups() if g["id"] != group["id"]]
             peers = [m for m in self.store.members(group["id"]) if m["id"] != member["id"]]
-        return {"self": {**member, "scopes": member["scopes"] or group["scopes"]},
-                "teammates": [self._enrich(m, live, reader) for m in peers], "other_groups": others}
+            unread = self._unread(member["harness"], member["native_id"])
+            peer_unread = [self._unread(m["harness"], m["native_id"]) for m in peers]
+        return {"self": {**member, "scopes": member["scopes"] or group["scopes"], "unread": unread},
+                "teammates": [{**self._enrich(m, live, reader), "unread": count} for m, count in zip(peers, peer_unread)],
+                "other_groups": others}
+
+    def _unread(self, harness, native_id):
+        if self.store.version < 3:
+            return 0
+        return self.store.db.execute(f"SELECT COUNT(*) FROM dispatches WHERE {_UNREAD}",
+                                     (self.config.host, harness, native_id)).fetchone()[0]
+
+    def _label(self, native):
+        """Alias reference of an active member, else the native reference."""
+        member = self.store.member_by_native(native.harness, native.native_id)
+        return f"{member['group_name']}/{member['alias']}" if member else str(native)
+
+    def _sender(self, row):
+        """The native identity that sent a dispatch, or None for an anonymous terminal."""
+        if row["from_harness"] and row["from_native_id"]:
+            return Native(row["from_harness"], row["from_native_id"])
+        if row["from_member_id"] is None:
+            return None
+        member = self.store.db.execute("SELECT harness,native_id FROM members WHERE id=? AND host=?",
+                                       (row["from_member_id"], self.config.host)).fetchone()
+        return Native(member["harness"], member["native_id"]) if member else None
+
+    def _senders(self, rows):
+        """Distinct sender labels of these dispatches, in order."""
+        senders = []
+        for row in rows:
+            sender = self._sender(row)
+            name = self._label(sender) if sender else "terminal"
+            if name not in senders:
+                senders.append(name)
+        return senders
+
+    def _message(self, row):
+        sender = self._sender(row)
+        return {"id": row["dispatch_id"], "kind": row["kind"], "form": row["form"],
+                "from": self._label(sender) if sender else None,
+                "to": self._label(Native(row["target_harness"], row["target_native_id"])),
+                "created_at": row["created_at"], "body": row["body"], "reply_to": row["reply_to"],
+                "read_at": row["read_at"], "delivery_status": row["delivery_status"],
+                "reply_command": _reply_command(row["dispatch_id"]) if sender else None}
+
+    def _dispatch(self, dispatch_id):
+        row = self.store.db.execute("SELECT * FROM dispatches WHERE host=? AND dispatch_id=?",
+                                    (self.config.host, dispatch_id)).fetchone()
+        if row is None:
+            raise Error("dispatch_not_found", f"No message {dispatch_id} on this host.")
+        return row
+
+    def _require_caller(self, action):
+        caller = self._caller()
+        if caller is None:
+            raise Error("missing_self", f"{action} needs a caller identity. Run it in a session or pass --self.")
+        return caller
+
+    def _route(self, adapter, native):
+        """The first route that can show a notice: the native queue, then a host that locates the session."""
+        if adapter.supports_send:
+            return "adapter", None
+        for host in self.hosts:
+            try:
+                if host.locate(native):
+                    return f"host:{host.name}", host
+            except Exception:  # A host is best effort; an unusable one is skipped.
+                continue
+        return None, None
+
+    def _hand_off(self, route, adapter, native, text, routing_fd):
+        """Deliver text by route. Returns (delivery_status, receipt, error or None)."""
+        name, host = route
+        if host is None:
+            try:
+                receipt = adapter.send(native.native_id, text, routing_fd=routing_fd)
+            except Error as exc:
+                receipt = exc.details.get("receipt") or {}
+                status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
+                return status, receipt, exc
+            return receipt["status"], receipt, None
+        try:
+            result = host.wake(native, text) or {}
+        except Exception as exc:
+            return "failed", {}, Error("wake_failed", f"{name} could not wake the session: {exc}")
+        status = result.get("status")
+        if status in ("queued", "completed"):
+            return status, result, None
+        if status == "busy":
+            # The notice was not shown. The mail waits for check, and the next message tries again.
+            return "stored", result, None
+        if status == "unknown":
+            return "unknown", result, Error("wake_unconfirmed", f"{name} could not confirm the notice.")
+        return "failed", result, Error("wake_failed", str(result.get("reason") or f"{name} could not wake the session."))
+
+    def _annotate(self, *natives):
+        """Tell enabled hosts the display tokens of these sessions. Best effort."""
+        if not self.hosts:
+            return
+        for native in natives:
+            try:
+                with self.store.snapshot():
+                    member = self.store.member_by_native(native.harness, native.native_id)
+                    parent = None
+                    if member and member.get("spawned_by"):
+                        parent = self.store.db.execute(
+                            "SELECT m.alias, g.name FROM members m JOIN groups g ON g.id=m.group_id WHERE m.id=?",
+                            (member["spawned_by"],)).fetchone()
+                    tokens = {"dns": f"{member['group_name']}/{member['alias']}" if member else None,
+                              "unread": self._unread(native.harness, native.native_id),
+                              "parent": f"{parent['name']}/{parent['alias']}" if parent else None}
+            except (Error, sqlite3.Error):
+                continue
+            for host in self.hosts:
+                try:
+                    host.annotate(native, tokens)
+                except Exception:
+                    pass
 
     @staticmethod
     def _cross_guard(sender, group_id, cross_group):
@@ -713,73 +859,361 @@ class Service:
         rows = self.store.db.execute(sql, args)
         return {"dispatches": [dict(row) for row in rows]}
 
-    def send(self, ref, text, idempotency_key=None, cross_group=False, wait=False, timeout=1800.0, interval=5.0):
+    def send(self, ref, text, idempotency_key=None, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
+             form="auto", kind="task", rewake=False, notify=False):
+        if kind not in _SEND_KINDS:
+            raise Error("invalid_kind", f"--kind must be one of {', '.join(_SEND_KINDS)}.")
         if wait:
             self._validate_positive_number(timeout, "invalid_timeout", "--timeout")
             self._validate_positive_number(interval, "invalid_interval", "--interval")
-        saved = self._send(ref, text, idempotency_key, cross_group, expected=None)
+        if notify:
+            self._require_caller("send --notify")
+        saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake)
         if wait:
             saved["wait"] = self.wait(
                 [f"{saved['target_harness']}:{saved['target_native_id']}"],
                 mode="all", timeout=timeout, interval=interval, start_grace=_WAIT_DISPATCH_START_GRACE,
             )
+        if notify and not saved.get("deduplicated") and not (wait and not saved["wait"]["timed_out"]):
+            saved["watch"] = self._start_supervisor(saved["dispatch_id"])
         return saved
 
-    def _send(self, ref, text, idempotency_key, cross_group, expected):
+    def _send(self, ref, text, idempotency_key, cross_group, expected, **options):
         with self.store.routing() as routing_fd:
-            return self._deliver(ref, text, idempotency_key, cross_group, expected, routing_fd)
+            saved = self._deliver(ref, text, idempotency_key, cross_group, expected, routing_fd, **options)
+        self._annotate(Native(saved["target_harness"], saved["target_native_id"]))
+        return saved
 
-    def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd):
+    def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
+                 kind="task", form="auto", reply_to=None, rewake=False, origin=None):
         _require_text(text, "Message")
+        if kind not in _KINDS:
+            raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
+        if form not in _FORMS:
+            raise Error("invalid_form", f"--form must be one of {', '.join(_FORMS)}.")
         key = str(uuid.uuid4()) if idempotency_key is None else _require_text(idempotency_key, "Idempotency key")
+        route = (None, None)
+        coalesced = False
         with self.store.write() as db:
-            sender = self._self()
+            # origin sends on behalf of another session, as the supervisor does for the session that settled.
+            caller = origin or self._caller()
+            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
             member = self.resolve(ref)
             if expected is not None and member["id"] != expected:
                 raise Error("unregistered_target", "Sending requires an active registration for this target.")
             if member["id"] is not None:
                 self._cross_guard(sender, member["group_id"], cross_group)
             adapter = self.adapters[member["harness"]]
-            if not adapter.supports_send:
+            target = Native(member["harness"], member["native_id"])
+            unread = self._unread(target.harness, target.native_id)
+            if form == "auto":
+                if adapter.supports_send and len(text) <= _INLINE_LIMIT and not unread:
+                    form = "inline"
+                else:
+                    form = "wake"
+                    route = self._route(adapter, target)
+                    # A task needs a session that can be woken now. Other kinds may wait for check.
+                    if route[0] is None and kind == "task":
+                        raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for "
+                                    "routing. Use --form wake to leave the message for session-dns check.")
+            elif form == "wake":
+                route = self._route(adapter, target)
+            if form == "inline" and not adapter.supports_send:
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
-            caller = self._caller()
-            target = member["id"] if member["id"] is not None else _target(member)
-            payload = json.dumps([str(caller) if caller else None, sender["id"] if sender else None,
-                                  target, text], ensure_ascii=False)
-            digest = hashlib.sha256(payload.encode()).hexdigest()
+            target_key = member["id"] if member["id"] is not None else _target(member)
+            request = [str(caller) if caller else None, sender["id"] if sender else None, target_key, text]
+            if kind != "task" or reply_to is not None:
+                request += [kind, reply_to]
+            digest = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
             previous = db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
                                   (self.config.host, key)).fetchone()
             if previous:
                 if previous["payload_hash"] != digest:
                     raise Error("idempotency_conflict", "This key identifies a different sender, target or message.",
                                 dispatch_id=previous["dispatch_id"])
-                if previous["delivery_status"] in ("queued", "completed"):
+                if previous["delivery_status"] in ("queued", "completed", "stored"):
                     return {**dict(previous), "deduplicated": True}
                 raise Error("dispatch_already_attempted", "Inspect the existing receipt before retrying.",
                             dispatch=dict(previous))
+            if form == "wake" and route[0] is not None and not rewake:
+                # One delivered notice covers later mail until the addressee runs check.
+                coalesced = bool(db.execute(f"SELECT 1 FROM dispatches WHERE {_UNREAD} AND wake_count > 0",
+                                            (self.config.host, target.harness, target.native_id)).fetchone())
+            delivering = form == "inline" or (route[0] is not None and not coalesced)
             dispatch_id = str(uuid.uuid4())
             db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,"
-                       "from_member_id,to_member_id,delivery_status,target_harness,target_native_id)"
-                       " VALUES(?,?,?,?,?,?,'pending',?,?)",
+                       "from_member_id,to_member_id,delivery_status,target_harness,target_native_id,"
+                       "kind,form,body,reply_to,from_harness,from_native_id)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None, member["id"],
-                        member["harness"], member["native_id"]))
-        failure = None
-        try:
-            receipt = adapter.send(member["native_id"], text, routing_fd=routing_fd)
-            status = receipt["status"]
-        except Error as exc:
-            failure = exc
-            receipt = exc.details.get("receipt") or {}
-            status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
+                        "pending" if delivering else "stored", member["harness"], member["native_id"],
+                        kind, form, text, reply_to, caller.harness if caller else None,
+                        caller.native_id if caller else None))
+            label = self._label(caller) if caller else "terminal"
+            if form == "inline":
+                payload = text
+                if kind != "task":
+                    answer = f" Answer with `{_reply_command(dispatch_id)}`." if caller else ""
+                    payload = f"[session-dns] {kind} from {label} (message {dispatch_id}).{answer}\n\n{text}"
+            else:
+                rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
+                                  (self.config.host, target.harness, target.native_id)).fetchall()
+                payload = _notice(len(rows), self._senders(rows))
+            if not delivering:
+                saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        if not delivering:
+            return {**saved, "notice": {"route": route[0], "text": payload, "coalesced": coalesced}}
+        status, receipt, failure = self._hand_off(("adapter", None) if form == "inline" else route,
+                                                  adapter, target, payload, routing_fd)
         with self.store.write() as db:
             db.execute(f"UPDATE dispatches SET delivery_status=?,queue_id=?,turn_id=?,client_user_message_id=?,"
                        f"error=?,updated_at=({NOW}) WHERE dispatch_id=?",
                        (status, receipt.get("queue_id"), receipt.get("turnId"), receipt.get("clientUserMessageId"),
                         failure.message if failure else None, dispatch_id))
+            if form == "wake" and status in ("queued", "completed"):
+                db.execute(f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) WHERE dispatch_id=?",
+                           (dispatch_id,))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        if form == "wake":
+            saved["notice"] = {"route": route[0], "text": payload, "coalesced": False}
         if failure:
             raise Error(failure.code, failure.message, dispatch=saved) from failure
         return saved
+
+    def nudge(self, ref):
+        """Deliver the mail notice again to a target with unread wake mail."""
+        with self.store.routing() as routing_fd:
+            with self.store.snapshot():
+                member = self.resolve(ref)
+                target = Native(member["harness"], member["native_id"])
+                rows = [] if self.store.version < 3 else self.store.db.execute(
+                    f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
+                    (self.config.host, target.harness, target.native_id)).fetchall()
+                if not rows:
+                    raise Error("no_unread_mail", f"{self._label(target)} has no unread mail.")
+                text = _notice(len(rows), self._senders(rows))
+            adapter = self.adapters[target.harness]
+            route = self._route(adapter, target)
+            result = {"target": str(target), "unread": len(rows), "route": route[0], "notice": text}
+            if route[0] is None:
+                return {**result, "delivery_status": "stored"}
+            status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
+            if status in ("queued", "completed"):
+                with self.store.write() as db:
+                    db.executemany(f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) "
+                                   "WHERE dispatch_id=?", [(row["dispatch_id"],) for row in rows])
+        result.update(delivery_status=status, queue_id=receipt.get("queue_id"),
+                      client_user_message_id=receipt.get("clientUserMessageId"))
+        if failure:
+            raise Error(failure.code, failure.message, nudge=result) from failure
+        self._annotate(target)
+        return result
+
+    def check(self, peek=False):
+        """Return the caller's unread wake mail, oldest first, and mark it read unless peeking."""
+        caller = self._require_caller("check")
+        if self.store.version < 3:
+            return {"self": str(caller), "messages": []}
+        mark = not peek and not self.readonly
+        with (self.store.write() if mark else self.store.snapshot()):
+            db = self.store.db
+            where = (self.config.host, caller.harness, caller.native_id)
+            rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid", where).fetchall()
+            messages = [self._message(row) for row in rows]
+            if mark and rows:
+                db.execute(f"UPDATE dispatches SET read_at=({NOW}) WHERE {_UNREAD}", where)
+            label = self._label(caller)
+        if mark:
+            self._annotate(caller)
+        return {"self": label, "messages": messages}
+
+    def inbox(self, sent=False, all=False, limit=20):
+        """List the caller's mail without marking it. Read wake mail is hidden unless all is set."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise Error("invalid_limit", "--limit must be a positive integer.")
+        caller = self._require_caller("inbox")
+        version = self.store.version
+        if version < 2:
+            return {"self": str(caller), "sent": sent, "messages": []}
+        # Older registries are read as they are, with the defaults version 3 gives existing rows.
+        columns = "*" if version >= 3 else ("*, 'task' AS kind, 'inline' AS form, NULL AS body, NULL AS reply_to, "
+                                            "NULL AS read_at, NULL AS from_harness, NULL AS from_native_id")
+        host = self.config.host
+        if sent:
+            # Rows written before version 3 name the sender only through its member row.
+            where = "host=? AND from_member_id IN (SELECT id FROM members WHERE host=? AND harness=? AND native_id=?)"
+            args = [host, host, caller.harness, caller.native_id]
+            if version >= 3:
+                where = f"({where}) OR (host=? AND from_harness=? AND from_native_id=?)"
+                args += [host, caller.harness, caller.native_id]
+        else:
+            where = "host=? AND target_harness=? AND target_native_id=?"
+            if not all and version >= 3:
+                where += " AND NOT (form='wake' AND read_at IS NOT NULL)"
+            args = [host, caller.harness, caller.native_id]
+        with self.store.snapshot():
+            rows = self.store.db.execute(f"SELECT {columns} FROM dispatches WHERE {where} ORDER BY rowid DESC LIMIT ?",
+                                         [*args, limit]).fetchall()
+            return {"self": self._label(caller), "sent": sent, "messages": [self._message(row) for row in rows]}
+
+    def reply(self, message_id, text):
+        """Answer a message addressed to the caller. The reply goes to the original sender."""
+        caller = self._require_caller("reply")
+        with self.store.snapshot():
+            row = self._dispatch(message_id)
+            if (row["target_harness"], row["target_native_id"]) != (caller.harness, caller.native_id):
+                raise Error("not_addressee", "Only the session a message was addressed to can reply to it.")
+            sender = self._sender(row)
+        if sender is None:
+            raise Error("no_sender", "The message has no sender identity to answer.")
+        return self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"])
+
+    def report(self, summary, failed=False, handoff=None, to=None):
+        """Record a final checkin and tell the spawner (or --to) that the caller is done or failed."""
+        _require_text(summary, "Summary")
+        caller = self._require_caller("report")
+        with self.store.write() as db:
+            member = self.store.member_by_native(caller.harness, caller.native_id)
+            if member:
+                self._record_note(member, ("Failed: " if failed else "Done: ") + summary, handoff)
+            target = to
+            if target is None:
+                parent = None
+                if member and member.get("spawned_by"):
+                    parent = db.execute("SELECT harness,native_id FROM members WHERE id=? AND host=?",
+                                        (member["spawned_by"], self.config.host)).fetchone()
+                if parent is None:
+                    raise Error("no_parent", "No spawner is recorded for this session. Pass --to REF.")
+                # The spawner's session receives the report even after it left its room.
+                target = f"{parent['harness']}:{parent['native_id']}"
+            card = self.store.member_by_native(caller.harness, caller.native_id)
+        body = summary + (f"\n\nHandoff: {handoff}" if handoff else "")
+        dispatch = self._send(target, body, None, True, None, kind="failed" if failed else "done")
+        self._annotate(caller)
+        return {"member": card, "dispatch": dispatch}
+
+    def tree(self, ref=None, live=False):
+        """The forest of active members by spawner. Roots have no active parent in the selection."""
+        with self.store.snapshot():
+            members = [dict(row) for row in self.store.db.execute(
+                ACTIVE_MEMBER + " ORDER BY g.name, m.alias", (self.config.host,))]
+            root = None
+            if ref is not None and ref.startswith("@"):
+                group = self.store.group(identity.slug(ref[1:]))
+                members = [m for m in members if m["group_id"] == group["id"]]
+            elif ref is not None:
+                root = self._resolve(ref)
+                if root["id"] is None:
+                    raise Error("member_not_found", "Target is unregistered.")
+            nodes = {}
+            for m in members:
+                last = self.store.db.execute(
+                    "SELECT delivery_status FROM dispatches WHERE to_member_id=? ORDER BY rowid DESC LIMIT 1",
+                    (m["id"],)).fetchone()
+                nodes[m["id"]] = {"ref": f"{m['group_name']}/{m['alias']}", "native": _target(m),
+                                  "role": m["role"], "status_note": m["status_note"],
+                                  "unread": self._unread(m["harness"], m["native_id"]),
+                                  "last_dispatch": last["delivery_status"] if last else None, "children": []}
+        roots = []
+        for m in members:
+            parent = nodes.get(m.get("spawned_by"))
+            (parent["children"] if parent else roots).append(nodes[m["id"]])
+        if root is not None:
+            roots = [nodes[root["id"]]]
+        if live:
+            for m in members:
+                adapter = self.adapters.get(m["harness"])
+                probe = {"state": "unknown"}
+                if adapter is not None and adapter.supports_probe:
+                    try:
+                        probe = adapter.probe(m["native_id"])
+                    except Error as exc:
+                        probe = {"state": "unknown", "reason": exc.message}
+                nodes[m["id"]]["state"] = probe.get("state", "unknown")
+        return {"roots": roots}
+
+    def supervise(self, dispatch_id, timeout=_SUPERVISE_TIMEOUT, interval=5.0, start_grace=_WAIT_DISPATCH_START_GRACE):
+        """Wait until a dispatch's target settles. Tell the sender unless the target already reported."""
+        with self.store.snapshot():
+            row = self._dispatch(dispatch_id)
+            sender = self._sender(row)
+        target = Native(row["target_harness"], row["target_native_id"])
+        result = {"dispatch_id": dispatch_id, "target": str(target)}
+        if sender is None:
+            return {**result, "status": "no_sender"}
+        try:
+            waited = self.wait([str(target)], timeout=timeout, interval=interval, start_grace=start_grace)
+        except Error as exc:
+            if exc.code not in ("wait_probe_failed", "unsupported_wait"):
+                raise
+            # A state that could not be observed is not reported as a stop.
+            return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
+        card = waited["members"][0]
+        state = "timeout" if waited["timed_out"] else str(card.get("state", "unknown")).removeprefix("live:")
+        writer = self
+        if self.readonly:
+            writer = Service(self.config, self_ref=self.self_ref)
+            writer.adapters, writer.view, writer.hosts = self.adapters, self.view, self.hosts
+        try:
+            with writer.store.snapshot():
+                reported = writer.store.db.execute(
+                    "SELECT dispatch_id FROM dispatches WHERE host=? AND kind IN ('done','failed') "
+                    "AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
+                    "AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=?",
+                    (self.config.host, dispatch_id, target.harness, target.native_id,
+                     sender.harness, sender.native_id)).fetchone()
+                earlier = writer.store.db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
+                                                  (self.config.host, f"settled-{dispatch_id}")).fetchone()
+                label = writer._label(target)
+            if reported:
+                return {**result, "status": "reported", "state": state, "report": reported["dispatch_id"]}
+            if earlier:
+                # Another supervisor of this dispatch already told the sender.
+                return {**result, "status": "duplicate", "state": state, "settled": dict(earlier)}
+            action = "is still running" if state == "timeout" else "stopped"
+            body = f"{label} {action} ({state}) after message {dispatch_id}."
+            if card.get("snippet"):
+                body += f"\nLast message: {card['snippet']}"
+            try:
+                settled = writer._send(str(sender), body, f"settled-{dispatch_id}", True, None, kind="settled",
+                                       form="wake", reply_to=dispatch_id, origin=target)
+            except Error as exc:
+                settled = exc.details.get("dispatch") or {"error": exc.message}
+            return {**result, "status": "settled", "state": state, "settled": settled}
+        finally:
+            if writer is not self:
+                writer.close()
+
+    def _start_supervisor(self, dispatch_id):
+        """Start a detached process that runs supervise for this dispatch and logs under watch/."""
+        watch = Path(self.config.db).parent / "watch"
+        log_path = watch / f"{dispatch_id}.log"
+        caller = self._caller()
+        job = {"config": dataclasses.asdict(self.config), "self": str(caller) if caller else None,
+               "dispatch_id": dispatch_id, "timeout": _SUPERVISE_TIMEOUT}
+        record = {"dispatch_id": dispatch_id, "log": str(log_path)}
+        try:
+            watch.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                # A new session survives the CLI. The routing lock was released before this point,
+                # and close_fds keeps every other descriptor out of the child.
+                runner = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", _SUPERVISOR, str(Path(__file__).resolve().parents[1])],
+                    stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=watch, start_new_session=True,
+                )
+            finally:
+                os.close(log)
+            # The runner reads the job, forks the supervisor and exits.
+            try:
+                runner.communicate(json.dumps(job).encode("utf-8"), timeout=10)
+            except subprocess.TimeoutExpired:
+                runner.kill()
+                runner.wait()
+                raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {**record, "error": f"Could not start the supervisor: {exc}"}
+        return record
 
     def spawn_cancel(self, ref, token):
         name, alias = identity.qualified(ref)
@@ -793,7 +1227,7 @@ class Service:
 
     def spawn(self, ref, harness="codex", cwd=None, model=None, effort=None, role="", scopes=None,
               prompt=None, preamble=True, replace=False, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
-              *, name=None):
+              *, name=None, notify=None):
         group_name, alias = identity.qualified(ref)
         adapter = self.adapters.get(harness)
         if not adapter or not adapter.supports_spawn:
@@ -809,6 +1243,10 @@ class Service:
             self._validate_positive_number(interval, "invalid_interval", "--interval")
         if prompt is not None:
             _require_text(prompt, "Prompt")
+        if notify is None:
+            notify = self._caller() is not None
+        elif notify:
+            self._require_caller("spawn --notify")
         token = str(uuid.uuid4())
         with self.store.write() as db:
             group = self.store.group(group_name)
@@ -836,7 +1274,9 @@ class Service:
             with self.store.routing(membership=True, timeout=10.0), self.store.write() as db:
                 if not db.execute("DELETE FROM spawn_reservations WHERE token=?", (token,)).rowcount:
                     raise Error("reservation_lost", f"The reservation for {ref} was released.")
-                member = self._register(group, alias, native, role, receipt.get("model") or model or "", roots, "", replace, False)
+                spawner = self._self()
+                member = self._register(group, alias, native, role, receipt.get("model") or model or "", roots, "",
+                                        replace, False, spawned_by=spawner["id"] if spawner else None)
                 teammates = [f"{m['alias']} ({m['role'] or m['harness']})" for m in self.store.members(group["id"])
                              if m["id"] != member["id"]]
         except (Error, OSError, sqlite3.Error) as exc:
@@ -846,7 +1286,9 @@ class Service:
             if preamble:
                 prompt = (f"Room {ref}. Identity {native}. Role {role or 'unspecified'}.\n"
                           f"Scopes: {', '.join(roots or group['scopes'])}. Teammates: {', '.join(teammates) or 'none'}.\n"
-                          "Use session-dns whoami, check-scope before work, and checkin at milestones.\n\n" + prompt)
+                          "Use session-dns whoami, check-scope before work, and checkin at milestones.\n"
+                          "When finished, run session-dns report --done '<summary>' (or --failed). "
+                          "When a [session-dns] notice line arrives, run session-dns check.\n\n" + prompt)
             try:
                 result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"])
             except Error as exc:
@@ -855,4 +1297,27 @@ class Service:
                 result["wait"] = self.wait(
                     [ref], mode="all", timeout=timeout, interval=interval, start_grace=_WAIT_DISPATCH_START_GRACE,
                 )
+            # A settled --wait already told the caller; otherwise a supervisor reports the end later.
+            if notify and not result["dispatch"].get("deduplicated") and not (wait and not result["wait"]["timed_out"]):
+                result["watch"] = self._start_supervisor(result["dispatch"]["dispatch_id"])
         return result
+
+
+def _supervise_main():
+    """Entry point of the detached supervisor process started by Service._start_supervisor."""
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    if os.fork():
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    print(json.dumps({"event": "started", "dispatch_id": job["dispatch_id"], "pid": os.getpid()}), flush=True)
+    # Wait on a read-only registry, so the supervisor creates no files until it has something to send.
+    service = Service(Config(**job["config"]), self_ref=job["self"], readonly=True)
+    try:
+        result = service.supervise(job["dispatch_id"], timeout=job["timeout"])
+    except Error as exc:
+        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
+    finally:
+        service.close()
+    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    return 0

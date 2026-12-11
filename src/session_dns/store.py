@@ -11,7 +11,7 @@ from pathlib import Path
 from .models import Error
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
 _DISPATCHES = f"""
@@ -38,7 +38,7 @@ _DISPATCHES = f"""
 """
 _DISPATCHES_INDEX = "CREATE INDEX dispatches_host_created ON dispatches (host, created_at)"
 
-SCHEMA = (
+_V2 = (
     f"""
     CREATE TABLE groups (
         id INTEGER PRIMARY KEY,
@@ -117,6 +117,23 @@ SCHEMA = (
     )
     """,
 )
+# Version 3 adds the mailbox, sender identity and lineage columns in place, so older rows keep their rowids.
+_V3_COLUMNS = (
+    ("dispatches", "kind", "TEXT NOT NULL DEFAULT 'task'"),
+    ("dispatches", "form", "TEXT NOT NULL DEFAULT 'inline'"),
+    ("dispatches", "body", "TEXT"),
+    ("dispatches", "reply_to", "TEXT"),
+    ("dispatches", "read_at", "TEXT"),
+    ("dispatches", "wake_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("dispatches", "woken_at", "TEXT"),
+    ("dispatches", "from_harness", "TEXT"),
+    ("dispatches", "from_native_id", "TEXT"),
+    ("members", "spawned_by", "INTEGER"),
+)
+_V3_INDEX = ("CREATE INDEX IF NOT EXISTS dispatches_mailbox "
+             "ON dispatches (host, target_harness, target_native_id, form, read_at)")
+_V3 = tuple(f"ALTER TABLE {table} ADD COLUMN {column} {kind}" for table, column, kind in _V3_COLUMNS) + (_V3_INDEX,)
+SCHEMA = _V2 + _V3
 
 ACTIVE_MEMBER = """
     SELECT m.*, g.name AS group_name
@@ -156,6 +173,7 @@ class Store:
         self.path = Path(path).expanduser().resolve()
         self.host = host
         self.readonly = readonly
+        self.version = SCHEMA_VERSION
         if readonly:
             self.db = self._open_readonly()
         else:
@@ -209,8 +227,10 @@ class Store:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (1, SCHEMA_VERSION):
+            if version not in (1, 2, SCHEMA_VERSION):
                 self._schema_error(version)
+            # Read-only commands see an older file as it is. Callers check version before using newer columns.
+            self.version = version
             if not live_wal:
                 # Keep a stable snapshot after releasing the directory lock,
                 # which lets other Store instances start writing again.
@@ -241,7 +261,7 @@ class Store:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, SCHEMA_VERSION):
+        if version not in (0, 1, 2, SCHEMA_VERSION):
             self._schema_error(version)
         mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
         if mode != "wal":
@@ -272,8 +292,13 @@ class Store:
                 """)
                 db.execute("DROP TABLE dispatches_v1")
                 db.execute(_DISPATCHES_INDEX)
-            elif version != SCHEMA_VERSION:
+            elif version not in (2, SCHEMA_VERSION):
                 self._schema_error(version)
+            if version in (1, 2):
+                for table, column, kind in _V3_COLUMNS:
+                    if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                db.execute(_V3_INDEX)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager

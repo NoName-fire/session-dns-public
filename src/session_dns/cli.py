@@ -13,9 +13,9 @@ from .models import Error
 
 _READONLY_OPERATIONS = frozenset({
     "group_list", "group_show", "resolve", "check_scope",
-    "read", "search", "dispatches", "suggest", "wait",
+    "read", "search", "dispatches", "suggest", "wait", "inbox", "tree",
 })
-_OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status"})
+_OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check"})
 
 
 class UsageError(Exception):
@@ -124,6 +124,8 @@ def _build_parser():
     spawn.add_argument("--wait", action="store_true", help="wait until the spawned session finishes its turn")
     spawn.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
     spawn.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+    spawn.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
+                       help="tell the caller when the new session stops (default: when the caller has an identity)")
 
     spawn_cancel = command(commands, "spawn-cancel", "Release an interrupted spawn reservation", "spawn_cancel")
     spawn_cancel.add_argument("ref", metavar="GROUP/ALIAS")
@@ -168,6 +170,39 @@ def _build_parser():
     send.add_argument("--wait", action="store_true", help="wait until the target finishes its turn")
     send.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
     send.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+    send.add_argument("--form", choices=("auto", "inline", "wake"), default="auto",
+                      help="inline queues the whole text; wake stores it and queues a one-line notice (default: auto)")
+    send.add_argument("--kind", choices=("task", "note", "question"), default="task", help="message kind (default: task)")
+    send.add_argument("--rewake", action="store_true", help="deliver a notice even if an earlier one is still unread")
+    send.add_argument("--notify", action="store_true", help="tell the caller when the target stops")
+
+    nudge = command(commands, "nudge", "Deliver the mail notice again to a session with unread mail", "nudge")
+    nudge.add_argument("ref", help="member alias, group/alias, or a native HARNESS:ID reference")
+
+    check = command(commands, "check", "Read the caller's new mail and mark it read", "check")
+    check.add_argument("--peek", action="store_true", help="show new mail without marking it read")
+
+    inbox = command(commands, "inbox", "List the caller's mail without marking it", "inbox")
+    inbox.add_argument("--sent", action="store_true", help="list messages the caller sent")
+    inbox.add_argument("--all", action="store_true", help="include mail already read with check")
+    inbox.add_argument("--limit", type=int, default=20, metavar="N", help="maximum number of messages (default: 20)")
+
+    reply = command(commands, "reply", "Answer a message addressed to the caller", "reply")
+    reply.add_argument("message_id", metavar="ID", help="message ID from check or inbox")
+    answer = reply.add_mutually_exclusive_group(required=True)
+    answer.add_argument("text", nargs="?", metavar="TEXT|-", help="reply text, or '-' to read stdin")
+    answer.add_argument("--task-file", metavar="FILE", help="read the reply from a UTF-8 file")
+
+    report = command(commands, "report", "Report the caller's result to its spawner", "report")
+    outcome = report.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--done", metavar="SUMMARY", help="the work is finished")
+    outcome.add_argument("--failed", metavar="SUMMARY", help="the work could not be finished")
+    report.add_argument("--handoff", metavar="TEXT", help="next step for whoever continues")
+    report.add_argument("--to", metavar="REF", help="recipient instead of the spawner")
+
+    tree = command(commands, "tree", "Show active members by who spawned them", "tree")
+    tree.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="subtree root or group")
+    tree.add_argument("--live", action="store_true", help="probe the harness for live state")
 
     wait = command(commands, "wait", "Wait until one or more sessions finish running", "wait")
     wait.add_argument("refs", nargs="+", metavar="REF|@GROUP", help="session or @group references to wait on")
@@ -191,7 +226,7 @@ def _prepare_arguments(parser, args):
             parser.error("--budget-chars must be between 256 and 64000")
         if args.offset is not None and args.offset < 0:
             parser.error("--offset must not be negative")
-    if args.operation == "dispatches" and args.limit is not None and args.limit < 1:
+    if args.operation in ("dispatches", "inbox") and args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
     if args.operation == "suggest":
         try:
@@ -231,6 +266,23 @@ def _prepare_arguments(parser, args):
             parser.error("send requires a nonempty message")
         if args.operation == "spawn" and args.prompt is not None and not args.prompt.strip():
             parser.error("spawn requires a nonempty initial prompt when one is supplied")
+
+    if args.operation == "reply":
+        task_file = vars(args).pop("task_file")
+        if task_file is not None:
+            args.text = Path(task_file).read_bytes().decode("utf-8")
+        elif args.text == "-":
+            args.text = sys.stdin.read()
+        if not args.text.strip():
+            parser.error("reply requires a nonempty message")
+
+    if args.operation == "report":
+        done = vars(args).pop("done")
+        failed = vars(args).pop("failed")
+        args.summary = done if done is not None else failed
+        args.failed = failed is not None
+        if not args.summary.strip():
+            parser.error("report requires a nonempty summary")
 
 
 def _one_line(value):
@@ -293,7 +345,8 @@ def _status_line(member, alias_only=False):
         member.get("status_note"),
         member.get("last_active"),
     ]
-    return " | ".join(_one_line(part) if part else "—" for part in parts)
+    line = " | ".join(_one_line(part) if part else "—" for part in parts)
+    return f"{line} | unread {member['unread']}" if member.get("unread") else line
 
 
 def _binding_result(result):
@@ -329,6 +382,8 @@ def _whoami(result):
         lines.append(f"  Status: {_one_line(member['status_note'])}")
     if member and member.get("handoff_note"):
         lines.append(f"  Handoff: {_one_line(member['handoff_note'])}")
+    if member and member.get("unread"):
+        lines.append(f"  Unread: {member['unread']} (run session-dns check)")
     teammates = result.get("teammates", [])
     if teammates:
         lines.append("Teammates")
@@ -450,15 +505,93 @@ def _receipt(result):
     parts = [f"{dispatch_id} | {result['delivery_status']}"]
     if result.get("target_harness") and result.get("target_native_id"):
         parts.append(f"{result['target_harness']}:{result['target_native_id']}")
+    if result.get("form") == "wake":
+        parts.append("form=wake")
+    if result.get("kind") not in (None, "task"):
+        parts.append(f"kind={result['kind']}")
+    notice = result.get("notice") or {}
+    if notice.get("coalesced"):
+        parts.append("notice already delivered")
+    elif result.get("form") == "wake":
+        parts.append(f"notice via {notice.get('route')}" if notice.get("route") else "no notice route")
     for key in ("queue_id", "turn_id", "client_user_message_id", "idempotency_key", "error"):
         if result.get(key):
             parts.append(f"{key}={_one_line(result[key])}")
     if result.get("deduplicated"):
         parts.append("duplicate")
     line = " | ".join(parts)
+    if result.get("watch"):
+        line += "\n" + _watch_line(result["watch"])
     if result.get("wait"):
         return f"{line}\n{_wait_result(result['wait'])}"
     return line
+
+
+def _watch_line(watch):
+    if watch.get("error"):
+        return f"supervisor: {_one_line(watch['error'])}"
+    return f"supervisor: started, log {watch['log']}"
+
+
+def _message_text(message, sent=False):
+    peer = f"to {message['to']}" if sent else f"from {message.get('from') or 'terminal'}"
+    heading = f"[{message['kind']}] {peer} at {message['created_at']} | id {message['id']}"
+    if message.get("reply_to"):
+        heading += f" | re {message['reply_to']}"
+    if sent or message.get("form") == "inline":
+        heading += f" | {message['form']}, {message['delivery_status']}"
+    if message.get("read_at"):
+        heading += f" | read {message['read_at']}"
+    lines = [heading, message.get("body") or "(body not stored)"]
+    if not sent and message.get("reply_command"):
+        lines.append(f"Reply: {message['reply_command']}")
+    return "\n".join(lines)
+
+
+def _check_result(result):
+    messages = result["messages"]
+    if not messages:
+        return f"No new messages for {result['self']}."
+    header = f"{len(messages)} new message(s) for {result['self']}."
+    return "\n\n".join([header, *(_message_text(message) for message in messages)])
+
+
+def _inbox_result(result):
+    messages = result["messages"]
+    if not messages:
+        return "No messages"
+    return "\n\n".join(_message_text(message, sent=result.get("sent")) for message in messages)
+
+
+def _nudge_result(result):
+    route = f"via {result['route']}" if result.get("route") else "no notice route"
+    return f"{result['target']} | {result['delivery_status']} | {route} | unread {result['unread']}"
+
+
+def _report_result(result):
+    lines = [_checkin_result(result["member"])] if result.get("member") else []
+    lines.append(_receipt(result["dispatch"]))
+    return "\n".join(lines)
+
+
+def _tree_result(result):
+    lines = []
+
+    def walk(node, depth):
+        parts = [node["ref"], node["native"], node.get("role"), node.get("status_note")]
+        if node.get("unread"):
+            parts.append(f"unread {node['unread']}")
+        if node.get("last_dispatch"):
+            parts.append(f"last {node['last_dispatch']}")
+        if node.get("state"):
+            parts.append(node["state"])
+        lines.append("  " * depth + " | ".join(_one_line(part) for part in parts if part))
+        for child in node["children"]:
+            walk(child, depth + 1)
+
+    for root in result["roots"]:
+        walk(root, 0)
+    return "\n".join(lines) or "No active members"
 
 
 def _wait_result(result):
@@ -480,6 +613,8 @@ def _spawn_result(result):
         lines.append(_receipt(result["dispatch"]))
     if result.get("wait"):
         lines.append(_wait_result(result["wait"]))
+    if result.get("watch"):
+        lines.append(_watch_line(result["watch"]))
     return "\n".join(lines)
 
 
@@ -514,6 +649,12 @@ _FORMATTERS = {
     "read": _read_result,
     "search": _search_result,
     "send": _receipt,
+    "nudge": _nudge_result,
+    "check": _check_result,
+    "inbox": _inbox_result,
+    "reply": _receipt,
+    "report": _report_result,
+    "tree": _tree_result,
     "wait": _wait_result,
     "dispatches": _dispatches,
 }

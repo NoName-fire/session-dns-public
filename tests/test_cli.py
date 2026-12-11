@@ -594,3 +594,34 @@ else:
         self.assertEqual(len((self.root / "bridge-calls.jsonl").read_text().splitlines()), 1)
         self.assertEqual(self.result("send", uri, "text", "--task", "duplicate", expected=2)["error"]["code"],
                          "usage_error")
+
+    def test_detached_supervisor_tells_the_sender_after_the_cli_exits(self):
+        self.create_room_and_join()
+        self.env["SESSION_DNS_DSH_BRIDGE"] = self.executable("idle-dsh", '''\
+import json, sys
+if sys.argv[1] == "send":
+    sys.stdin.read()
+    print(json.dumps({"status": "queued", "sessionId": sys.argv[2], "requestId": "req-1"}))
+else:
+    print(json.dumps({"sessionId": sys.argv[2], "state": "live:idle", "reason": "idle"}))
+''')
+        receipt = self.result("send", "dsh:worker", "--task", "work", "--notify")
+        log = Path(receipt["watch"]["log"])
+        self.assertEqual(log.parent, self.registry.parent / "watch")
+        # The supervisor holds no routing lock while it waits.
+        self.result("join", "room/helper", OTHER)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
+            time.sleep(0.1)
+        self.assertIn('"status": "settled"', log.read_text(encoding="utf-8"))
+        notice = self.read_log("bridge-calls.jsonl")[-1]
+        self.assertEqual(notice["argv"][:2], ["send", CALLER.split(":", 1)[1]])
+        self.assertEqual(notice["text"], "[session-dns] 1 new message(s) from dsh:session-worker. "
+                                         "Run `session-dns check` to read and handle them.")
+        text = self.cli("check", "--peek").stdout
+        self.assertIn("[settled] from dsh:session-worker", text)
+        self.assertIn(f"stopped (idle) after message {receipt['dispatch_id']}", text)
+        message, = self.result("check")["messages"]
+        self.assertEqual(message["reply_to"], receipt["dispatch_id"])
+        self.assertEqual(self.result("check")["messages"], [])
+        self.assertEqual(self.result("whoami")["self"]["unread"], 0)

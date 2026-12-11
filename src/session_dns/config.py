@@ -41,6 +41,8 @@ class Config:
     agy: Optional[str] = None
     # Set when socket_path is the managed Codex daemon's default socket under this directory.
     codex_home: Optional[str] = None
+    # Comma-separated host names (SESSION_DNS_HOSTS). None selects the default list; empty disables hosts.
+    hosts: Optional[str] = None
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -61,4 +63,5 @@ class Config:
             (env.get("SESSION_DNS_DSH_SOCKET") or "").strip() or (env.get("DSH_BRIDGE_SOCKET") or "").strip() or None,
             env.get("SESSION_DNS_AGY") or shutil.which("agy"),
             None if env.get("SESSION_DNS_CODEX_SOCKET") else str(codex_home),
+            env.get("SESSION_DNS_HOSTS"),
         )

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from session_dns.config import Config
 from session_dns.models import Error
 from session_dns.service import Service
-from session_dns.store import SCHEMA_VERSION, Store
+from session_dns.store import _V2, SCHEMA_VERSION, Store
 
 
 class StoreTests(unittest.TestCase):
@@ -108,6 +108,62 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(writer.store.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         with closing(Service(config, self_ref="agy:caller")) as reopened:
             self.assertEqual(reopened.dispatches()["dispatches"], migrated)
+
+    def test_schema_version_is_three(self):
+        self.assertEqual(SCHEMA_VERSION, 3)
+        store = self.open()
+        columns = {row["name"] for row in store.db.execute("PRAGMA table_info(dispatches)")}
+        self.assertLessEqual({"kind", "form", "body", "reply_to", "read_at", "wake_count", "woken_at",
+                              "from_harness", "from_native_id"}, columns)
+        self.assertIn("spawned_by", {row["name"] for row in store.db.execute("PRAGMA table_info(members)")})
+
+    def test_v2_registry_reads_as_is_and_upgrades_on_first_write(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for statement in _V2:
+                db.execute(statement)
+            db.execute("INSERT INTO groups(id, host, name, scopes) VALUES (1, 'mac', 'room', '[\"/repo\"]')")
+            db.execute("""
+                INSERT INTO members(id, group_id, host, alias, harness, native_id)
+                VALUES (10, 1, 'mac', 'lead', 'agy', 'caller'), (11, 1, 'mac', 'worker', 'codex', 'thread')
+            """)
+            digest = hashlib.sha256(json.dumps(["agy:caller", 10, 11, "task"]).encode()).hexdigest()
+            db.execute("""
+                INSERT INTO dispatches(dispatch_id, idempotency_key, host, payload_hash, from_member_id,
+                    to_member_id, delivery_status, target_harness, target_native_id)
+                VALUES ('old', 'key', 'mac', ?, 10, 11, 'queued', 'codex', 'thread')
+            """, (digest,))
+            db.execute("PRAGMA user_version=2")
+            db.commit()
+        config = Config(str(self.path), "mac", "/unused", "/unused", "/unused")
+        with closing(Service(config, self_ref="codex:thread", readonly=True)) as reader:
+            reader.view = MagicMock()
+            reader.view.info.side_effect = Error("missing", "unavailable")
+            self.assertEqual(reader.store.version, 2)
+            self.assertEqual(reader.whoami()["self"]["unread"], 0)
+            self.assertEqual(reader.status("@room")["members"][0]["unread"], 0)
+            self.assertEqual(reader.check(peek=True)["messages"], [])
+            received, = reader.inbox()["messages"]
+            self.assertEqual((received["id"], received["from"], received["kind"], received["body"]),
+                             ("old", "room/lead", "task", None))
+            self.assertEqual([root["ref"] for root in reader.tree()["roots"]], ["room/lead", "room/worker"])
+            self.assertEqual(reader.dispatches()["dispatches"][0]["dispatch_id"], "old")
+        with closing(Service(config, self_ref="agy:caller", readonly=True)) as reader:
+            self.assertEqual(reader.inbox(sent=True)["messages"][0]["to"], "room/worker")
+        self.assertEqual(self.open(readonly=True).db.execute("PRAGMA user_version").fetchone()[0], 2)
+
+        with closing(Service(config, self_ref="agy:caller")) as writer:
+            bridge = MagicMock(supports_send=True)
+            writer.adapters["codex"] = bridge
+            self.assertTrue(writer.send("worker", "task", "key")["deduplicated"])
+            bridge.send.assert_not_called()
+            self.assertEqual(writer.store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            old, = writer.dispatches()["dispatches"]
+            self.assertEqual((old["kind"], old["form"], old["body"], old["read_at"], old["wake_count"]),
+                             ("task", "inline", None, None, 0))
+            self.assertIsNone(writer.resolve("worker")["spawned_by"])
+            self.assertEqual(writer.store.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            bridge.send.return_value = {"status": "queued"}
+            self.assertEqual(writer.send("worker", "new task")["body"], "new task")
 
     def test_readonly_missing_registry_does_not_create_parent(self):
         self.path = self.path.parent / "missing" / self.path.name
