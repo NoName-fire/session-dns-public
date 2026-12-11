@@ -9,8 +9,9 @@
 | groups | id, host, name, scopes, description, created_at, updated_at, archived_at | 同一 host 的活动名称唯一。scopes 为绝对路径 JSON 数组，至少一项 |
 | members | id, group_id, host, alias, harness, native_id, role, model, scopes, status_note, handoff_note, checked_at, created_at, updated_at, archived_at, spawned_by | 活动 (group_id, alias) 和 (host, harness, native_id) 分别唯一。空 scopes 继承房间。spawned_by 为拉起它的成员行 ID，join 登记时为空 |
 | locations | host, harness, native_id, frontend, data, updated_at | 主键为 (host, harness, native_id, frontend)。data 是前端注入的位置变量（JSON），由带调用者身份的写命令尽力更新 |
+| machines | host, name, ssh, command, remote_host, created_at, updated_at | 主键为 (host, name)。name 不能是 harness 名或 `self`。remote_host 是对方报告的主机名，由 `machine check`、发送回执或拉取发件箱时填写 |
 | checkins | id, member_id, status_note, handoff_note, created_at | 追加历史，与 members 最新卡片同事务更新。一次未填 handoff 的新签到清空卡片旧交接 |
-| dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at, kind, form, body, reply_to, read_at, wake_count, woken_at, from_harness, from_native_id | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执。v3 起同时是信箱：body 为正文（v3 之前的行为空），kind 为 task、note、question、reply、done、failed 或 settled，form 为 inline 或 wake，from_harness/from_native_id 记录发件人原生身份，未登记的发件人也能收到回复 |
+| dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at, kind, form, body, reply_to, read_at, wake_count, woken_at, from_harness, from_native_id, from_host, from_label, target_host, fetched_at, target_machine, target_ref, remote_dispatch_id, remote_status, follow, closed_at | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执。v3 起同时是信箱：body 为正文（v3 之前的行为空），kind 为 task、note、question、reply、done、failed 或 settled，form 为 inline 或 wake，from_harness/from_native_id 记录发件人原生身份，未登记的发件人也能收到回复。v4 起：from_host/from_label 记录其他机器上的发件人及其在那里的别名；form 为 `outbox` 的行发给 target_host 上的会话，等对方取走后写 fetched_at；form 为 `remote` 的行是发往 target_machine 的投递，target_ref 为对方地址，remote_dispatch_id/remote_status 为对方回执，follow 表示有跟进进程，closed_at 表示跟进结束；收到的外来信件的 remote_dispatch_id 是发送方机器上的 dispatch ID |
 | spawn_reservations | group_id, alias, token, created_at | 同一房间别名同时只能分配一次。token 标识具体尝试 |
 | metadata_cache | path, mtime_ns, size, member_id, data | 联合键，data 包含时间与最多 160 个字符的末条消息摘要。替换同成员的上一次缓存 |
 
@@ -22,7 +23,7 @@
 
 注册库使用 WAL、外键、5 秒 busy timeout。写事务使用 `BEGIN IMMEDIATE`。身份和范围的组合读取在同一个短读快照内完成。状态卡先取成员快照，随后再查外部进程。只读发现使用 SQLite 只读连接；库缺失时使用内存中的空 schema。有活动 WAL 时读取已提交帧，已 checkpoint 的库可以在内存中取快照。目录上的短时 flock 协调 Store 实例开关库，避免探测时新建 sidecar。发现非空 WAL 缺少 SHM 时要求先通过正常读写连接恢复。
 
-打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。v2 升到 v3 在同一个写事务内用 `ALTER TABLE ... ADD COLUMN` 增加信箱字段、`members.spawned_by` 和信箱索引，并创建 `locations` 表，已有列和表不重复添加，旧行取默认值 `task`、`inline`。只读命令仍可直接读取 v1 和 v2，读取前按 `user_version` 判断可用字段，未读数按 0 计。
+打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。v2 升到 v3 在同一个写事务内用 `ALTER TABLE ... ADD COLUMN` 增加信箱字段、`members.spawned_by` 和信箱索引，并创建 `locations` 表，已有列和表不重复添加，旧行取默认值 `task`、`inline`。v3 升到 v4 同样逐列添加其他机器的字段，并创建 `machines` 表和发件箱索引；v1、v2 走同一条路径一次升到 v4。只读命令仍可直接读取 v1 到 v3，读取前按 `user_version` 判断可用字段，缺少的列按空值读取，v1 和 v2 的未读数按 0 计。
 
 投递从解析目标到记录 bridge 回执持有注册库旁 `.routing-lock` 文件的共享 flock。多个发送可并行，签到与发现可继续。加入、退房和归档需要排他锁，遇到正在投递或修改绑定时返回 `routing_busy`。spawn 的登记阶段等待排他锁。bridge 子进程继承投递锁的文件描述符，CLI 提前退出时，仍在运行的 bridge 继续保护当前绑定。最后一个持有者关闭描述符才释放锁。锁文件保留在原位置，运行中删除它会破坏互斥。该设计适用于受信任用户的单机本地文件系统及通过 Service 发起的更改。
 
@@ -61,7 +62,7 @@
 
 ## 宿主
 
-`hosts.Host` 定义 `locate(native, recorded)`、`wake(native, text, where)` 和 `annotate(native, tokens, recorded)`。`recorded` 是该会话在 `locations` 表中的记录，`where` 是 `locate` 的返回值。`wake` 返回 `queued`、`busy`（未键入任何内容）、`unknown` 或 `failed`。`hosts.enabled(config)` 在 `SESSION_DNS_HOSTS` 未设置时返回找到可执行文件的 `herdr`、`orca`，设置时按其顺序返回，空值停用，未知名称报 `unknown_host`。`send`、`check`、`join`、`leave`、`report` 之后，服务尽力调用 `annotate`，传入 `dns`（别名引用）、`unread` 和 `parent`（拉起者别名），宿主异常不影响命令结果。 [宿主接口](../src/session_dns/hosts/__init__.py)
+`hosts.Host` 定义 `locate(native, recorded)`、`wake(native, text, where)` 和 `annotate(native, tokens, recorded)`。`recorded` 是该会话在 `locations` 表中的记录，`where` 是 `locate` 的返回值。`wake` 返回 `queued`、`busy`（未键入任何内容）、`unknown` 或 `failed`；带 `unlocated` 的失败按未定位处理，带 `forget` 时服务删除该宿主的位置记录。宿主类的 `HARNESSES` 限定记录位置的调用者 harness。`hosts.enabled(config)` 在 `SESSION_DNS_HOSTS` 未设置时依次返回 `claude-inbox`（有 Unix socket 的平台）和找到可执行文件的 `herdr`、`orca`，设置时按其顺序返回，空值停用，未知名称报 `unknown_host`。`send`、`check`、`join`、`leave`、`report` 之后，服务尽力调用 `annotate`，传入 `dns`（别名引用）、`unread` 和 `parent`（拉起者别名），宿主异常不影响命令结果。 [宿主接口](../src/session_dns/hosts/__init__.py)
 
 位置记录：`Service` 第一次打开可写注册库时，如果调用者身份来自环境（未传 `--self`），就把各前端的环境变量写入 `locations`，值未变时不写。只读命令、v3 之前的注册库和没有调用者身份的命令不写。Herdr 文档列出 `HERDR_PANE_ID`、`HERDR_WORKSPACE_ID`、`HERDR_TAB_ID`；`HERDR_SESSION` 未写进文档，但 Herdr 0.9.5 在每个窗格中设置为会话名，只用来优先查找该会话。
 
@@ -70,6 +71,26 @@ Herdr 宿主只调用官方 CLI，每次调用都有超时。`locate` 读取 `he
 Orca 宿主只依据记录的 `ORCA_TERMINAL_HANDLE`。`wake` 先执行 `orca terminal wait --terminal H --for tui-idle --timeout-ms 3000 --json`，未在时限内空闲为 `busy`；再执行一次 `orca terminal send --terminal H --text TEXT --enter --wait-submit 10 --json`。回执阶段含 `turn_started` 为 `queued`，只有 `input_accepted` 为 `unknown`；错误 `agent_prompt_blocked` 为 `busy`，`terminal_handle_stale`、`terminal_not_writable` 为带错误码的 `failed`。宿主从不自行重发。`annotate` 不做任何事。 [Orca 宿主](../src/session_dns/hosts/orca.py)
 
 延迟唤醒：`Service.wake_later(target)` 在注册库旁的 `<db>.wake-<hash>.lock` 上取非阻塞 flock，保证每个目标只有一个唤醒者。它每 5 秒检查一次，等待期间不持有路由锁；只有找到路由时才取共享路由锁，重新读取未读信件并投递一条汇总提示。送达后，所有首次被提示的未读信件（`note` 除外）按即时提示的方式更新 `delivery_status`、`wake_count` 和 `woken_at`；`unknown` 或 `failed` 同样记录后退出。没有待提示的信件、超过 6 小时、注册库文件已不存在或目标既无队列又无宿主时退出。`_start_waker` 用与监督进程相同的启动器在新会话中运行它，锁已被占用时直接返回 `running`，日志写入 `watch/wake-<hash>.log`。
+
+Claude Code 收件箱宿主（`claude-inbox`，默认顺序第一）只服务 `claude` 会话。Claude Code 调用者运行带身份的写命令且设置了 `CLAUDE_CODE_MESSAGING_SOCKET` 时，`locations` 只记录 `{"socket": 路径}`；该族其他变量（包括令牌）从不读取。`locate` 要求记录的路径存在且是 socket，返回值和回执只含文件名。`wake` 以 3 秒超时连接，写入一行 `{"type": "user", "message": {"role": "user", "content": "<cross-session-message from-name=\"session-dns\">\nTEXT\n</cross-session-message>"}, "from": "session-dns"}` 后关闭，成功为 `queued`，从不返回 `busy`。这是 Claude Code 未公开的接口：任何失败都按未定位处理，连接被拒或文件不存在时删除该记录。会话设置要求审批其他会话的消息时，提示先展示给用户。 [Claude Code 收件箱宿主](../src/session_dns/hosts/claude_inbox.py)
+
+宿主依次尝试：送达即停止；`unknown` 也停止，因为文本可能已显示；`busy` 和失败让下一个能定位目标的宿主尝试。最后有宿主忙时记为延迟唤醒的 `stored`，否则有失败时记为 `failed`，只有未定位的失败时记为 `stored`。每次送达的提示给目标的所有未读非便条信件 `wake_count` 加一；同一批未读信件的下一条提示序号为其中最大的 `wake_count` 加一，大于 1 时提示行末尾加 `(notice #N)`，避免 Claude Code 把重复的相同消息丢弃。
+
+## 其他机器
+
+没有服务器或守护进程。每台机器用自己的注册库和路由投递本机会话，另一台机器经系统 `ssh` 运行 `session-dns` 到达：`ssh -o BatchMode=yes -o ConnectTimeout=15 DEST -- CMD ARGS…`，参数逐个按远端 shell 引用，正文经 stdin，结果为 stdout 上的 JSON，每次调用都有超时。用户、密钥、`ProxyJump` 跳板链和连接复用全部来自 ssh 配置，多跳无需 session-dns 参与；ssh 不会提示，session-dns 不写 ssh 配置。`SESSION_DNS_SSH` 替换 ssh 可执行文件。ssh 退出码 255 表示命令没有运行，报 `machine_unreachable` 并原样给出 ssh 的错误；命令开始后超时为未确认。 [传输](../src/session_dns/remote.py)
+
+另一台机器需要本版本的 `session-dns`。`version` 返回主机名、schema 版本和功能列表，`machine check` 据此记录 `remote_host`，并列出对方缺少的 `remote-send`、`outbox`；没有 `version` 命令的旧版本按缺少全部功能报告。
+
+`MACHINE:REF` 的第一段是已登记的机器名时为远程地址；不是机器名但形如 `HOST:harness:原生ID`、且本库收到过该外来身份的信件时，指向那个外来身份。只有能开 ssh 的一方主动连接：
+
+1. 发出：`send` 在本地写一行 `form=remote`、`pending` 的投递（幂等键只记一次），再在对方运行 `send REF - --idempotency-key KEY --from-host 本机主机名 --from HARNESS:ID --from-dispatch 本地ID [--from-label 别名] --json`，正文经 stdin。对方以外来身份 `(来源主机, harness, 原生ID)` 存信并按自己的路由投递，`from_member_id` 为空，跨组守卫不适用。对方回执写回本地行。ssh 未运行命令或对方拒绝时为 `failed`，超时或无法解析的回答为 `unknown`；同键重试在本地复用原行，在对方被幂等键去重。远程目标不支持 `--wait`，`spawn`、`nudge`、`status` 等其他命令对远程地址报错。
+2. 发件箱：收件人是外来身份（回复外来信件、`report --to HOST:harness:原生ID`）且本机没有登记那台主机时，信件存为 `form=outbox`、`stored`。`outbox --for-host HOST` 只读列出未取走的信件，`--ack ID` 标记取走（状态 `fetched`），`--probe HARNESS:ID` 同时返回本机会话的实时状态。
+3. 拉取：`sync [MACHINE...]`（默认为有未结束远程投递的机器）调用对方的 `outbox`，把每封信件以幂等键 `import:<对方主机>:<对方ID>` 存为本机收件人的 `wake` 信件并按本机路由提示，重复导入不产生新行，然后确认。`reply_to` 若指向本机发出的投递就映射回本地 ID。导入的 `done`/`failed` 结束发往该会话的远程投递。回复导入信件时经 ssh 送回，并带上对方的原 ID 作为 `--reply-to`。
+4. 跟进：调用者有身份时远程 `send` 默认 `follow=1` 并启动跟进进程（`--no-notify` 关闭）。每台机器只有一个（注册库旁 `<db>.follow-<hash>.lock`），日志在 `watch/machine-<名称>.log`。每轮一次 ssh：确认上一轮导入、拉取新信件并探测各目标的状态，默认每 15 秒一轮，不持有路由锁。目标汇报后结束；连续两轮处于 `live:idle`、`offline` 或 `live:loaded` 时以目标身份给发件人写 `settled`；投递超过 24 小时写 `timeout`；连续 20 次调用失败时给每个未结束投递写状态为 `unreachable` 的 `settled`。没有未结束投递时退出。`Service.follow` 可在进程内调用，间隔和失败上限可注入。
+5. 查看：`on MACHINE -- COMMAND` 只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`，原样转发输出和退出码，其他命令报 `not_remote_readable`。本机 `tree` 把会话发往其他机器的目标列为叶子（每个会话一个，带最后状态）。
+
+限制：对方无法推送，邮件要等发起方拉取；需要交互登录的跳板机要先有已打开的复用连接。
 
 ## 状态、能力与本机协议
 

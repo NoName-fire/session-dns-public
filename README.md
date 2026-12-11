@@ -65,9 +65,11 @@ session-dns dispatches
 
 session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
-## 前端宿主：Herdr 与 Orca
+## 前端宿主：Claude Code 收件箱、Herdr 与 Orca
 
-有些会话没有原生队列，但显示在终端前端里。session-dns 内置两个宿主，命令找到对应可执行文件时默认启用：
+有些会话没有原生队列，但显示在终端前端里，或有自己的收件通道。session-dns 内置三个宿主，按以下顺序尝试，可用时默认启用：
+
+- **Claude Code 收件箱**（`claude-inbox`）：Claude Code 给每个会话一个接收其他会话消息的 Unix socket，并以 `CLAUDE_CODE_MESSAGING_SOCKET` 告诉会话自己的进程。Claude Code 会话运行带身份的命令时，session-dns 只记录这个 socket 路径，不读取、不保存同族的令牌等其他变量。提示以一行 JSON 写入该 socket：忙碌的会话在工具调用之间读到，空闲的会话开始新回合。这是 Claude Code 未公开的接口，任何失败都视为找不到会话并交给下一个宿主；连接被拒或 socket 已不存在时同时删除记录。会话设置要求审批来自其他会话的消息时，提示会先展示给它的用户。`SESSION_DNS_HOSTS=herdr,orca`（或空值）可停用它。
 
 - **Herdr**（`herdr`，或 `SESSION_DNS_HERDR` 指定的路径）：在所有运行中的 Herdr 会话里按 agent 会话 ID 找到对应窗格。agent 空闲时用 `herdr agent prompt` 键入一行提示；agent 正在工作、状态未知或停在确认对话框时不键入。每次命令后还会给窗格写上 `dns`、`unread`、`parent` 元数据。
 - **Orca**（`orca`，或 `SESSION_DNS_ORCA`）：Orca CLI 无法按会话 ID 查找终端，只能使用会话自己记录的 `ORCA_TERMINAL_HANDLE`。先等终端空闲最多 3 秒，再发送提示并等待提交；Orca 只确认收到输入时结果为 `unknown`，session-dns 不会自行重发。
@@ -76,9 +78,26 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 带调用者身份运行的命令会尽力记录前端注入的位置变量：Herdr 的 `HERDR_PANE_ID`、`HERDR_WORKSPACE_ID`、`HERDR_TAB_ID` 和 `HERDR_SESSION`，Orca 的 `ORCA_TERMINAL_HANDLE`、`ORCA_PANE_KEY` 和 `ORCA_WORKTREE_ID`。只读命令和显式 `--self` 不记录。Herdr 记录的窗格只作线索，仍须与实时快照中的 agent 吻合。
 
-`SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为所有已安装的前端，空值停用，`herdr`、`orca` 或 `herdr,orca` 按顺序选择。
+某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
+
+`SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为 `claude-inbox` 和已安装的前端，空值停用，逗号分隔的名称按顺序选择。
 
 `tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --last N` 打开某个节点的历史。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
+
+## 其他机器
+
+session-dns 没有服务器，也没有常驻进程。每台机器保留自己的注册库，用自己的路由（harness 队列、宿主）投递给本机会话。到另一台机器的方式是经系统 `ssh` 在那里运行 `session-dns`，因此 `~/.ssh/config` 里的用户、密钥、`ProxyJump` 跳板链和连接复用原样生效，多跳只是 ssh 配置，不需要 session-dns 做任何事。ssh 以 `BatchMode=yes` 运行，从不提示输入，session-dns 也从不修改 ssh 配置。
+
+另一台机器上需要有本版本的 `session-dns`，以及 `machine add` 给出的启动命令（默认 `session-dns`，可用 `--command` 指定）。用 `machine check NAME` 确认可达，它记录对方报告的主机名、schema 版本，并列出对方缺少的功能。
+
+- **地址**：`MACHINE:房间/别名` 和 `MACHINE:harness:原生ID`。第一段是已登记的机器名时为远程地址，本地地址不变。
+- **发出**：`send MACHINE:REF` 先在本地记一行，再在对方运行 `send`，正文经 stdin 传递，幂等键相同。对方以外来身份（本机主机名加会话）存信并按自己的路由投递。ssh 没能运行命令时状态为 `failed`，命令开始后超时为 `unknown`；用同一个 `--idempotency-key` 重试两边都只投递一次。远程目标不支持 `--wait`。`spawn` 只在本机创建会话。
+- **收信显示**：对方把外来发件人显示为 `机器名:别名`（来源主机是对方登记的机器时），否则显示为 `来源主机:harness:原生ID`，`check` 照常给出回复命令。
+- **发起方拉取**：能开 ssh 的一方才主动连接。发给外来身份的信件（回复、`report --to 来源主机:harness:原生ID`）在对方存为 `stored`，等在发件箱里。发起方用 `sync [MACHINE...]` 取回，导入为本机收件人的 `wake` 信件并按本机路由提示，然后确认；重复导入不产生新信件。回复导入的信件会自动经 ssh 送回。
+- **跟进**：调用者有身份时，远程 `send` 默认启动后台跟进进程（`--no-notify` 关闭）。每台机器一个，每 15 秒用一次 ssh 拉取对方发件箱并读取目标实时状态。目标汇报 `done`/`failed`、连续两轮处于停止状态（此时在本机写一封 `settled` 信件）、超过 24 小时或连续 20 次 ssh 失败（写一封状态为 `unreachable` 的 `settled` 信件）时结束该投递。日志在 `watch/machine-<名称>.log`。
+- **查看**：`on MACHINE -- COMMAND ...` 在对方运行只读命令并原样输出，只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。本机 `tree` 把会话发往其他机器的目标列为叶子。
+
+限制：对方不能主动推送，信件只在发起方 `sync` 或跟进进程拉取时到达。需要交互登录的跳板机，要先有一条已打开的复用连接（`ControlMaster`）。
 
 ## 命令速查
 
@@ -95,6 +114,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 | 派生与汇报 | `tree [REF\|@GROUP] [--live] [--watch [SECONDS]]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
+| 其他机器 | `machine add NAME --ssh DEST [--command CMD]`、`machine list`、`machine remove NAME`、`machine check NAME`、`send MACHINE:REF ... [--no-notify]`、`sync [MACHINE ...]`、`on MACHINE -- COMMAND ...`、`version` |
 
 `--json`、`--self`、`--db`、`--host` 可放在命令前后。范围判定成功时四种 verdict 的退出码都是 0，自动化应检查 JSON 的 `verdict`，仅在 `match` 时继续。操作失败返回 1，参数错误返回 2。
 
@@ -104,13 +124,13 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`herdr`、`orca`），空值表示停用，未设置时启用已安装的前端；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用 `claude-inbox` 和已安装的前端；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
 Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 
-Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能接收投递，也不能由 `spawn` 创建。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
+Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能排队接收全文，也不能由 `spawn` 创建；信件提示经 Claude Code 收件箱或前端宿主送达。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
 
-首次写入会把 v1 或 v2 注册库原地升级到 v3，保留房间、成员和旧回执。v3 给投递账本增加信箱字段，给成员增加派生关系，并新增记录前端位置的 `locations` 表。新版本可以直接只读查询 v1 和 v2，此时未读数为 0，`check` 为空。旧版 CLI 不支持更新的 schema，回退工具版本前需考虑这点。
+首次写入会把 v1、v2 或 v3 注册库原地升级到 v4，保留房间、成员和旧回执。v3 给投递账本增加信箱字段，给成员增加派生关系，并新增记录前端位置的 `locations` 表；v4 增加外来发件人、发往其他机器的投递、发件箱字段和 `machines` 表。新版本可以直接只读查询 v1 到 v3，此时缺少的字段按默认值读取，v1 和 v2 的未读数为 0、`check` 为空。旧版 CLI 不支持更新的 schema，回退工具版本前需考虑这点。
 
 把 `skill/` 整个目录作为 `session-dns` Skill 放入 harness 的 Skill 目录，并确保该 harness 可以调用 CLI。创建 Codex 会话时，省略模型和推理档位会继承本机配置。 [SKILL.md](skill/SKILL.md) · [投递与等待语义](skill/references/semantics.md)
 
