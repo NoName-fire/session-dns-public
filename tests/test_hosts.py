@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -340,7 +340,9 @@ class FrontEndSupervisorTests(HostCase):
                          ("settled", "idle", "herdr", 15.0))
         row, = self.settled()
         self.assertEqual((row["reply_to"], row["from_native_id"], row["target_native_id"]), (dispatch, SESSION, "lead"))
-        self.assertEqual(row["body"], f"room/claude stopped (idle, observed in herdr) after message {dispatch}.")
+        # The target's turn ended without check: the sender learns the message is still unread.
+        self.assertEqual(row["body"], f"room/claude stopped (idle, observed in herdr) after message {dispatch}. "
+                                      f"Message {dispatch} is still unread.")
         self.assertEqual(supervisor.supervise(dispatch, interval=5)["status"], "duplicate")
         self.assertEqual(len(self.settled()), 1)
 
@@ -365,15 +367,23 @@ class FrontEndSupervisorTests(HostCase):
                                                                                                     interval=5)
         # Blocked at 0, 5 and 10 s, idle at 15 and 20 s: never seen working, so the grace period decides.
         self.assertEqual((result["state"], self.clock[0]), ("idle", 20.0))
+        # The dialog was reported once, while the supervisor watched on.
+        blocked, stopped = self.settled()
+        self.assertEqual((blocked["idempotency_key"], blocked["body"]), (
+            f"blocked-{dispatch}", f"room/claude is waiting at an approval or question after message {dispatch}; "
+                                   "still watching."))
+        self.assertEqual(stopped["idempotency_key"], f"settled-{dispatch}")
         second = self.dispatch("more")
         result = self.supervisor(["working", "gone"]).supervise(second, interval=5)
         self.assertEqual((result["status"], result["state"]), ("settled", "gone"))
-        self.assertEqual(self.settled()[-1]["body"], f"room/claude is gone: its herdr pane closed after message {second}.")
+        self.assertEqual(self.settled()[-1]["body"], f"room/claude is gone: its herdr pane closed after message {second}. "
+                                                     f"Message {second} is still unread.")
         # The overall limit still holds.
         third = self.dispatch("long")
         result = self.supervisor(["working"]).supervise(third, timeout=12, interval=5)
         self.assertEqual((result["state"], self.settled()[-1]["body"]),
-                         ("timeout", f"room/claude is still running (timeout) after message {third}."))
+                         ("timeout", f"room/claude is still running (timeout) after message {third}. "
+                                     f"Message {third} is still unread."))
 
     def test_a_front_end_decides_while_the_harness_reports_offline(self):
         dispatch = self.dispatch()
@@ -384,22 +394,39 @@ class FrontEndSupervisorTests(HostCase):
         self.assertEqual((result["status"], result["state"], result["observed"], self.clock[0]),
                          ("settled", "idle", "herdr", 10.0))
         self.assertEqual(self.settled()[-1]["body"],
-                         f"room/claude stopped (idle, observed in herdr) after message {dispatch}.")
+                         f"room/claude stopped (idle, observed in herdr) after message {dispatch}. "
+                         f"Message {dispatch} is still unread.")
 
     def test_a_session_no_front_end_shows_stays_unobserved(self):
         dispatch = self.dispatch()
         # The notice went through Herdr, which recorded the pane.
         row, = self.lead.store.db.execute("SELECT frontend, data FROM locations").fetchall()
         self.assertEqual((row["frontend"], json.loads(row["data"])), ("herdr", {"pane_id": "w1:p2", "session": "main"}))
-        # That pane is gone before the supervisor ever saw it: no mail, the session may have ended before.
+        # That pane is gone before the supervisor ever saw it: no stop is reported, the session may have ended
+        # before. The sender is told once that it cannot be observed.
         result = self.supervisor([None]).supervise(dispatch, interval=5)
         self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "closed_unobserved"))
-        # Without a record no front-end shows it at all.
+        told, = self.settled()
+        self.assertEqual(told["body"], f"room/claude cannot be observed after message {dispatch}: herdr no longer "
+                                       f"shows {NATIVE}, and this watch never saw it. No stop notice will follow; "
+                                       "check with session-dns status room/claude --live or session-dns read "
+                                       f"room/claude. Message {dispatch} is still unread.")
+        self.assertEqual(result["settled"]["dispatch_id"], told["dispatch_id"])
+        # Without a record no front-end shows it at all; the sender was told already.
         with self.lead.store.write() as db:
             db.execute("DELETE FROM locations")
         result = self.supervisor([None]).supervise(dispatch, interval=5)
         self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "unsupported_wait"))
-        self.assertEqual(self.settled(), [])
+        self.assertEqual(len(self.settled()), 1)
+        # A target that answered gets no such mail.
+        second = self.dispatch("more")
+        target = Service(self.config, self_ref=str(NATIVE))
+        self.addCleanup(target.close)
+        target.adapters["agy"] = self.sender
+        target.reply(second, "already done")
+        result = self.supervisor([None]).supervise(second, interval=5)
+        self.assertEqual((result["status"], result["report"]), ("unobserved", ANY))
+        self.assertEqual(len(self.settled()), 1)
 
     def test_herdr_answers_gone_from_a_recorded_pane_in_a_fresh_process(self):
         self.shows(None)

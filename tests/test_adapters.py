@@ -491,6 +491,24 @@ class CodexProbeTests(unittest.TestCase):
         self.assertIn("not ready", probe["reason"])
 
 
+    def test_an_active_turn_with_flags_is_blocked(self):
+        from session_dns.adapters.codex import _probe_thread
+
+        class Rpc:
+            def __init__(self, status):
+                self.status = status
+
+            def request(self, method, params):
+                if method == "thread/loaded/list":
+                    return {"data": [THREAD_ID], "nextCursor": None}
+                return {"thread": {"id": THREAD_ID, "status": self.status}}
+        state, reason = _probe_thread(Rpc({"type": "active", "activeFlags": ["waitingOnApproval"]}), THREAD_ID)
+        self.assertEqual((state, reason), ("live:blocked", "App Server reports an active turn waiting on "
+                                                           "waitingOnApproval."))
+        self.assertEqual(_probe_thread(Rpc({"type": "active", "activeFlags": []}), THREAD_ID)[0], "live:running")
+        self.assertEqual(_probe_thread(Rpc({"type": "active"}), THREAD_ID)[0], "live:loaded")
+
+
 class AgyProbeTests(unittest.TestCase):
     def test_uses_documented_loopback_api_and_ignores_proxy(self):
         calls = queue.Queue()

@@ -37,7 +37,29 @@ _SUPERVISE_TIMEOUT = 86400.0
 # been seen working, only once this many seconds passed since delivery (a turn too short to catch).
 _HOST_IDLE_POLLS = 2
 _HOST_IDLE_GRACE = 20.0
-_LIVE = ("live:running", "live:idle", "live:loaded")
+_LIVE = ("live:running", "live:idle", "live:loaded", "live:blocked")
+
+
+def _saw_end(waited):
+    """Whether a wait saw its targets end: not timed out, not blocked, and observed."""
+    return not waited["timed_out"] and all(m.get("observed") is not False and m.get("state") != "blocked"
+                                           for m in waited["members"])
+
+
+def _blocked(seen):
+    """Whether an observation shows the target waiting at an approval or a question."""
+    return seen.get("adapter") == "live:blocked" or seen.get("host_state") == "blocked"
+
+
+def _unread_note(row):
+    """What a settled mail adds when the message it follows was wake mail its addressee has not read."""
+    if _col(row, "form") != "wake" or row["read_at"] is not None:
+        return ""
+    if row["wake_count"]:
+        return f" Message {row['dispatch_id']} is still unread."
+    if row["delivery_status"] == "unknown":
+        return f" Its notice was not confirmed; message {row['dispatch_id']} is unread."
+    return f" No notice reached it; message {row['dispatch_id']} is unread."
 
 
 def _backoff(elapsed, interval):
@@ -69,6 +91,10 @@ class _Watch:
             host = state = None
         if adapter in _LIVE:
             self.live = True
+        if adapter == "live:blocked":
+            # Waiting at an approval or question inside a turn: not an end, and the turn was seen working.
+            self.working, self.idle, self.settled = True, 0, 0
+            return None
         if adapter == "live:running" or state == "working":
             self.working, self.idle, self.settled = True, 0, 0
             return None
@@ -785,6 +811,11 @@ class Service:
                 now = time.monotonic()
                 entry["probe"] = seen.get("probe")
                 entry["shown"] = entry["shown"] or seen["host"] is not None
+                if _blocked(seen):
+                    # Waiting at an approval or question: the caller has to act, so the wait returns.
+                    entry["end"] = {"state": "blocked", "observed": seen["host"]}
+                    settled_keys.add(key)
+                    continue
                 verdict = entry["watch"].see(seen, now)
                 if isinstance(verdict, tuple):
                     entry["end"] = {"state": verdict[0], "observed": verdict[1]} if verdict[1] else None
@@ -844,7 +875,12 @@ class Service:
             end = entry["end"]
             probe = entry["probe"] or {"state": "unknown", "source": member["harness"],
                                        "reason": "The harness cannot report its state."}
-            if end:
+            if end and end["state"] == "blocked":
+                probe = {"state": "blocked", "source": end["observed"] or probe.get("source"),
+                         "reason": "Waiting at an approval or a question."}
+                if end["observed"]:
+                    probe["observed"] = end["observed"]
+            elif end:
                 probe = {"state": end["state"], "source": end["observed"] or probe.get("source"),
                          "reason": "Seen through the front-end." if end["observed"]
                          else "Not seen live in this wait.", "observed": end["observed"]}
@@ -1194,21 +1230,41 @@ class Service:
                 notify = self._caller() is not None
             elif notify:
                 self._require_caller("send --notify")
-            saved = self._send_away(away, text, idempotency_key, kind=kind, form=form, rewake=rewake, follow=notify)
+            try:
+                saved = self._send_away(away, text, idempotency_key, kind=kind, form=form, rewake=rewake,
+                                        follow=notify)
+            except Error as exc:
+                raise self._watching(exc, notify) from exc
             if notify and saved.get("form") == "remote" and not saved.get("deduplicated"):
                 saved["watch"] = self._start_follower(saved["target_machine"])
             return saved
         if notify:
             self._require_caller("send --notify")
-        saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake)
+        try:
+            saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake)
+        except Error as exc:
+            raise self._watching(exc, notify) from exc
         if wait:
             saved["wait"] = self.wait(
                 [f"{saved['target_harness']}:{saved['target_native_id']}"],
                 mode="all", timeout=timeout, interval=interval, start_grace=_WAIT_DISPATCH_START_GRACE,
             )
-        if notify and not saved.get("deduplicated") and not (wait and not saved["wait"]["timed_out"]):
+        if notify and not saved.get("deduplicated") and not (wait and _saw_end(saved["wait"])):
             saved["watch"] = self._start_supervisor(saved["dispatch_id"])
         return saved
+
+    def _watching(self, exc, notify):
+        """A delivery error, with the watcher started when the message may still have arrived."""
+        dispatch = exc.details.get("dispatch")
+        if not notify or not dispatch or dispatch.get("delivery_status") in (None, "failed", "pending"):
+            return exc
+        if dispatch.get("form") == "remote":
+            watch = self._start_follower(dispatch["target_machine"]) if dispatch.get("follow") else None
+        elif dispatch.get("form") == "outbox":
+            watch = None
+        else:
+            watch = self._start_supervisor(dispatch["dispatch_id"])
+        return Error(exc.code, exc.message, **{**exc.details, "watch": watch}) if watch else exc
 
     def _send_for(self, ref, text, idempotency_key, form, kind, rewake, from_host, from_ref, from_label, reply_to,
                   from_dispatch, waiting):
@@ -1653,21 +1709,41 @@ class Service:
                                          [*args, limit]).fetchall()
             return {"self": self._label(caller), "sent": sent, "messages": [self._message(row) for row in rows]}
 
-    def reply(self, message_id, text):
-        """Answer a message addressed to the caller. The reply goes to the original sender."""
+    def reply(self, message_id, text, notify=None):
+        """Answer a message addressed to the caller. The reply goes to the original sender.
+
+        notify watches the sender afterwards, as send --notify does. It is on by default when the message was a
+        question, a settled or a done from a session the caller spawned: the answer restarts that session's work.
+        """
         caller = self._require_caller("reply")
         with self.store.snapshot():
             row = self._dispatch(message_id)
             if (row["target_harness"], row["target_native_id"]) != (caller.harness, caller.native_id):
                 raise Error("not_addressee", "Only the session a message was addressed to can reply to it.")
             sender = self._sender(row)
+            if notify is None:
+                notify = False
+                if sender is not None and row["kind"] in ("question", "settled", "done") and not _col(row, "from_host"):
+                    child = self.store.member_by_native(sender.harness, sender.native_id)
+                    parent = self.store.member_by_native(caller.harness, caller.native_id)
+                    notify = bool(child and parent and child.get("spawned_by") == parent["id"])
         if sender is None:
             raise Error("no_sender", "The message has no sender identity to answer.")
-        if _col(row, "from_host"):
-            # The sender is on another machine: send it there, or leave it in the outbox for that machine.
-            return self._send_away(("foreign", row["from_host"], sender), text, None, kind="reply",
-                                   reply_to=row["dispatch_id"], remote_reply_to=row["remote_dispatch_id"])
-        return self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"])
+        try:
+            if _col(row, "from_host"):
+                # The sender is on another machine: send it there, or leave it in the outbox for that machine.
+                saved = self._send_away(("foreign", row["from_host"], sender), text, None, kind="reply",
+                                        reply_to=row["dispatch_id"], remote_reply_to=row["remote_dispatch_id"],
+                                        follow=notify)
+            else:
+                saved = self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"])
+        except Error as exc:
+            raise self._watching(exc, notify) from exc
+        if notify and saved.get("form") == "remote":
+            saved["watch"] = self._start_follower(saved["target_machine"])
+        elif notify and saved.get("form") != "outbox":
+            saved["watch"] = self._start_supervisor(saved["dispatch_id"])
+        return saved
 
     def report(self, summary, failed=False, handoff=None, to=None):
         """Record a final checkin and tell the spawner (or --to) that the caller is done or failed."""
@@ -1774,7 +1850,11 @@ class Service:
         return ", ".join(_shown(row["frontend"], json.loads(row["data"])) for row in rows) or None
 
     def supervise(self, dispatch_id, timeout=_SUPERVISE_TIMEOUT, interval=5.0, start_grace=_WAIT_DISPATCH_START_GRACE):
-        """Wait until a dispatch's target settles. Tell the sender unless the target already reported."""
+        """Wait until a dispatch's target settles. Tell the sender unless the target already reported.
+
+        A target that cannot be observed is never reported as stopped: the sender is told once that no stop
+        notice will follow. A target waiting at an approval or question is reported once, and watched on.
+        """
         with self.store.snapshot():
             row = self._dispatch(dispatch_id)
             sender = self._sender(row)
@@ -1782,24 +1862,42 @@ class Service:
         result = {"dispatch_id": dispatch_id, "target": str(target)}
         if sender is None:
             return {**result, "status": "no_sender"}
-        try:
-            state, shown = self._observe(target, timeout, interval, start_grace)
-        except Error as exc:
-            # A state that could not be observed is not reported as a stop.
-            return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
-        card = {}
-        if not shown:
-            with self.store.snapshot():
-                member = self._wait_targets([str(target)])[0]
-            card = self._enrich(member, False, self._reader())
-        else:
-            result["observed"] = shown.name
         writer = self
         if self.readonly:
+            # Created on first use: until it has something to send, the supervisor writes nothing.
             writer = Service(self.config, self_ref=self.self_ref)
             writer.adapters, writer.view, writer.hosts = self.adapters, self.view, self.hosts
             writer.helper = self.helper
+
+        def tell(body, key):
+            try:
+                return writer._send(str(sender), body, key, True, None, kind="settled", form="wake",
+                                    reply_to=dispatch_id, origin=target)
+            except Error as exc:
+                return exc.details.get("dispatch") or {"error": exc.message}
+
+        def blocked(seen):
+            with writer.store.snapshot():
+                label = writer._label(target)
+            tell(f"{label} is waiting at an approval or question after message {dispatch_id}; still watching.",
+                 f"blocked-{dispatch_id}")
+
         try:
+            unobserved = None
+            try:
+                state, shown = self._observe(target, timeout, interval, start_grace, on_blocked=blocked)
+            except Error as exc:
+                # A state that could not be observed is not reported as a stop.
+                unobserved, state, shown = exc, None, None
+                result.update(status="unobserved", error={"code": exc.code, "message": exc.message})
+            else:
+                result["state"] = state
+                if shown:
+                    result["observed"] = shown.name
+            # The last visible message comes from the session's history, whoever observed the end.
+            with self.store.snapshot():
+                member = self._wait_targets([str(target)])[0]
+            card = self._enrich(member, False, self._reader())
             # Read after the ending observation: a reply is often the last thing a turn does.
             with writer.store.snapshot():
                 # The target reported, or answered this very message.
@@ -1807,25 +1905,28 @@ class Service:
                 earlier = writer.store.db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
                                                   (self.config.host, f"settled-{dispatch_id}")).fetchone()
                 label = writer._label(target)
+                current = writer._dispatch(dispatch_id)
             if reported:
-                return {**result, "status": "reported", "state": state, "report": reported["dispatch_id"]}
+                return {**result, "status": result.get("status", "reported"), "report": reported["dispatch_id"]}
             if earlier:
                 # Another supervisor of this dispatch already told the sender.
-                return {**result, "status": "duplicate", "state": state, "settled": dict(earlier)}
-            action = "is still running" if state == "timeout" else "stopped"
-            body = f"{label} {action} ({state}) after message {dispatch_id}."
-            if shown and state == "gone":
+                return {**result, "status": result.get("status", "duplicate"), "settled": dict(earlier)}
+            if unobserved:
+                body = (f"{label} cannot be observed after message {dispatch_id}: {unobserved.message.rstrip('.')}. "
+                        f"No stop notice will follow; check with session-dns status {label} --live or "
+                        f"session-dns read {label}.")
+            elif shown and state == "gone":
                 body = f"{label} is gone: its {shown.name} {shown.WINDOW} closed after message {dispatch_id}."
             elif shown and state != "timeout":
                 body = f"{label} stopped ({state}, observed in {shown.name}) after message {dispatch_id}."
+            else:
+                action = "is still running" if state == "timeout" else "stopped"
+                body = f"{label} {action} ({state}) after message {dispatch_id}."
+            body += _unread_note(current)
             if card.get("snippet"):
                 body += f"\nLast message: {card['snippet']}"
-            try:
-                settled = writer._send(str(sender), body, f"settled-{dispatch_id}", True, None, kind="settled",
-                                       form="wake", reply_to=dispatch_id, origin=target)
-            except Error as exc:
-                settled = exc.details.get("dispatch") or {"error": exc.message}
-            return {**result, "status": "settled", "state": state, "settled": settled}
+            settled = tell(body, f"settled-{dispatch_id}")
+            return {**result, "status": result.get("status", "settled"), "settled": settled}
         finally:
             if writer is not self:
                 writer.close()
@@ -1851,7 +1952,7 @@ class Service:
                     break
         return seen
 
-    def _observe(self, target, timeout, interval, start_grace):
+    def _observe(self, target, timeout, interval, start_grace, on_blocked=None):
         """Follow a target until its turn ends. Returns (state, host or None) with state idle, loaded, offline,
         gone or timeout. Raises an Error when the target cannot be observed."""
         started = self.clock()
@@ -1870,9 +1971,11 @@ class Service:
             shown = shown or host is not None or seen["adapter"] not in (None, "unknown")
             if isinstance(verdict, tuple):
                 return verdict[0], host if verdict[1] else None
-            if seen["host_state"] == "blocked" and not watch.blocked:
+            if _blocked(seen) and not watch.blocked:
                 watch.blocked = True
                 self._log({"event": "blocked", "target": str(target), "host": seen["host"]})
+                if on_blocked:
+                    on_blocked(seen)
             if verdict == "unobservable":
                 if seen["adapter"] is None and not shown:
                     raise Error("unsupported_wait", f"{target.harness} does not support live state probing, and "
@@ -2150,9 +2253,14 @@ class Service:
             seen.pop("reason", None)
             seen.pop("probe", None)
             observed[str(native)] = {**seen, "on": self.config.host}
+            snippet = self._snippet(native)
+            if snippet:
+                # The last visible message, for the settled mail the fetching side may write.
+                observed[str(native)]["snippet"] = snippet
             # states keeps the older answer: one state word, the front-end's mapped onto the harness's words.
             states[str(native)] = {"working": "live:running", "blocked": "live:running", "idle": "live:idle",
-                                   "gone": "offline"}.get(seen["host_state"], seen["adapter"] or "unknown")
+                                   "gone": "offline"}.get(seen["host_state"], {"live:blocked": "live:running"}.get(
+                                       seen["adapter"], seen["adapter"] or "unknown"))
         # The probe runs before the outbox is read, so a reply written before a stop is in this answer.
         result = {"host": self.config.host, "messages": [], "states": states, "observed": observed, "acked": 0}
         if self.store.version < 4:
@@ -2174,6 +2282,15 @@ class Service:
                     "from": self._label(sender) if sender else None, "from_identity": str(sender) if sender else None,
                     "to": f"{row['target_harness']}:{row['target_native_id']}", "created_at": row["created_at"]})
         return result
+
+    def _snippet(self, native):
+        """The session's last visible message, or None."""
+        try:
+            with self.store.snapshot():
+                member = self._resolve(str(native))
+            return self._metadata(member, self._reader()).get("snippet")
+        except (Error, sqlite3.Error, OSError):
+            return None
 
     def sync(self, machines=None):
         """Fetch mail other machines hold for sessions here, import it as wake mail, and acknowledge it."""
@@ -2318,6 +2435,11 @@ class Service:
                 seen = pulled["observed"].get(ref) or {"adapter": pulled["states"].get(ref, "unknown")}
                 watch = watches.setdefault(open_row["dispatch_id"], _Watch(now - open_row["age"], 0.0, 2))
                 verdict = watch.see(seen, now)
+                if _blocked(seen) and not watch.blocked:
+                    watch.blocked = True
+                    self._remote_mail(row, open_row, f"{row['name']}:{open_row['target_ref']} is waiting at an "
+                                      f"approval or question after message {open_row['dispatch_id']}; still watching.",
+                                      f"blocked-{open_row['dispatch_id']}")
                 if now - watch.started > timeout:
                     verdict = ("unobserved", None) if verdict == "unobservable" else ("timeout", None)
                 if not isinstance(verdict, tuple):
@@ -2325,20 +2447,25 @@ class Service:
                                  else interval)
                     continue
                 state = verdict[0]
-                # A reply is often the last thing a turn does: fetch once more before telling the sender.
+                # A reply is often the last thing a turn does: fetch once more before telling the sender, and ask
+                # for the last visible message there.
                 try:
-                    again = self._pull(row, ack=pending)
+                    again = self._pull(row, probe=[ref], ack=pending)
                 except Error:
                     waits.append(interval)
                     continue
                 pending = again["ack"]
+                snippet = (again["observed"].get(ref) or {}).get("snippet")
                 if self._answered(open_row):
                     ended.append(self._close_remote(open_row, "answered"))
                 elif state == "unobserved":
                     self._log({"event": "unobserved", "dispatch_id": open_row["dispatch_id"], "target": ref})
-                    ended.append(self._close_remote(open_row, "unobserved"))
+                    reason = (f"for a day its harness there reported {seen.get('adapter') or 'no state'} and no "
+                              "front-end there showed it")
+                    ended.append(self._settle_remote(row, open_row, state, reason=reason, snippet=snippet))
                 else:
-                    ended.append(self._settle_remote(row, open_row, state, where=seen if verdict[1] else None))
+                    ended.append(self._settle_remote(row, open_row, state, where=seen if verdict[1] else None,
+                                                     snippet=snippet))
             if waits:
                 # Every dispatch still followed waits; with none left the next round returns.
                 self.sleep(min(waits))
@@ -2355,11 +2482,15 @@ class Service:
             db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE dispatch_id=?", (row["dispatch_id"],))
         return {"dispatch_id": row["dispatch_id"], "state": state, "settled": None}
 
-    def _settle_remote(self, machine, row, state, reason=None, attempts=None, where=None):
-        """Tell the sender of a remote dispatch that its target stopped, timed out or cannot be reached.
-        where is the observation when a front-end on that machine showed the end."""
+    def _settle_remote(self, machine, row, state, reason=None, attempts=None, where=None, snippet=None):
+        """Tell the sender of a remote dispatch that its target stopped, timed out, cannot be observed or cannot
+        be reached. where is the observation when a front-end on that machine showed the end."""
         label = f"{machine['name']}:{row['target_ref']}"
-        if state == "unreachable":
+        if state == "unobserved":
+            there = f"session-dns on {machine['name']} --"
+            body = (f"{label} cannot be observed after message {row['dispatch_id']}: {reason}. No stop notice will "
+                    f"follow; check with {there} status {row['target_ref']} --live or {there} read {row['target_ref']}.")
+        elif state == "unreachable":
             body = f"{machine['name']} could not be reached {attempts} times in a row while following message " \
                    f"{row['dispatch_id']} to {label}. Last error: {reason}"
         elif where and state == "gone":
@@ -2371,21 +2502,26 @@ class Service:
         else:
             action = "is still running" if state == "timeout" else "stopped"
             body = f"{label} {action} ({state}) after message {row['dispatch_id']}."
-        sender = self._sender(row)
-        target = Native(row["target_harness"], row["target_native_id"]) if row["target_harness"] else None
-        settled = None
-        if sender is not None:
-            try:
-                settled = self._send(str(sender), body, f"settled-{row['dispatch_id']}", True, None, kind="settled",
-                                     form="wake", reply_to=row["dispatch_id"], origin=target,
-                                     origin_host=machine["remote_host"] or machine["name"],
-                                     from_label=row["target_ref"])
-            except Error as exc:
-                settled = exc.details.get("dispatch") or {"error": exc.message}
+        if snippet:
+            body += f"\nLast message: {snippet}"
+        settled = self._remote_mail(machine, row, body, f"settled-{row['dispatch_id']}")
         with self.store.write() as db:
             db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE dispatch_id=?", (row["dispatch_id"],))
         return {"dispatch_id": row["dispatch_id"], "state": state,
                 "settled": settled.get("dispatch_id") if isinstance(settled, dict) else None}
+
+    def _remote_mail(self, machine, row, body, key):
+        """Send the sender of a remote dispatch a settled mail from its target there."""
+        sender = self._sender(row)
+        if sender is None:
+            return None
+        target = Native(row["target_harness"], row["target_native_id"]) if row["target_harness"] else None
+        try:
+            return self._send(str(sender), body, key, True, None, kind="settled", form="wake",
+                              reply_to=row["dispatch_id"], origin=target,
+                              origin_host=machine["remote_host"] or machine["name"], from_label=row["target_ref"])
+        except Error as exc:
+            return exc.details.get("dispatch") or {"error": exc.message}
 
     def _start_follower(self, machine):
         """Start one detached follower for machine unless one is running. Logs under watch/."""
@@ -2475,15 +2611,17 @@ class Service:
                           "When finished, run session-dns report --done '<summary>' (or --failed). "
                           "When a [session-dns] notice line arrives, run session-dns check.\n\n" + prompt)
             try:
-                result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"])
+                result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"],
+                                                header=False)
             except Error as exc:
-                raise Error(exc.code, exc.message, **{**exc.details, "member": member}) from exc
+                watched = self._watching(exc, notify)
+                raise Error(exc.code, exc.message, **{**watched.details, "member": member}) from exc
             if wait:
                 result["wait"] = self.wait(
                     [ref], mode="all", timeout=timeout, interval=interval, start_grace=_WAIT_DISPATCH_START_GRACE,
                 )
             # A settled --wait already told the caller; otherwise a supervisor reports the end later.
-            if notify and not result["dispatch"].get("deduplicated") and not (wait and not result["wait"]["timed_out"]):
+            if notify and not result["dispatch"].get("deduplicated") and not (wait and _saw_end(result["wait"])):
                 result["watch"] = self._start_supervisor(result["dispatch"]["dispatch_id"])
         return result
 

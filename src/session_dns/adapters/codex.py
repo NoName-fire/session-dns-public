@@ -81,7 +81,11 @@ def _probe_thread(rpc, thread_id):
         flags = status.get("activeFlags")
         if flags == []:
             return "live:running", "App Server reports an active turn."
-        return "live:loaded", "App Server reports an active thread with a pending or unknown step."
+        if isinstance(flags, list):
+            # e.g. waitingOnApproval or waitingOnUserInput: the turn needs an answer before it continues.
+            names = ", ".join(str(flag) for flag in flags)
+            return "live:blocked", f"App Server reports an active turn waiting on {names}."
+        return "live:loaded", "App Server reports an active thread with an unknown step."
     if kind == "idle":
         return "live:idle", "App Server reports an idle thread."
     if kind == "notLoaded":

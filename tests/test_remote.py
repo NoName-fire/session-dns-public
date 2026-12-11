@@ -275,11 +275,17 @@ class MailTests(RemoteCase):
             error = self.error("remote_unconfirmed", self.lead.send, "beta:room/worker", "second",
                                idempotency_key="k2", notify=False)
         self.assertEqual(error.details["dispatch"]["delivery_status"], "unknown")
+        # It may have arrived: a caller that asked to be told still gets a follower.
+        with patch.object(remote, "TIMEOUT", 1), \
+                patch.object(Service, "_start_follower", return_value={"status": "patched"}) as follower:
+            error = self.error("remote_unconfirmed", self.lead.send, "beta:room/worker", "third", idempotency_key="k3")
+        follower.assert_called_once_with("beta")
+        self.assertEqual(error.details["watch"], {"status": "patched"})
         self.machines({})
         self.assertEqual(self.lead.send("beta:room/worker", "second", idempotency_key="k2",
                                         notify=False)["delivery_status"], "queued")
         bodies = [m["body"] for m in self.beta("inbox", "--all", identity="session-worker")["messages"]]
-        self.assertEqual(sorted(bodies), ["first", "second"])
+        self.assertEqual(sorted(bodies), ["first", "second", "third"])
 
         # The other machine refused the message: its error code, and nothing stored there.
         refused = self.error("member_not_found", self.lead.send, "beta:room/nobody", "x", notify=False)
@@ -537,6 +543,29 @@ class FollowTests(RemoteCase):
         self.assertEqual(([e["state"] for e in result["ended"]], sleeps), (["answered"], [15, 15, 15]))
         self.assertEqual(self.settled_rows(), [])
 
+    def test_settled_carries_the_last_message_there_and_an_approval_is_reported_once(self):
+        transcript = self.path / "worker.jsonl"
+        transcript.write_text("x")
+        self.beta_env["SESSION_DNS_SESSION_VIEW"] = self.executable("session-view", f"""
+import json, sys
+print(json.dumps({{"harness": "dsh", "session": "session-worker", "path": {str(transcript)!r},
+                  "last_time": None, "messages": [{{"role": "assistant", "text": "merged  the fix"}}]}}))
+""")
+        self.herdr_on_beta()
+        self.dsh("offline")
+        self.shows("blocked")
+        sent = self.send("risky task")
+        seen = self.beta("outbox", "--for-host", "alpha-host", "--probe", "dsh:session-worker")
+        self.assertEqual(seen["observed"]["dsh:session-worker"]["snippet"], "merged the fix")
+        self.clocked(lambda n: self.shows("idle"))
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual([e["state"] for e in result["ended"]], ["idle"])
+        blocked, settled = self.settled_rows()
+        self.assertEqual(blocked["body"], f"beta:room/worker is waiting at an approval or question after message "
+                                          f"{sent['dispatch_id']}; still watching.")
+        self.assertEqual(settled["body"], f"beta:room/worker stopped (idle, observed in herdr on beta) after message "
+                                          f"{sent['dispatch_id']}.\nLast message: merged the fix")
+
     def test_an_unobservable_target_is_followed_until_it_answers(self):
         self.dsh("offline")
         sent = self.send("long task")
@@ -569,7 +598,7 @@ class FollowTests(RemoteCase):
         with patch.object(Service, "_pull", racing):
             result = self.lead.follow("beta", interval=15)
         self.assertEqual([e["state"] for e in result["ended"]], ["answered"])
-        self.assertIsNone(calls[2])  # The extra fetch before telling the sender reads only the outbox.
+        self.assertEqual(calls[2], ["dsh:session-worker"])  # The extra fetch also asks for the last message.
         self.assertEqual(self.settled_rows(), [])
         self.assertEqual(self.lead.check()["messages"][0]["reply_to"], sent["dispatch_id"])
 
@@ -582,7 +611,7 @@ class FollowTests(RemoteCase):
         self.assertEqual(self.settled_rows()[0]["body"],
                          f"beta:room/worker stopped (offline) after message {sent['dispatch_id']}.")
 
-    def test_an_unobservable_target_backs_off_and_closes_quietly_at_the_limit(self):
+    def test_an_unobservable_target_backs_off_and_says_so_once_at_the_limit(self):
         self.assertEqual([_backoff(t, 15) for t in (0, 299, 300, 3599, 3600, 90000)], [15, 15, 60, 60, 300, 300])
         sent = self.send("task")
         ref = "dsh:session-worker"
@@ -592,9 +621,15 @@ class FollowTests(RemoteCase):
         with patch.object(Service, "_pull", return_value=unobservable):
             result = self.lead.follow("beta", timeout=4000, interval=15)
         self.assertEqual(sleeps, [15] * 20 + [60] * 55 + [300] * 2)
+        told, = self.settled_rows()
         self.assertEqual((result["status"], result["ended"]),
-                         ("done", [{"dispatch_id": sent["dispatch_id"], "state": "unobserved", "settled": None}]))
-        self.assertEqual(self.settled_rows(), [])
+                         ("done", [{"dispatch_id": sent["dispatch_id"], "state": "unobserved",
+                                    "settled": told["dispatch_id"]}]))
+        # No stop is claimed; the sender learns how to look itself.
+        self.assertEqual(told["body"], (
+            f"beta:room/worker cannot be observed after message {sent['dispatch_id']}: for a day its harness there "
+            "reported unknown and no front-end there showed it. No stop notice will follow; check with session-dns "
+            "on beta -- status room/worker --live or session-dns on beta -- read room/worker."))
 
     def test_detached_follower_starts_and_ends_without_open_dispatches(self):
         self.lead.send("beta:room/worker", "no follow", notify=False)

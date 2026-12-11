@@ -201,6 +201,9 @@ def _build_parser():
     answer = reply.add_mutually_exclusive_group(required=True)
     answer.add_argument("text", nargs="?", metavar="TEXT|-", help="reply text, or '-' to read stdin")
     answer.add_argument("--task-file", metavar="FILE", help="read the reply from a UTF-8 file")
+    reply.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
+                       help="tell the caller when the answered session stops (default: on when answering a "
+                            "question, settled or done from a session the caller spawned)")
 
     report = command(commands, "report", "Report the caller's result to its spawner", "report")
     outcome = report.add_mutually_exclusive_group(required=True)
@@ -703,7 +706,9 @@ def _wait_result(result):
     cards = _status({"members": result.get("members", [])})
     for member in result.get("members", []):
         ref = _member_ref(member) or _native_ref(member)
-        if member.get("observed") is False:
+        if member.get("state") == "blocked":
+            cards += f"\n  {ref}: blocked, waiting at an approval or a question; it continues only after an answer"
+        elif member.get("observed") is False:
             cards += f"\n  {ref}: not seen live; a session hosted in a terminal outside Herdr and Orca may still be working"
         elif member.get("observed"):
             cards += f"\n  {ref}: {member.get('state')}, observed in {member['observed']}"

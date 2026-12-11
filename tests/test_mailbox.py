@@ -350,7 +350,13 @@ class MailboxTests(unittest.TestCase):
         self.bridge.probe.return_value = {"state": "offline", "reason": "not loaded"}
         result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
         self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "offline_unobserved"))
+        # The sender is told once that no stop notice follows.
+        self.assertEqual(result["settled"]["body"], (
+            f"a/worker cannot be observed after message {dispatch['dispatch_id']}: codex reports codex:worker "
+            "offline, it was not seen live, and no front-end shows it. No stop notice will follow; check with "
+            "session-dns status a/worker --live or session-dns read a/worker."))
         # Seen running, then offline: the turn ended, as before.
+        dispatch = self.lead.send("worker", "more work")
         states = iter([{"state": "live:running"}, {"state": "offline"}])
         self.bridge.probe.side_effect = lambda _: next(states)
         result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
@@ -565,6 +571,7 @@ class MailboxTests(unittest.TestCase):
     def idle_view(self, service):
         service.view = MagicMock()
         service.view.info.return_value = {"path": None, "last_time": None}
+        service.view.read.return_value = {"messages": [], "last_time": None}
 
     def test_a_refused_report_is_kept_as_mail_and_only_mail_that_can_reach_counts(self):
         with patch.object(Service, "_start_supervisor"):
@@ -660,6 +667,115 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual([row["wake_count"] > 0 for row in self.lead.store.db.execute(
             "SELECT wake_count FROM dispatches WHERE target_native_id=? ORDER BY rowid",
             (CLAUDE.split(":", 1)[1],))], [True, True])
+
+    def test_a_watcher_starts_whenever_the_end_was_not_seen(self):
+        self.idle_view(self.lead)
+        # Delivery ends unconfirmed: the message may have arrived, so the supervisor starts all the same.
+        self.lead.hosts = [FakeHost(located={CLAUDE}, status="unknown")]
+        with patch.object(Service, "_start_supervisor", return_value={"status": "started"}) as supervisor:
+            details = self.error("wake_unconfirmed", self.lead.send, "claude", "review", notify=True)
+            self.assertEqual((details["dispatch"]["delivery_status"], details["watch"]), ("unknown", {"status": "started"}))
+            supervisor.assert_called_once_with(details["dispatch"]["dispatch_id"])
+            # A failed delivery reached nobody: no watcher.
+            self.lead.hosts = [FakeHost(located={CLAUDE}, status="failed")]
+            self.assertNotIn("watch", self.error("wake_failed", self.lead.send, "claude", "again", notify=True))
+            self.assertEqual(supervisor.call_count, 1)
+            # A wait that returned without seeing the end leaves the watching to the supervisor.
+            with patch("session_dns.service._WAIT_DISPATCH_START_GRACE", 0.0):
+                self.bridge.probe.return_value = {"state": "offline", "reason": "not loaded"}
+                unseen = self.lead.send("worker", "work", notify=True, wait=True, interval=0.01)
+                self.assertEqual(unseen["wait"]["members"][0]["observed"], False)
+                self.assertEqual(unseen["watch"], {"status": "started"})
+                self.bridge.probe.return_value = {"state": "live:blocked", "reason": "waiting on approval"}
+                blocked = self.lead.send("worker", "risky", notify=True, wait=True, interval=0.01)
+                self.assertEqual((blocked["wait"]["timed_out"], blocked["wait"]["members"][0]["state"]),
+                                 (False, "blocked"))
+                self.assertEqual(blocked["watch"], {"status": "started"})
+                self.bridge.probe.return_value = {"state": "live:idle"}
+                seen = self.lead.send("worker", "quick", notify=True, wait=True, interval=0.01)
+                self.assertNotIn("watch", seen)
+            self.assertEqual(supervisor.call_count, 3)
+
+    def test_reply_watches_a_spawned_session_it_restarts(self):
+        with patch.object(Service, "_start_supervisor", return_value={"status": "started"}) as supervisor:
+            self.lead.spawn("a/child", prompt="do it", notify=False)
+            child = self.open("codex:child")
+            asked = child.send("lead", "which branch?", kind="question", form="wake")
+            done = child.report("first part done")["dispatch"]
+            self.worker.send("lead", "by the way?", kind="question", form="wake")
+            other = self.lead.check()["messages"][-1]
+            # An answer to a question or a report of a session the caller spawned restarts it: watched.
+            self.assertEqual(self.lead.reply(asked["dispatch_id"], "main")["watch"], {"status": "started"})
+            self.assertEqual(self.lead.reply(done["dispatch_id"], "now the tests")["watch"], {"status": "started"})
+            self.assertNotIn("watch", self.lead.reply(done["dispatch_id"], "fyi", notify=False))
+            # Another session's question is answered without a watcher, unless asked for.
+            self.assertNotIn("watch", self.lead.reply(other["id"], "nothing"))
+            self.assertIn("watch", self.lead.reply(other["id"], "and watch", notify=True))
+        self.assertEqual(supervisor.call_count, 3)
+
+    def test_settled_says_when_the_message_was_never_read(self):
+        self.idle_view(self.lead)
+        host = FakeHost(located={CLAUDE}, status="busy")
+        self.lead.hosts = [host]
+        with patch.object(Service, "_start_waker"):
+            stored = self.lead.send("claude", "please review")["dispatch_id"]
+        host.statuses = ["idle"]
+        host.state = lambda native, recorded=None: "idle"
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        body = self.lead.supervise(stored, interval=5)["settled"]["body"]
+        self.assertEqual(body, f"a/claude stopped (idle, observed in fake) after message {stored}. "
+                               f"No notice reached it; message {stored} is unread.")
+        host.statuses = ["unknown"]
+        with patch.object(Service, "_start_waker"):
+            unsure = self.error("wake_unconfirmed", self.lead.send, "claude", "again", rewake=True)["dispatch"]
+        body = self.lead.supervise(unsure["dispatch_id"], interval=5)["settled"]["body"]
+        self.assertIn(f"Its notice was not confirmed; message {unsure['dispatch_id']} is unread.", body)
+        self.open(CLAUDE).check()
+        host.statuses = ["queued"]
+        read = self.lead.send("claude", "read me")["dispatch_id"]
+        self.open(CLAUDE).check()
+        self.assertTrue(self.lead.supervise(read, interval=5)["settled"]["body"].endswith(f"message {read}."))
+
+    def test_an_approval_is_not_an_end_and_is_reported_once(self):
+        self.idle_view(self.lead)
+        dispatch = self.lead.send("worker", "risky change")["dispatch_id"]
+        states = iter(["live:running", "live:blocked", "live:blocked", "live:running", "live:blocked", "live:idle"])
+        self.bridge.probe.side_effect = lambda _: {"state": next(states), "reason": "fixture"}
+        result = self.lead.supervise(dispatch, timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["state"]), ("settled", "idle"))
+        blocked, settled = self.lead.check()["messages"]
+        self.assertEqual((blocked["kind"], blocked["reply_to"], blocked["body"]), (
+            "settled", dispatch, f"a/worker is waiting at an approval or question after message {dispatch}; "
+                                 "still watching."))
+        self.assertEqual(settled["body"], f"a/worker stopped (idle) after message {dispatch}.")
+        # status --live shows it, and wait returns for it: the caller has to act.
+        self.bridge.probe.side_effect = None
+        self.bridge.probe.return_value = {"state": "live:blocked", "source": "codex", "reason": "approval"}
+        self.assertEqual(self.lead.status("worker", live=True)["members"][0]["state"], "live:blocked")
+        waited = self.lead.wait(["worker"], timeout=5, interval=0.01)
+        self.assertEqual((waited["timed_out"], waited["settled"], waited["members"][0]["state"]),
+                         (False, ["a/worker"], "blocked"))
+
+    def test_settled_carries_the_last_message_whoever_saw_the_end(self):
+        (self.path / "log").write_text("x")
+        self.lead.view = MagicMock()
+        self.lead.view.info.return_value = {"path": str(self.path / "log"), "last_time": None}
+        self.lead.view.read.return_value = {"path": str(self.path / "log"), "messages": [{"text": "all  green"}]}
+        host = FakeHost(located={CLAUDE})
+        host.state = lambda native, recorded=None: "idle"
+        self.lead.hosts = [host]
+        self.lead.join("a/dsh", "dsh:worker2")
+        self.lead.adapters["dsh"] = MagicMock(supports_send=True, supports_probe=True)
+        self.lead.adapters["dsh"].send.return_value = {"status": "queued", "queue_id": "q", "clientUserMessageId": "m"}
+        self.lead.adapters["dsh"].probe.return_value = {"state": "offline"}
+        dispatch = self.lead.send("dsh", "work")["dispatch_id"]
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        host.locate = lambda native, recorded=None: {"pane_id": "1"}
+        result = self.lead.supervise(dispatch, interval=5)
+        self.assertEqual(result["observed"], "fake")
+        self.assertTrue(result["settled"]["body"].endswith("\nLast message: all green"))
 
     def test_front_end_locations_are_recorded_and_shown(self):
         os.environ.update({"CODEX_THREAD_ID": "worker", "HERDR_PANE_ID": "w1:p2", "HERDR_WORKSPACE_ID": "w1",

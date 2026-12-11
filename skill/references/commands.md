@@ -139,6 +139,8 @@ session-dns check
 session-dns check --peek --json
 session-dns reply <ID> '在 scripts/migrate/ 下'
 session-dns reply <ID> --task-file answer.md
+# 回答自己拉起的会话的问题或汇报时默认 --notify：它停下却未汇报时收到 settled 信件
+session-dns reply <ID> '先跑测试' --no-notify
 
 # 列出收件或发件，不改变已读状态（--all 含已读的 wake 信件）
 session-dns inbox --limit 10
