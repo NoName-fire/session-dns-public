@@ -78,6 +78,8 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 带调用者身份运行的命令会尽力记录前端注入的位置变量：Herdr 的 `HERDR_PANE_ID`、`HERDR_WORKSPACE_ID`、`HERDR_TAB_ID` 和 `HERDR_SESSION`，Orca 的 `ORCA_TERMINAL_HANDLE`、`ORCA_PANE_KEY` 和 `ORCA_WORKTREE_ID`。只读命令和显式 `--self` 不记录。Herdr 记录的窗格只作线索，仍须与实时快照中的 agent 吻合。
 
+不在 Herdr / Orca 中的 Claude Code 会话可以用 Claude Code hook 收到提示：在 `settings.json` 的 `Stop` 与 `UserPromptSubmit` 中分别配置 `session-dns hook claude-stop` 和 `session-dns hook claude-prompt`，回合结束或提交新提示时，有新信件就把提示行交给会话，同一批信件只提示一次。
+
 某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
 
 `SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为已安装的 `herdr`、`orca`，空值停用，逗号分隔的名称按顺序选择，`claude-inbox` 只在这里写明时使用。

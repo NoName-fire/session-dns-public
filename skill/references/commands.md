@@ -130,6 +130,10 @@ session-dns send proj-x/backend --kind question --task '迁移脚本放在哪个
 session-dns send proj-x/backend --task '补充说明' --rewake
 session-dns nudge proj-x/backend
 
+# Claude Code hook（在 settings.json 的 Stop / UserPromptSubmit 中配置，从 stdin 读 hook JSON，从不让回合失败）
+session-dns hook claude-stop
+session-dns hook claude-prompt
+
 # 收件人读取并标记已读（--peek 只看），按附带命令回复原发件人
 session-dns check
 session-dns check --peek --json

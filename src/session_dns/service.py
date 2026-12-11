@@ -1950,6 +1950,33 @@ class Service:
 
     # Other machines: registration, the outbox, pulling it, following remote dispatches
 
+    @classmethod
+    def hook_notice(cls, config, session_id):
+        """The notice for a Claude Code session's hook, or None.
+
+        Mail still waiting for its first notice (as for the deferred waker) gets one, counted on all unread
+        mail like a notice a front-end delivered, so the next hook of the same session passes. One registry
+        open, no adapter or host calls; the registry is never created or upgraded.
+        """
+        target = identity.native(f"claude:{session_id}")
+        service = cls(config, self_ref=str(target))
+        service.helper, service.remember = True, False
+        try:
+            key = (config.host, target.harness, target.native_id)
+            with service.store.write() as db:
+                rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid", key).fetchall()
+                waiting = [row for row in rows if row["kind"] != "note" and not row["wake_count"]]
+                if not waiting:
+                    return None
+                text = _notice(len(rows), service._senders(rows), _notice_number(rows))
+                db.executemany(f"UPDATE dispatches SET delivery_status='queued',updated_at=({NOW}) "
+                               f"WHERE dispatch_id=? AND delivery_status='stored'",
+                               [(row["dispatch_id"],) for row in waiting])
+                db.execute(_COUNT_NOTICE, key)
+            return text
+        finally:
+            service.close()
+
     def version(self):
         """What this build understands. Another machine runs this through ssh to check it."""
         return {"host": self.config.host, "schema": SCHEMA_VERSION, "features": list(FEATURES)}

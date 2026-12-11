@@ -229,6 +229,10 @@ def _build_parser():
 
     command(commands, "version", "Show this host's name, schema version and features", "version")
 
+    hook = command(commands, "hook", "Claude Code hook: tell the session about new mail (reads the hook JSON "
+                                     "on stdin, never fails a turn)", "hook")
+    hook.add_argument("event", choices=("claude-stop", "claude-prompt"))
+
     machine = command(commands, "machine", "Manage other machines reached through ssh")
     machine_commands = machine.add_subparsers(title="commands", dest="machine_command", required=True)
     machine_add = command(machine_commands, "add", "Register a machine", "machine_add")
@@ -813,8 +817,36 @@ def _print_error(code, message, details, json_output):
             print(_json(details, indent=2), file=sys.stderr)
 
 
+def _hook(args):
+    """A Claude Code hook. The session is the hook's session_id on stdin, never --self or the environment.
+    It must never fail a turn: any problem prints nothing and exits 0."""
+    try:
+        event = args[0] if args else None
+        if event not in ("claude-stop", "claude-prompt"):
+            return 0
+        payload = json.loads(sys.stdin.read() or "null")
+        session = payload.get("session_id") if isinstance(payload, dict) else None
+        if not isinstance(session, str) or not session:
+            return 0
+        from .service import Service
+        text = Service.hook_notice(Config.from_env(), session)
+        if not text:
+            return 0
+        if event == "claude-stop":
+            answer = {"decision": "block", "reason": text}
+        else:
+            answer = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
+        sys.stdout.write(json.dumps(answer) + "\n")
+    except BaseException:  # noqa: B902 - including a registry the helper guard refused.
+        pass
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["hook"]:
+        # Before any option parsing: a hook runs with whatever arguments and environment the session has.
+        return _hook(argv[1:])
     option_args = argv[:argv.index("--")] if "--" in argv else argv
     json_output = "--json" in option_args
     parser = _build_parser()

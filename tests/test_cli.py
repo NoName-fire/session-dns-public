@@ -169,6 +169,61 @@ class CliTests(unittest.TestCase):
     def read_log(self, name):
         return [json.loads(line) for line in (self.root / name).read_text(encoding="utf-8").splitlines()]
 
+    def hook(self, event, payload, *extra):
+        stdin = payload if isinstance(payload, str) else json.dumps(payload)
+        done = self.cli("hook", event, *extra, stdin=stdin)
+        self.assertEqual(done.stderr, "")
+        return json.loads(done.stdout) if done.stdout else None
+
+    def test_claude_code_hooks_tell_a_session_about_new_mail_once(self):
+        session = "0c1d2e3f-4a5b-4c6d-8e7f-901234567890"
+        self.create_room_and_join()
+        self.result("join", "room/claude", f"claude:{session}")
+        stop = {"session_id": session, "hook_event_name": "Stop", "stop_hook_active": False}
+        self.assertIsNone(self.hook("claude-stop", stop))
+        # No front-end can reach the session, so the mail waits.
+        self.assertEqual(self.result("send", "claude", "which branch?", "--kind", "question")["delivery_status"],
+                         "stored")
+        self.result("send", "claude", "fyi", "--kind", "note")
+        notice = ("[session-dns] 2 new message(s) from room/lead. "
+                  "Run `session-dns check` to read and handle them.")
+        self.assertEqual(self.hook("claude-stop", stop), {"decision": "block", "reason": notice})
+        # The notice is counted: the next Stop passes, whether or not Claude Code says a hook is active.
+        self.assertIsNone(self.hook("claude-stop", {**stop, "stop_hook_active": True}))
+        self.assertIsNone(self.hook("claude-stop", stop))
+        sent = {d["kind"]: d for d in self.result("dispatches")["dispatches"]}
+        self.assertEqual((sent["question"]["delivery_status"], sent["question"]["wake_count"]), ("queued", 1))
+        self.assertEqual((sent["note"]["delivery_status"], sent["note"]["wake_count"]), ("stored", 0))
+        # New mail reaches the next prompt, numbered like a repeated notice.
+        self.result("send", "claude", "and the tests?", "--kind", "question")
+        prompt = {"session_id": session, "hook_event_name": "UserPromptSubmit", "prompt": "go on"}
+        self.assertEqual(self.hook("claude-prompt", prompt), {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": notice.replace("2 new", "3 new") + " (notice #2)"}})
+        self.assertIsNone(self.hook("claude-prompt", prompt))
+
+        # The hook's stdin is the only identity, and nothing makes it fail a turn.
+        self.result("send", "claude", "one more?", "--kind", "question")
+        for payload in ("", "not json", "[]", {"session_id": ""}, {"session_id": "not-a-uuid"}, {"other": 1}):
+            self.assertIsNone(self.hook("claude-stop", payload), payload)
+        self.assertIsNone(self.hook("claude-unknown", stop))
+        self.assertIsNone(self.hook("claude-stop", {"session_id": "1c1d2e3f-4a5b-4c6d-8e7f-901234567890"},
+                                    "--self", f"claude:{session}"))
+        self.assertEqual(self.hook("claude-stop", stop, "--bogus-flag")["decision"], "block")
+
+    def test_claude_code_hooks_never_create_or_upgrade_a_registry(self):
+        payload = {"session_id": "0c1d2e3f-4a5b-4c6d-8e7f-901234567890"}
+        self.assertIsNone(self.hook("claude-stop", payload))
+        self.assertFalse(self.registry.exists())
+        self.create_room_and_join()
+        db = sqlite3.connect(self.registry)
+        db.execute("PRAGMA user_version=2")
+        db.close()
+        self.assertIsNone(self.hook("claude-prompt", payload))
+        db = sqlite3.connect(self.registry)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+
     def test_help_and_invalid_arguments_leave_registry_absent(self):
         self.assertIn("spawn-cancel", self.cli("--help").stdout)
         self.assertIn("--scope", self.cli("group", "create", "--help").stdout)

@@ -44,6 +44,10 @@
 - **完工通知**：`report --done|--failed` 写签到并给拉起者（或 `--to`）发 `done`/`failed` 消息。开启 `--notify` 时，命令返回后由脱离终端的监督进程沿用 `wait` 的探测和启动宽限等待目标稳定，最长 24 小时。目标在此期间没有向发件人汇报、也没有回复这条消息时，发件人收到 `settled` 信件，状态为 `idle`、`loaded`、`offline` 或 `timeout`，附末条可见消息。harness 不能探测时（如 Claude Code），或适配器只报告 `offline` 时（终端界面里的 Codex 线程常被 App Server 报告为未加载），改由显示该会话的前端观察：Herdr 窗格或 Orca 终端连续两次空闲（此前见过工作中，或投递后已过 20 秒）算停下，窗格或终端消失记为 `gone`（只在本次观察见过前端显示它之后；一开始就找不到时不发信，会话可能在消息之前已关闭；远程探测依据注册库里记录的位置判断，经前端送达的提示会记录位置），停在确认对话框不算停下。没有前端显示时，`offline` 只在此前见过目标处于 live 状态时算停下。观察结束后才检查是否已有回复或汇报。探测持续失败或目标无法观察时只写 `watch/` 日志，不发信。`--wait` 已等到目标稳定时不启动监督进程。
 - **不打断回合**：提示和信件同样只在回合边界排队或留待 `check`，session-dns 从不 `steer` 正在运行的回合。
 
+### Claude Code hooks
+
+不在 Herdr 或 Orca 中的 Claude Code 会话（Claude Desktop、普通终端）没有提示路径。Claude Code 在回合结束和提交新提示时运行 hook，`session-dns hook claude-stop` 与 `session-dns hook claude-prompt` 借此告诉会话有新信件。两者从 stdin 读取 hook 的 JSON，以其中的 `session_id`（`claude:<session_id>`）为收件人，忽略 `--self` 和环境身份。有仍在等待首次提示的未读信件（`form=wake`、未读、非便条、`wake_count` 为 0）时，按前端提示相同的方式计数并输出与前端相同的提示行：`claude-stop` 输出 `{"decision": "block", "reason": "<提示行>"}`，让会话接着处理；`claude-prompt` 把提示行作为 `additionalContext` 加入本次提示。提示计数后，同一批信件不会再次拦截（`stop_hook_active` 为真时同样如此），`inbox --sent` 显示为已提示。便条不触发提示，但计入条数。hook 只打开一次注册库，不调用适配器或宿主，不创建也不升级注册库；stdin 无效、注册库缺失或版本不同、任何错误都静默以 0 退出，从不让回合失败。
+
 ## 4. 创建模型与宿主
 
 Codex 的 `--model` 与 `--effort` 用于 `spawn`，省略时继承本机 Codex 配置。根据任务选择：
