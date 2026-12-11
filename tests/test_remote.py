@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from session_dns import remote
 from session_dns.config import Config
 from session_dns.models import Error
-from session_dns.service import Service
+from session_dns.service import Service, _helper
 
 CLI = [sys.executable, str(ROOT / "bin/session-dns")]
 IDENTITY = ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
@@ -364,6 +365,51 @@ class FollowTests(RemoteCase):
         result = self.lead.follow("beta", timeout=0, interval=0.01)
         self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]], [(old["dispatch_id"], "timeout")])
         self.assertIn("is still running (timeout)", self.lead.check()["messages"][0]["body"])
+
+    def downgrade(self):
+        db = sqlite3.connect(self.config.db)
+        db.execute("PRAGMA user_version=2")
+        db.close()
+
+    def registry(self):
+        db = sqlite3.connect(self.config.db)
+        try:
+            return db.execute("PRAGMA user_version").fetchone()[0], db.execute(
+                "SELECT COUNT(*), SUM(closed_at IS NULL) FROM dispatches").fetchone()
+        finally:
+            db.close()
+
+    def test_follower_stops_when_the_registry_is_rolled_back(self):
+        self.send("long task")
+        self.beta("report", "--done", "built", "--to", "alpha-host:dsh:session-lead", identity="session-worker")
+        before = self.registry()[1]
+        pull = Service._pull
+
+        def rolled_back(service, *args, **kwargs):
+            # The rollback lands while the follower talks to the other machine.
+            self.downgrade()
+            return pull(service, *args, **kwargs)
+        follower = self.service("dsh:session-lead")
+        with patch.object(Service, "_pull", rolled_back), patch("sys.stdout"):
+            result = _helper(follower, lambda s: s.follow("beta", interval=0.01))
+        self.assertEqual((result["event"], result["version"]), ("registry_changed", 2))
+        # Nothing imported, nothing closed, and the report still waits in the other machine's outbox.
+        self.assertEqual(self.registry(), (2, before))
+        self.assertEqual(len(self.beta("outbox", "--for-host", "alpha-host")["messages"]), 1)
+
+    def test_detached_follower_logs_a_rolled_back_registry(self):
+        self.send("long task")
+        before = self.registry()[1]
+        self.downgrade()
+        started = self.lead._start_follower("beta")
+        log = Path(started["log"])
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and "registry_changed" not in log.read_text(encoding="utf-8"):
+            time.sleep(0.1)
+        events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([event["event"] for event in events], ["started", "registry_changed"])
+        self.assertEqual(events[-1]["version"], 2)
+        self.assertEqual(self.registry(), (2, before))
 
     def test_detached_follower_starts_and_ends_without_open_dispatches(self):
         self.lead.send("beta:room/worker", "no follow", notify=False)

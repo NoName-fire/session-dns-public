@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -12,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from session_dns import hosts
 from session_dns.config import Config
 from session_dns.models import Error, Native
-from session_dns.service import Service
+from session_dns.service import Service, _helper
 
 CLAUDE = "claude:02345678-1234-1234-1234-123456789abc"
 LOCATION_VARIABLES = ("HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
@@ -460,6 +463,88 @@ class MailboxTests(unittest.TestCase):
         self.lead.hosts = [host]
         os.rename(self.config.db, self.path / "moved")
         self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "registry_gone")
+
+    def downgrade(self):
+        """Do what an installer's rollback does to the registry: put back a version-2 file."""
+        db = sqlite3.connect(self.config.db)
+        db.execute("PRAGMA user_version=2")
+        db.close()
+
+    def registry(self):
+        db = sqlite3.connect(self.config.db)
+        try:
+            return (db.execute("PRAGMA user_version").fetchone()[0],
+                    db.execute("SELECT COUNT(*), TOTAL(wake_count) FROM dispatches").fetchone())
+        finally:
+            db.close()
+
+    def run_helper(self, service, work):
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            result = _helper(service, work)
+        self.assertEqual(json.loads(log.getvalue()), json.loads(json.dumps(result, default=str)))
+        return result
+
+    def test_helpers_never_upgrade_a_registry_that_was_rolled_back(self):
+        # The supervisor: the registry is rolled back while it waits, so it leaves the sender no settled mail.
+        dispatch = self.lead.send("worker", "work")
+        before = self.registry()[1]
+
+        def probe(_):
+            if not probe.done:
+                probe.done = True
+                self.downgrade()
+                return {"state": "live:running"}
+            return {"state": "live:idle"}
+        probe.done = False
+        self.bridge.probe.side_effect = probe
+        supervisor = Service(self.config, self_ref="agy:lead", readonly=True)
+        supervisor.adapters["codex"] = self.bridge
+        supervisor.view = MagicMock()
+        supervisor.view.info.return_value = {"path": None, "last_time": None}
+        result = self.run_helper(supervisor, lambda s: s.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01,
+                                                                   start_grace=0))
+        self.assertEqual((result["event"], result["version"]), ("registry_changed", 2))
+        self.assertEqual(self.registry(), (2, before))
+
+        # The waker: rolled back between two busy answers.
+        self.lead.close()
+        os.unlink(self.config.db)
+        self.lead = self.open("agy:lead")
+        self.lead.group_create("a", [self.path / "a"])
+        self.lead.join("a/lead")
+        self.lead.join("a/claude", CLAUDE)
+        test = self
+
+        class RolledBack(FakeHost):
+            def wake(self, native, text, where):
+                test.downgrade()
+                return super().wake(native, text, where)
+        self.lead.hosts = [RolledBack(located={CLAUDE}, status="busy")]
+        with patch.object(Service, "_start_waker"):
+            self.lead.send("claude", "first")
+        before = self.registry()[1]
+        waker = self.open(CLAUDE)
+        waker.hosts = self.lead.hosts
+        result = self.run_helper(waker, lambda s: s.wake_later(CLAUDE, timeout=5, interval=0.01))
+        self.assertEqual((result["event"], result["version"]), ("registry_changed", 2))
+        self.assertEqual(self.registry(), (2, before))
+
+        # A helper started on a registry that is already older or gone neither upgrades nor creates it.
+        def late():
+            helper = self.open(CLAUDE)
+            helper.hosts = self.lead.hosts
+            return helper
+        self.assertEqual(self.run_helper(late(), lambda s: s.wake_later(CLAUDE))["version"], 2)
+        self.assertEqual(self.registry()[0], 2)
+        self.lead.close()
+        os.unlink(self.config.db)
+        gone = self.run_helper(late(), lambda s: s.wake_later(CLAUDE))
+        self.assertEqual((gone["event"], gone["version"]), ("registry_changed", None))
+        self.assertFalse(Path(self.config.db).exists())
+        # The interactive CLI still upgrades on first write.
+        self.lead = self.open("agy:lead")
+        self.lead.group_list()
+        self.assertEqual(self.lead.store.version, 4)
 
     def test_front_end_locations_are_recorded_and_shown(self):
         os.environ.update({"CODEX_THREAD_ID": "worker", "HERDR_PANE_ID": "w1:p2", "HERDR_WORKSPACE_ID": "w1",

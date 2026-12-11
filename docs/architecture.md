@@ -58,7 +58,7 @@
 
 `report --done|--failed` 为调用者写一条签到，并向 `spawned_by` 指向的会话发送 `done` 或 `failed` 消息。拉起者已退房时按其原生身份投递。`--to` 可改投其他目标，既无拉起者又无 `--to` 时报 `no_parent`。
 
-`spawn`（调用者有身份时默认）和 `send --notify` 在投递回执提交、路由锁释放后启动监督进程。启动器以 `python -I -B` 运行本包，经 stdin 接收配置和 dispatch ID，fork 出监督进程后退出；监督进程在新会话中运行，不继承任何多余描述符，输出追加到注册库同目录的 `watch/<dispatch_id>.log`。它先用只读连接按 `wait` 的探测与启动宽限等待目标稳定，默认最长 24 小时，再检查目标在该 dispatch 之后是否已向发件人发过 `done` 或 `failed`。没有汇报时，以目标身份向发件人发送 `form=wake` 的 `settled` 信件，写明谁停了、状态（`idle`、`loaded`、`offline` 或 `timeout`）和可读到的末条消息摘要，幂等键为 `settled-<dispatch_id>`。连续探测失败或目标不支持探测时只写日志，不把无法观察的状态当作停止。`--wait` 已等到目标稳定时不启动监督进程。`Service.supervise` 可在进程内直接调用。
+`spawn`（调用者有身份时默认）和 `send --notify` 在投递回执提交、路由锁释放后启动监督进程。启动器以 `python -I -B` 运行本包，经 stdin 接收配置和 dispatch ID，fork 出监督进程后退出；监督进程在新会话中运行，不继承任何多余描述符，输出追加到注册库同目录的 `watch/<dispatch_id>.log`。它先用只读连接按 `wait` 的探测与启动宽限等待目标稳定，默认最长 24 小时，再检查目标在该 dispatch 之后是否已向发件人发过 `done` 或 `failed`。没有汇报时，以目标身份向发件人发送 `form=wake` 的 `settled` 信件，写明谁停了、状态（`idle`、`loaded`、`offline` 或 `timeout`）和可读到的末条消息摘要，幂等键为 `settled-<dispatch_id>`。连续探测失败或目标不支持探测时只写日志，不把无法观察的状态当作停止。`--wait` 已等到目标稳定时不启动监督进程。`Service.supervise` 可在进程内直接调用。监督进程、延迟唤醒进程和跟进进程从不创建或升级注册库：它们以不升级模式打开，每次读写前确认文件仍是打开时那一个且 `user_version` 等于本版本的 schema 版本，否则（文件消失、被替换或已是别的版本，例如安装器回滚恢复了旧库）不写任何内容，记一行 `registry_changed`（带看到的版本）后退出；交互命令仍在首次写入时升级。
 
 ## 宿主
 

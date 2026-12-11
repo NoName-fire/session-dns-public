@@ -20,7 +20,7 @@ from . import hosts, identity, remote, scope
 from .adapters import SessionView, adapters_for
 from .config import Config, discovery_timeout
 from .models import Error, Native
-from .store import ACTIVE_MEMBER, NOW, SCHEMA_VERSION, Store
+from .store import ACTIVE_MEMBER, NOW, SCHEMA_VERSION, RegistryChanged, Store
 
 
 _ISO_FRAC = re.compile(r"\.(\d+)(?=[Zz]|[+-]\d{2}:?\d{2}$|$)")
@@ -219,11 +219,13 @@ class Service:
         self.hosts = hosts.enabled(config)
         # Whether opening the registry records the caller's front-end location.
         self.remember = True
+        # A detached helper never creates or upgrades the registry; see _helper.
+        self.helper = False
 
     @property
     def store(self):
         if self._store is None:
-            self._store = Store(self.config.db, self.config.host, readonly=self.readonly)
+            self._store = Store(self.config.db, self.config.host, readonly=self.readonly, upgrade=not self.helper)
             self._remember_location()
         return self._store
 
@@ -1628,6 +1630,7 @@ class Service:
         if self.readonly:
             writer = Service(self.config, self_ref=self.self_ref)
             writer.adapters, writer.view, writer.hosts = self.adapters, self.view, self.hosts
+            writer.helper = self.helper
         try:
             with writer.store.snapshot():
                 reported = writer.store.db.execute(
@@ -2149,6 +2152,30 @@ class Service:
         return result
 
 
+def _helper(service, work):
+    """Run a detached helper's work on service and return the log line that ends it.
+
+    A helper may outlive its release: an installer that rolls back restores the older registry. So it never
+    creates or upgrades the registry; once the file is gone, replaced or at another schema version it stops
+    without writing and logs registry_changed with the version it found.
+    """
+    service.helper = True
+    try:
+        result = {"event": "finished", **work(service)}
+    except RegistryChanged as exc:
+        result = {"event": "registry_changed", "version": exc.version, "reason": exc.message}
+    except Error as exc:
+        result = {"event": "finished", "status": "error",
+                  "error": {"code": exc.code, "message": exc.message, **exc.details}}
+    finally:
+        try:
+            service.close()
+        except (Error, OSError):
+            pass
+    print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
+    return result
+
+
 def _supervise_main():
     """Entry point of the detached supervisor process started by Service._start_supervisor."""
     job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
@@ -2156,13 +2183,7 @@ def _supervise_main():
     print(json.dumps({"event": "started", "dispatch_id": job["dispatch_id"], "pid": os.getpid()}), flush=True)
     # Wait on a read-only registry, so the supervisor creates no files until it has something to send.
     service = Service(Config(**job["config"]), self_ref=job["self"], readonly=True)
-    try:
-        result = service.supervise(job["dispatch_id"], timeout=job["timeout"])
-    except Error as exc:
-        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
-    finally:
-        service.close()
-    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    _helper(service, lambda s: s.supervise(job["dispatch_id"], timeout=job["timeout"]))
     return 0
 
 
@@ -2180,14 +2201,7 @@ def _wake_main():
     _detached()
     print(json.dumps({"event": "started", "target": job["target"], "pid": os.getpid()}), flush=True)
     # The waker acts for no session. An explicit self keeps the inherited environment from naming one.
-    service = Service(Config(**job["config"]), self_ref=job["target"])
-    try:
-        result = service.wake_later(job["target"])
-    except Error as exc:
-        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
-    finally:
-        service.close()
-    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    _helper(Service(Config(**job["config"]), self_ref=job["target"]), lambda s: s.wake_later(job["target"]))
     return 0
 
 
@@ -2198,11 +2212,5 @@ def _follow_main():
     print(json.dumps({"event": "started", "machine": job["machine"], "pid": os.getpid()}), flush=True)
     service = Service(Config(**job["config"]))
     service.remember = False
-    try:
-        result = service.follow(job["machine"])
-    except Error as exc:
-        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
-    finally:
-        service.close()
-    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    _helper(service, lambda s: s.follow(job["machine"]))
     return 0

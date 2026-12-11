@@ -207,6 +207,32 @@ def _connect(path, *, uri=False):
     return db
 
 
+class RegistryChanged(BaseException):
+    """The registry a helper process works on was removed or holds another schema version.
+
+    A BaseException, so best-effort handlers on the way out cannot swallow it: the helper must stop.
+    """
+
+    def __init__(self, version, message):
+        super().__init__(message)
+        self.version = version
+        self.message = message
+
+
+def _file_version(path):
+    """The schema version of the registry file at path, read without creating anything; None if unreadable."""
+    wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
+    uri = path.as_uri() + "?mode=ro" + ("" if wal.exists() and shm.exists() else "&immutable=1")
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            return db.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+
+
 def _as_record(row):
     record = dict(row)
     record["scopes"] = json.loads(record["scopes"])
@@ -214,29 +240,62 @@ def _as_record(row):
 
 
 class Store:
-    def __init__(self, path, host, readonly=False):
+    def __init__(self, path, host, readonly=False, upgrade=True):
+        """upgrade=False is for detached helpers: never create or upgrade the file, and raise RegistryChanged
+        from open, snapshot and write once the file is gone, replaced or not at SCHEMA_VERSION."""
         self.path = Path(path).expanduser().resolve()
         self.host = host
         self.readonly = readonly
+        self.upgrade = upgrade
         self.version = SCHEMA_VERSION
+        self._identity = None
+        if not upgrade:
+            self._identity = self._file_identity()
         if readonly:
             self.db = self._open_readonly()
         else:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if upgrade:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with _open_close_lock(self.path, fcntl.LOCK_EX):
                 # SQLite derives sidecar permissions from the main database file.
-                try:
-                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                except FileExistsError:
-                    pass
-                else:
-                    os.close(fd)
+                if upgrade:
+                    try:
+                        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.close(fd)
                 self.db = _connect(self.path)
                 try:
-                    self._migrate()
+                    if upgrade:
+                        self._migrate()
+                    else:
+                        self.guard()
                 except BaseException:
                     self.db.close()
                     raise
+
+    def _file_identity(self):
+        try:
+            stat = os.stat(self.path)
+        except FileNotFoundError:
+            raise RegistryChanged(None, f"The registry {self.path.name} is gone.") from None
+        return stat.st_dev, stat.st_ino
+
+    def guard(self):
+        """For a helper's store: stop unless the file opened is still in place at this release's schema."""
+        if self.upgrade:
+            return
+        if self._file_identity() != self._identity:
+            version, why = _file_version(self.path), "was replaced"
+        else:
+            # A write-capable connection inside a transaction sees the current header; a read-only
+            # snapshot does not, so it reads the file again.
+            version = _file_version(self.path) if self.readonly else \
+                self.db.execute("PRAGMA user_version").fetchone()[0]
+            why = None if version == SCHEMA_VERSION else "changed"
+        if why:
+            raise RegistryChanged(version, f"The registry {self.path.name} {why} (schema version {version}).")
 
     def _open_readonly(self):
         if self.path.parent.is_dir():
@@ -274,6 +333,8 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (1, 2, 3, SCHEMA_VERSION):
                 self._schema_error(version)
+            if not self.upgrade and version != SCHEMA_VERSION:
+                raise RegistryChanged(version, f"The registry {self.path.name} changed (schema version {version}).")
             # Read-only commands see an older file as it is. Callers check version before using newer columns.
             self.version = version
             if not live_wal:
@@ -355,6 +416,7 @@ class Store:
             return
         self.db.execute("BEGIN")
         try:
+            self.guard()
             yield
         finally:
             self.db.rollback()
@@ -365,6 +427,7 @@ class Store:
             raise Error("readonly", "Registry was opened read-only")
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            self.guard()
             yield self.db
             self.db.commit()
         except BaseException:
