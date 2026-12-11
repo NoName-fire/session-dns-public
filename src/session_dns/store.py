@@ -412,6 +412,8 @@ class Store:
     @contextmanager
     def snapshot(self):
         if self.db.in_transaction:
+            # A read-only store over a live WAL keeps one read transaction for its lifetime.
+            self.guard()
             yield
             return
         self.db.execute("BEGIN")

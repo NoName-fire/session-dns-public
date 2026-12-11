@@ -33,6 +33,10 @@ _KINDS = _SEND_KINDS + ("reply", "done", "failed", "settled")
 _FORMS = ("auto", "inline", "wake")
 _INLINE_LIMIT = 4000
 _SUPERVISE_TIMEOUT = 86400.0
+# A target seen only through a front-end: idle this many polls in a row ends its turn, and without having
+# been seen working, only once this many seconds passed since delivery (a turn too short to catch).
+_HOST_IDLE_POLLS = 2
+_HOST_IDLE_GRACE = 20.0
 # A deferred notice waits for a busy target this long, checking every few seconds.
 _WAKE_TIMEOUT = 6 * 3600.0
 _WAKE_INTERVAL = 5.0
@@ -221,6 +225,8 @@ class Service:
         self.remember = True
         # A detached helper never creates or upgrades the registry; see _helper.
         self.helper = False
+        # The clock of the supervisor's front-end polls; tests replace both.
+        self.clock, self.sleep = time.monotonic, time.sleep
 
     @property
     def store(self):
@@ -1617,15 +1623,26 @@ class Service:
         result = {"dispatch_id": dispatch_id, "target": str(target)}
         if sender is None:
             return {**result, "status": "no_sender"}
-        try:
-            waited = self.wait([str(target)], timeout=timeout, interval=interval, start_grace=start_grace)
-        except Error as exc:
-            if exc.code not in ("wait_probe_failed", "unsupported_wait"):
-                raise
-            # A state that could not be observed is not reported as a stop.
-            return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
-        card = waited["members"][0]
-        state = "timeout" if waited["timed_out"] else str(card.get("state", "unknown")).removeprefix("live:")
+        adapter = self.adapters.get(target.harness)
+        shown = None
+        if adapter is not None and not getattr(adapter, "supports_probe", False) and self.hosts:
+            # The harness cannot report its state, but a front-end may show the session.
+            shown = self._observe(target, timeout, interval)
+        if shown:
+            state, shown = shown
+            card = {}
+        else:
+            try:
+                waited = self.wait([str(target)], timeout=timeout, interval=interval, start_grace=start_grace)
+            except Error as exc:
+                if exc.code not in ("wait_probe_failed", "unsupported_wait"):
+                    raise
+                # A state that could not be observed is not reported as a stop.
+                return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
+            card = waited["members"][0]
+            state = "timeout" if waited["timed_out"] else str(card.get("state", "unknown")).removeprefix("live:")
+        if shown:
+            result["observed"] = shown.name
         writer = self
         if self.readonly:
             writer = Service(self.config, self_ref=self.self_ref)
@@ -1633,11 +1650,13 @@ class Service:
             writer.helper = self.helper
         try:
             with writer.store.snapshot():
+                # The target reported, or answered this very message.
                 reported = writer.store.db.execute(
-                    "SELECT dispatch_id FROM dispatches WHERE host=? AND kind IN ('done','failed') "
+                    "SELECT dispatch_id FROM dispatches WHERE host=? "
+                    "AND (kind IN ('done','failed') OR (reply_to=? AND kind!='settled')) "
                     "AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
                     "AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=?",
-                    (self.config.host, dispatch_id, target.harness, target.native_id,
+                    (self.config.host, dispatch_id, dispatch_id, target.harness, target.native_id,
                      sender.harness, sender.native_id)).fetchone()
                 earlier = writer.store.db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
                                                   (self.config.host, f"settled-{dispatch_id}")).fetchone()
@@ -1649,6 +1668,10 @@ class Service:
                 return {**result, "status": "duplicate", "state": state, "settled": dict(earlier)}
             action = "is still running" if state == "timeout" else "stopped"
             body = f"{label} {action} ({state}) after message {dispatch_id}."
+            if shown and state == "gone":
+                body = f"{label} is gone: its {shown.name} {shown.WINDOW} closed after message {dispatch_id}."
+            elif shown and state != "timeout":
+                body = f"{label} stopped ({state}, observed in {shown.name}) after message {dispatch_id}."
             if card.get("snippet"):
                 body += f"\nLast message: {card['snippet']}"
             try:
@@ -1660,6 +1683,56 @@ class Service:
         finally:
             if writer is not self:
                 writer.close()
+
+    def _observe(self, target, timeout, interval):
+        """Follow a target through the front-end hosts until its turn ends.
+
+        Returns (state, host) with state idle, gone or timeout, or None when no host shows the target.
+        Idle on _HOST_IDLE_POLLS polls in a row ends the turn once the target was seen working, or once
+        _HOST_IDLE_GRACE seconds passed. blocked (a dialog) is not an end.
+        """
+        started = self.clock()
+        deadline = started + timeout
+        seen = working = blocked = False
+        idle = 0
+        host = None
+        while True:
+            # Every poll reads the registry, so a helper stops at once when it was rolled back.
+            with self.store.snapshot():
+                recorded = {h.name: self._recorded(target, h.name) for h in self.hosts}
+            state = None
+            for candidate in self.hosts:
+                try:
+                    state = candidate.state(target, recorded.get(candidate.name))
+                except Exception:  # A host is best effort.
+                    state = None
+                if state:
+                    host = candidate
+                    break
+            if state is None and not seen:
+                return None
+            seen = True
+            if state == "gone":
+                return "gone", host
+            if state == "working":
+                working, idle = True, 0
+            elif state == "blocked":
+                idle = 0
+                if not blocked:
+                    blocked = True
+                    self._log({"event": "blocked", "target": str(target), "host": host.name})
+            elif state == "idle":
+                idle += 1
+                if idle >= _HOST_IDLE_POLLS and (working or self.clock() - started >= _HOST_IDLE_GRACE):
+                    return "idle", host
+            if self.clock() + interval > deadline:
+                return "timeout", host
+            self.sleep(interval)
+
+    def _log(self, event):
+        """One line in a detached helper's log; nothing in other processes."""
+        if self.helper:
+            print(json.dumps(event, ensure_ascii=False, default=str), flush=True)
 
     def _start_supervisor(self, dispatch_id):
         """Start a detached process that runs supervise for this dispatch and logs under watch/."""

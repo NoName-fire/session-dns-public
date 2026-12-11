@@ -41,7 +41,7 @@
 - **Claude Code 收件箱**：默认关闭，`SESSION_DNS_HOSTS` 写明 `claude-inbox` 才启用。Claude Code 会把来源未声明权限模式的消息扣下等它的用户批准，除非接收会话自己的设置接受来自其他会话的消息（`crossSessionInbound`）；这由用户在 Claude Code 里决定，session-dns 从不修改这项设置，也不为发送方声明权限模式。启用且接收会话接受这类消息时，提示以一行 JSON 写入 `CLAUDE_CODE_MESSAGING_SOCKET`：空闲会话开始回合，忙碌会话在工具调用之间读到。session-dns 只在启用时记录这个路径。Claude Code 不回执，`queued` 只表示已写入 socket。这是未公开接口，失败时交给下一个宿主或留待 `check`。同一批未读信件再次提示时末尾带 `(notice #N)`。
 - **其他机器**：没有服务器，经系统 `ssh` 在对方运行 `session-dns`，多跳由 ssh 配置负责。只有能开 ssh 的一方主动连接，对方给本机的信件留在其发件箱，由 `sync` 或跟进进程（每 15 秒一次 ssh，最长 24 小时，连续 20 次失败后写 `unreachable`）取回。远程 `send` 先在本地记账再在对方投递，同键重试两边都只投递一次。
 - **前端宿主**：Herdr 按 agent 会话 ID 在运行中的 Herdr 会话里找到窗格，Orca 只用会话自己记录的 `ORCA_TERMINAL_HANDLE`。提示只在 agent 空闲时键入；agent 正在工作、状态未知或停在确认对话框时不键入，Herdr 报 `agent_prompt_stalled` 或 Orca 只确认收到输入时结果为 `unknown`，不会自动重发。所有宿主都忙时信件为 `stored`，每个目标最多一个后台唤醒进程每 5 秒重试，送达一次提示、没有待提示信件或满 6 小时后退出，日志在 `watch/`。带调用者身份的写命令会记录前端注入的位置变量，`tree` 以 `shown` 显示。
-- **完工通知**：`report --done|--failed` 写签到并给拉起者（或 `--to`）发 `done`/`failed` 消息。开启 `--notify` 时，命令返回后由脱离终端的监督进程沿用 `wait` 的探测和启动宽限等待目标稳定，最长 24 小时。目标在此期间没有向发件人汇报时，发件人收到 `settled` 信件，状态为 `idle`、`loaded`、`offline` 或 `timeout`，附末条可见消息。探测持续失败时只写 `watch/` 日志，不发信。`--wait` 已等到目标稳定时不启动监督进程。
+- **完工通知**：`report --done|--failed` 写签到并给拉起者（或 `--to`）发 `done`/`failed` 消息。开启 `--notify` 时，命令返回后由脱离终端的监督进程沿用 `wait` 的探测和启动宽限等待目标稳定，最长 24 小时。目标在此期间没有向发件人汇报、也没有回复这条消息时，发件人收到 `settled` 信件，状态为 `idle`、`loaded`、`offline` 或 `timeout`，附末条可见消息。harness 不能探测时（如 Claude Code），改由显示该会话的前端观察：Herdr 窗格或 Orca 终端连续两次空闲（此前见过工作中，或投递后已过 20 秒）算停下，窗格或终端消失记为 `gone`，停在确认对话框不算停下。探测持续失败或没有前端显示该会话时只写 `watch/` 日志，不发信。`--wait` 已等到目标稳定时不启动监督进程。
 - **不打断回合**：提示和信件同样只在回合边界排队或留待 `check`，session-dns 从不 `steer` 正在运行的回合。
 
 ## 4. 创建模型与宿主

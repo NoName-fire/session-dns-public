@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -19,7 +20,7 @@ from session_dns.hosts.claude_inbox import ClaudeInboxHost
 from session_dns.hosts.herdr import HerdrHost
 from session_dns.hosts.orca import OrcaHost
 from session_dns.models import Error, Native
-from session_dns.service import Service
+from session_dns.service import Service, _helper
 
 SESSION = "0a1b2c3d-1111-2222-3333-444455556666"
 NATIVE = Native("claude", SESSION)
@@ -245,6 +246,156 @@ class OrcaTests(HostCase):
         self.calls("orca")
         host.annotate(NATIVE, {"dns": "x"})
         self.assertEqual(self.calls("orca"), [])
+
+
+class StateTests(HostCase):
+    def test_herdr_state_comes_from_the_snapshot_of_the_located_pane(self):
+        host = HerdrHost(self.config)
+        sessions = [{"name": "main", "running": True}]
+        self.assertIsNone(host.state(NATIVE))
+        for status, state in (("working", "working"), ("idle", "idle"), ("done", "idle"), ("blocked", "blocked"),
+                              ("unknown", "working")):
+            self.state("herdr", sessions=sessions, agents={"main": [agent("w1:p2", status, SESSION)]})
+            self.assertEqual(host.state(NATIVE), state, status)
+        self.calls("herdr")
+        self.state("herdr", sessions=sessions, agents={"main": [agent("w1:p2", "idle", SESSION)]})
+        host.state(NATIVE, {"session": "main"})
+        self.assertEqual(self.calls("herdr"), [["session", "list", "--json"], ["--session", "main", "api", "snapshot"]])
+        # A pane that was located and is no longer there is gone; one never located is not shown here.
+        self.state("herdr", sessions=sessions, agents={"main": []})
+        self.assertEqual(host.state(NATIVE), "gone")
+        self.assertIsNone(HerdrHost(self.config).state(NATIVE))
+        # A listing that could not be read tells nothing.
+        self.state("herdr", sessions="broken", agents={})
+        self.assertIsNone(host.state(NATIVE))
+
+    def test_orca_state_waits_briefly_for_an_idle_terminal(self):
+        host = OrcaHost(self.config)
+        recorded = {"terminal_handle": "term_1", "pane_key": "tab:1"}
+        self.assertIsNone(host.state(NATIVE))
+        for values, state in (({"idle": True}, "idle"), ({"idle": False}, "working"),
+                              ({"wait_error": "timeout"}, "working"), ({"wait_error": "terminal_handle_stale"}, "gone"),
+                              ({"wait_error": "terminal_not_found"}, "gone"), ({"wait_error": "internal"}, None)):
+            self.state("orca", **values)
+            self.assertEqual(host.state(NATIVE, recorded), state, values)
+        self.assertEqual(self.calls("orca")[0], ["terminal", "wait", "--terminal", "term_1", "--for", "tui-idle",
+                                                 "--timeout-ms", "1000", "--json"])
+        self.assertIsNone(ClaudeInboxHost(self.config).state(NATIVE, {"socket": "/missing"}))
+
+
+class FrontEndSupervisorTests(HostCase):
+    """A harness that cannot report its state is followed through the front-end that shows it."""
+
+    def setUp(self):
+        super().setUp()
+        self.sender = MagicMock(supports_send=True)
+        self.sender.send.return_value = {"status": "queued", "queue_id": "q", "clientUserMessageId": "m"}
+        self.lead = Service(self.config, self_ref="agy:lead")
+        self.addCleanup(self.lead.close)
+        self.lead.adapters["agy"] = self.sender
+        self.lead.group_create("room", [self.path])
+        self.lead.join("room/lead")
+        self.lead.join("room/claude", str(NATIVE))
+
+    def shows(self, status):
+        agents = [] if status == "gone" else [agent("w1:p2", status, SESSION)] if status else []
+        self.state("herdr", sessions=[{"name": "main", "running": True}], agents={"main": agents})
+
+    def dispatch(self, text="work"):
+        # The target reads earlier mail, so each message gets its own notice.
+        reader = Service(self.config, self_ref=str(NATIVE))
+        reader.check()
+        reader.close()
+        self.shows("idle")
+        with patch.object(Service, "_start_supervisor"):
+            sent = self.lead.send("claude", text)
+        self.assertEqual((sent["delivery_status"], sent["notice"]["route"]), ("queued", "host:herdr"))
+        return sent["dispatch_id"]
+
+    def supervisor(self, states, on_poll=None):
+        """A supervisor whose clock moves only when it sleeps; each poll after a sleep sees the next state."""
+        supervisor = Service(self.config, self_ref="agy:lead", readonly=True)
+        supervisor.adapters["agy"] = self.sender
+        states = list(states)
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            self.shows(states.pop(0) if len(states) > 1 else states[0])
+            if on_poll:
+                on_poll(clock[0])
+        self.shows(states.pop(0) if len(states) > 1 else states[0])
+        supervisor.clock, supervisor.sleep = (lambda: clock[0]), sleep
+        self.clock = clock
+        return supervisor
+
+    def settled(self):
+        return self.lead.store.db.execute("SELECT * FROM dispatches WHERE kind='settled' ORDER BY rowid").fetchall()
+
+    def test_a_turn_seen_working_ends_on_two_idle_polls(self):
+        dispatch = self.dispatch()
+        supervisor = self.supervisor(["working", "working", "idle", "idle"])
+        result = supervisor.supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["state"], result["observed"], self.clock[0]),
+                         ("settled", "idle", "herdr", 15.0))
+        row, = self.settled()
+        self.assertEqual((row["reply_to"], row["from_native_id"], row["target_native_id"]), (dispatch, SESSION, "lead"))
+        self.assertEqual(row["body"], f"room/claude stopped (idle, observed in herdr) after message {dispatch}.")
+        self.assertEqual(supervisor.supervise(dispatch, interval=5)["status"], "duplicate")
+        self.assertEqual(len(self.settled()), 1)
+
+    def test_a_turn_too_short_to_see_ends_after_the_grace_period(self):
+        dispatch = self.dispatch()
+        result = self.supervisor(["idle"]).supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["state"], self.clock[0]), ("settled", "idle", 20.0))
+
+    def test_a_reply_or_report_means_no_settled_mail(self):
+        dispatch = self.dispatch()
+        target = Service(self.config, self_ref=str(NATIVE))
+        self.addCleanup(target.close)
+        target.adapters["agy"] = self.sender
+        target.reply(dispatch, "done, see the diff")
+        result = self.supervisor(["working", "idle", "idle"]).supervise(dispatch, interval=5)
+        self.assertEqual(result["status"], "reported")
+        self.assertEqual(self.settled(), [])
+
+    def test_a_dialog_is_not_an_end_and_a_closed_pane_is(self):
+        dispatch = self.dispatch()
+        result = self.supervisor(["blocked", "blocked", "blocked", "idle", "idle", "idle"]).supervise(dispatch,
+                                                                                                    interval=5)
+        # Blocked at 0, 5 and 10 s, idle at 15 and 20 s: never seen working, so the grace period decides.
+        self.assertEqual((result["state"], self.clock[0]), ("idle", 20.0))
+        second = self.dispatch("more")
+        result = self.supervisor(["working", "gone"]).supervise(second, interval=5)
+        self.assertEqual((result["status"], result["state"]), ("settled", "gone"))
+        self.assertEqual(self.settled()[-1]["body"], f"room/claude is gone: its herdr pane closed after message {second}.")
+        # The overall limit still holds.
+        third = self.dispatch("long")
+        result = self.supervisor(["working"]).supervise(third, timeout=12, interval=5)
+        self.assertEqual((result["state"], self.settled()[-1]["body"]),
+                         ("timeout", f"room/claude is still running (timeout) after message {third}."))
+
+    def test_a_session_no_front_end_shows_stays_unobserved(self):
+        dispatch = self.dispatch()
+        result = self.supervisor([None]).supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "unsupported_wait"))
+        self.assertEqual(self.settled(), [])
+
+    def test_the_registry_guard_stops_a_supervisor_polling_a_front_end(self):
+        dispatch = self.dispatch()
+
+        def roll_back(now):
+            if now == 10:
+                db = sqlite3.connect(self.config.db)
+                db.execute("PRAGMA user_version=2")
+                db.close()
+        supervisor = self.supervisor(["working"], on_poll=roll_back)
+        with patch("sys.stdout"):
+            result = _helper(supervisor, lambda s: s.supervise(dispatch, timeout=60, interval=5))
+        self.assertEqual((result["event"], result["version"], self.clock[0]), ("registry_changed", 2, 10.0))
+        db = sqlite3.connect(self.config.db)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM dispatches WHERE kind='settled'").fetchone()[0], 0)
 
 
 class Inbox:

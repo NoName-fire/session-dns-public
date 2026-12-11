@@ -15,6 +15,14 @@ class HerdrHost(Host):
     ENV = {"pane_id": "HERDR_PANE_ID", "workspace_id": "HERDR_WORKSPACE_ID", "tab_id": "HERDR_TAB_ID",
            "session": "HERDR_SESSION"}
     REQUIRED = ("pane_id",)
+    WINDOW = "pane"
+    # Herdr agent_status values by the state they mean.
+    _STATES = {"working": "working", "idle": "idle", "done": "idle", "blocked": "blocked"}
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        # Sessions this host has located, so a pane that disappears later reads as gone.
+        self._seen = set()
 
     @classmethod
     def available(cls, config):
@@ -31,28 +39,40 @@ class HerdrHost(Host):
             return 127, None, None
 
     def _sessions(self, recorded):
+        """Running Herdr session names, the recorded one first, or None when the list could not be read."""
         status, listing, _ = self._herdr("session", "list", "--json")
         sessions = (listing or {}).get("sessions") if status == 0 and isinstance(listing, dict) else None
-        names = [item["name"] for item in sessions or []
+        if not isinstance(sessions, list):
+            return None
+        names = [item["name"] for item in sessions
                  if isinstance(item, dict) and item.get("running") and isinstance(item.get("name"), str)]
         hinted = (recorded or {}).get("session")
         return sorted(names, key=lambda name: name != hinted)
 
     def _agents(self, session):
+        """The agents of one Herdr session, or None when its snapshot could not be read."""
         status, snapshot, _ = self._herdr("api", "snapshot", session=session)
         try:
-            agents = snapshot["result"]["snapshot"]["agents"] if status == 0 else []
+            agents = snapshot["result"]["snapshot"]["agents"] if status == 0 else None
         except (KeyError, TypeError):
-            return []
-        return [agent for agent in agents if isinstance(agent, dict)] if isinstance(agents, list) else []
+            return None
+        return [agent for agent in agents if isinstance(agent, dict)] if isinstance(agents, list) else None
 
     def locate(self, native, recorded=None):
+        return self._scan(native, recorded)[0]
+
+    def _scan(self, native, recorded):
+        """Return (where or None, whether every running session was read)."""
         recorded = recorded or {}
         hint = recorded.get("pane_id")
         target = native.native_id.lower()
-        for session in self._sessions(recorded):
+        sessions = self._sessions(recorded)
+        complete = sessions is not None
+        for session in sessions or []:
             found = None
-            for agent in self._agents(session):
+            agents = self._agents(session)
+            complete = complete and agents is not None
+            for agent in agents or []:
                 identity = agent.get("agent_session")
                 identified = isinstance(identity, dict) and identity.get("kind") == "id"
                 if identified and str(identity.get("value", "")).lower() == target:
@@ -64,9 +84,17 @@ class HerdrHost(Host):
                         and not identified and agent.get("agent") == _KINDS.get(native.harness)):
                     found = agent
             if found:
+                self._seen.add(str(native))
                 return {"host": self.name, "session": session, "pane_id": found.get("pane_id"),
-                        "agent_status": found.get("agent_status")}
-        return None
+                        "agent_status": found.get("agent_status")}, complete
+        return None, complete
+
+    def state(self, native, recorded=None):
+        where, complete = self._scan(native, recorded)
+        if where:
+            # A state Herdr does not name is not an end: keep waiting.
+            return self._STATES.get(where.get("agent_status"), "working")
+        return "gone" if complete and str(native) in self._seen else None
 
     def wake(self, native, text, where):
         state = where.get("agent_status")

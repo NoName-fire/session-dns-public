@@ -7,6 +7,8 @@ ORCA_TERMINAL_HANDLE is the only way to find it.
 from . import Host, error_code, run_json
 
 _IDLE_TIMEOUT_MS = 3000
+# How long a state query waits for the terminal to be idle before it counts as working.
+_STATE_TIMEOUT_MS = 1000
 _SUBMIT_WAIT = 10
 
 
@@ -32,6 +34,7 @@ class OrcaHost(Host):
     ENV = {"terminal_handle": "ORCA_TERMINAL_HANDLE", "pane_key": "ORCA_PANE_KEY",
            "worktree_id": "ORCA_WORKTREE_ID"}
     REQUIRED = ("terminal_handle", "pane_key")
+    WINDOW = "terminal"
 
     @classmethod
     def available(cls, config):
@@ -51,6 +54,21 @@ class OrcaHost(Host):
         if not handle or not (self.config is not None and self.config.orca):
             return None
         return {"host": self.name, "terminal": handle, "pane_key": (recorded or {}).get("pane_key")}
+
+    def state(self, native, recorded=None):
+        where = self.locate(native, recorded)
+        if not where:
+            return None
+        status, output, errors = self._orca("terminal", "wait", "--terminal", where["terminal"], "--for", "tui-idle",
+                                            "--timeout-ms", str(_STATE_TIMEOUT_MS), "--json",
+                                            timeout=_STATE_TIMEOUT_MS / 1000 + 5)
+        code = error_code(errors, output)
+        if code in ("terminal_handle_stale", "terminal_not_found"):
+            return "gone"
+        if status == 0:
+            return "working" if _find(output, "satisfied") is False else "idle"
+        # Not idle within the wait is working; a CLI that did not answer tells nothing.
+        return "working" if code == "timeout" else None
 
     def wake(self, native, text, where):
         terminal = where["terminal"]

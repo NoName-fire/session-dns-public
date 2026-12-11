@@ -21,6 +21,8 @@ class Host:
     HARNESSES = ()
     # An opt-in host is used, and its location recorded, only when SESSION_DNS_HOSTS names it.
     OPT_IN = False
+    # What the host shows a session in, for messages such as "its pane closed".
+    WINDOW = "window"
 
     def __init__(self, config=None):
         self.config = config
@@ -45,6 +47,11 @@ class Host:
 
     def annotate(self, native, tokens, recorded=None):
         """Best effort display metadata (dns, unread, parent). Never raises."""
+
+    def state(self, native, recorded=None):
+        """Read-only: "working", "idle", "blocked" (waiting at a dialog) or "gone" (it showed the session
+        earlier and no longer does), or None when this host does not show the session or cannot tell."""
+        return None
 
 
 def run_json(argv, timeout):
