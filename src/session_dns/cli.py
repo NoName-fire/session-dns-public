@@ -234,7 +234,7 @@ def _build_parser():
 
     hook = command(commands, "hook", "Claude Code hook: tell the session about new mail (reads the hook JSON "
                                      "on stdin, never fails a turn)", "hook")
-    hook.add_argument("event", choices=("claude-stop", "claude-prompt"))
+    hook.add_argument("event", choices=("claude-stop",))
 
     machine = command(commands, "machine", "Manage other machines reached through ssh")
     machine_commands = machine.add_subparsers(title="commands", dest="machine_command", required=True)
@@ -573,7 +573,13 @@ def _receipt(result):
         waker = notice.get("waker") or {}
         parts.append("target busy, notice deferred" + (f" (log {waker['log']})" if waker.get("log") else ""))
     elif result.get("form") == "wake":
-        parts.append(f"notice via {notice.get('route')}" if notice.get("route") else "no notice route")
+        if notice.get("route"):
+            parts.append(f"notice via {notice['route']}")
+        elif result.get("target_harness") == "claude":
+            # A Claude Code session reads it through its Stop hook or a check, without a front-end.
+            parts.append("stored; the recipient reads it at its next turn end or check")
+        else:
+            parts.append("no notice route")
     for key in ("queue_id", "turn_id", "client_user_message_id", "idempotency_key", "error"):
         if result.get(key):
             parts.append(f"{key}={_one_line(result[key])}")
@@ -830,7 +836,8 @@ def _hook(args):
     It must never fail a turn: any problem prints nothing and exits 0."""
     try:
         event = args[0] if args else None
-        if event not in ("claude-stop", "claude-prompt"):
+        # Only Stop: a prompt hook's context can be ignored by the turn it starts, and every prompt ends in a Stop.
+        if event != "claude-stop":
             return 0
         payload = json.loads(sys.stdin.read() or "null")
         session = payload.get("session_id") if isinstance(payload, dict) else None
@@ -840,11 +847,7 @@ def _hook(args):
         text = Service.hook_notice(Config.from_env(), session)
         if not text:
             return 0
-        if event == "claude-stop":
-            answer = {"decision": "block", "reason": text}
-        else:
-            answer = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
-        sys.stdout.write(json.dumps(answer) + "\n")
+        sys.stdout.write(json.dumps({"decision": "block", "reason": text}) + "\n")
     except BaseException:  # noqa: B902 - including a registry the helper guard refused.
         pass
     return 0

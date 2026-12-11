@@ -189,8 +189,11 @@ class CliTests(unittest.TestCase):
         # No front-end can reach the session, so the mail waits.
         self.assertEqual(self.result("send", "claude", "which branch?", "--kind", "question")["delivery_status"],
                          "stored")
+        # No front-end shows it: the sender learns when it is read instead of a missing route.
+        self.assertIn("stored; the recipient reads it at its next turn end or check",
+                      self.cli("send", "claude", "is it urgent?", "--kind", "question").stdout)
         self.result("send", "claude", "fyi", "--kind", "note")
-        notice = ("[session-dns] 2 new message(s) from room/lead. "
+        notice = ("[session-dns] 3 new message(s) from room/lead. "
                   "Run `session-dns check` to read and handle them.")
         self.assertEqual(self.hook("claude-stop", stop), {"decision": "block", "reason": notice})
         # The notice is counted: the next Stop passes, whether or not Claude Code says a hook is active.
@@ -199,13 +202,15 @@ class CliTests(unittest.TestCase):
         sent = {d["kind"]: d for d in self.result("dispatches")["dispatches"]}
         self.assertEqual((sent["question"]["delivery_status"], sent["question"]["wake_count"]), ("queued", 1))
         self.assertEqual((sent["note"]["delivery_status"], sent["note"]["wake_count"]), ("stored", 0))
-        # New mail reaches the next prompt, numbered like a repeated notice.
+        # New mail reaches the next turn end, numbered like a repeated notice.
         self.result("send", "claude", "and the tests?", "--kind", "question")
+        self.assertEqual(self.hook("claude-stop", stop), {"decision": "block", "reason": notice.replace(
+            "3 new", "4 new") + " (notice #2)"})
+        # There is no prompt hook: it would count a notice the turn may ignore. Unknown events stay silent.
+        self.result("send", "claude", "still there?", "--kind", "question")
         prompt = {"session_id": session, "hook_event_name": "UserPromptSubmit", "prompt": "go on"}
-        self.assertEqual(self.hook("claude-prompt", prompt), {"hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": notice.replace("2 new", "3 new") + " (notice #2)"}})
         self.assertIsNone(self.hook("claude-prompt", prompt))
+        self.assertEqual(self.hook("claude-stop", stop)["decision"], "block")
 
         # The hook's stdin is the only identity, and nothing makes it fail a turn.
         self.result("send", "claude", "one more?", "--kind", "question")
@@ -224,7 +229,7 @@ class CliTests(unittest.TestCase):
         db = sqlite3.connect(self.registry)
         db.execute("PRAGMA user_version=2")
         db.close()
-        self.assertIsNone(self.hook("claude-prompt", payload))
+        self.assertIsNone(self.hook("claude-stop", payload))
         db = sqlite3.connect(self.registry)
         self.addCleanup(db.close)
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)

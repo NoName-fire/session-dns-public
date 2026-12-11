@@ -50,7 +50,7 @@
 
 ### Claude Code hooks
 
-不在 Herdr 或 Orca 中的 Claude Code 会话（Claude Desktop、普通终端）没有提示路径。Claude Code 在回合结束和提交新提示时运行 hook，`session-dns hook claude-stop` 与 `session-dns hook claude-prompt` 借此告诉会话有新信件。两者从 stdin 读取 hook 的 JSON，以其中的 `session_id`（`claude:<session_id>`）为收件人，忽略 `--self` 和环境身份。有仍在等待首次提示的未读信件（`form=wake`、未读、非便条、`wake_count` 为 0）时，按前端提示相同的方式计数并输出与前端相同的提示行：`claude-stop` 输出 `{"decision": "block", "reason": "<提示行>"}`，让会话接着处理；`claude-prompt` 把提示行作为 `additionalContext` 加入本次提示。提示计数后，同一批信件不会再次拦截（`stop_hook_active` 为真时同样如此），`inbox --sent` 显示为已提示。便条不触发提示，但计入条数。hook 只打开一次注册库，不调用适配器或宿主，不创建也不升级注册库；stdin 无效、注册库缺失或版本不同、任何错误都静默以 0 退出，从不让回合失败。
+不在 Herdr 或 Orca 中的 Claude Code 会话（Claude Desktop、普通终端）没有提示路径。Claude Code 在回合结束时运行 Stop hook，`session-dns hook claude-stop` 借此告诉会话有新信件。它从 stdin 读取 hook 的 JSON，以其中的 `session_id`（`claude:<session_id>`）为收件人，忽略 `--self` 和环境身份。有仍在等待首次提示的未读信件（`form=wake`、未读、非便条、`wake_count` 为 0）时，按前端提示相同的方式计数并输出与前端相同的提示行：输出 `{"decision": "block", "reason": "<提示行>"}`，让会话接着处理。没有提交提示时的 hook：实测中会话回答了用户的提示而忽略附加的提示行，提示却已计数，同一回合结束时的 Stop 便不再拦截，信件没人读；每个回合都以 Stop 结束，提示 hook 没有增益。其他事件名静默以 0 退出。安装片段在没有 session-dns 的机器上也不出错：`"Stop": [{"hooks": [{"type": "command", "timeout": 10, "command": "command -v session-dns >/dev/null 2>&1 && session-dns hook claude-stop || true"}]}]`。发给 Claude Code 会话、没有前端提示路径的信件，回执文本写 `stored; the recipient reads it at its next turn end or check`（JSON 不变）。提示计数后，同一批信件不会再次拦截（`stop_hook_active` 为真时同样如此），`inbox --sent` 显示为已提示。便条不触发提示，但计入条数。hook 只打开一次注册库，不调用适配器或宿主，不创建也不升级注册库；stdin 无效、注册库缺失或版本不同、任何错误都静默以 0 退出，从不让回合失败。
 
 ## 4. 创建模型与宿主
 
