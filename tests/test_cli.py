@@ -559,7 +559,8 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         self.create_room_and_join()
         task = self.root / "task file.txt"
         task.write_text("Initial fixture task\nSecond line\n", encoding="utf-8")
-        spawned = self.result("spawn", "room/worker", "--role", "实现与审阅", "--task-file", task)
+        # No supervisor: its settled mail would be one more bridge call in the counts below.
+        spawned = self.result("spawn", "room/worker", "--role", "实现与审阅", "--task-file", task, "--no-notify")
         self.assertEqual(spawned["member"]["native_id"], SPAWNED)
         self.assertEqual(spawned["dispatch"]["delivery_status"], "queued")
         bridge = self.read_log("bridge-calls.jsonl")
