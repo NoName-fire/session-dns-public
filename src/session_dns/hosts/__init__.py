@@ -48,9 +48,15 @@ class Host:
     def annotate(self, native, tokens, recorded=None):
         """Best effort display metadata (dns, unread, parent). Never raises."""
 
+    def location(self, where):
+        """Location fields worth recording from what locate returned, or None. A wake delivered through this
+        host records them, so a later process (a remote probe) can tell a closed window from one never shown."""
+        return None
+
     def state(self, native, recorded=None):
         """Read-only: "working", "idle", "blocked" (waiting at a dialog) or "gone" (it showed the session
-        earlier and no longer does), or None when this host does not show the session or cannot tell."""
+        earlier, in this process or by a recorded location, and no longer does), or None when this host does
+        not show the session or cannot tell."""
         return None
 
 

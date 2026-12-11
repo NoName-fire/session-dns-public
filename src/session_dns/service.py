@@ -56,12 +56,17 @@ class _Watch:
 
     def __init__(self, started, grace, rounds):
         self.started, self.grace, self.rounds = started, grace, rounds
-        self.live = self.working = self.blocked = False
+        self.live = self.working = self.blocked = self.shown = False
         self.idle = self.settled = 0
 
     def see(self, seen, now):
         """Return ("idle"|"loaded"|"offline"|"gone", host or None) for an end, "unobservable", or None."""
         adapter, host, state = seen.get("adapter"), seen.get("host"), seen.get("host_state")
+        if state in ("working", "idle", "blocked"):
+            self.shown = True
+        elif state == "gone" and not self.shown:
+            # Closed before this watch ever saw it: the session may have ended before the message.
+            host = state = None
         if adapter in _LIVE:
             self.live = True
         if adapter == "live:running" or state == "working":
@@ -1043,6 +1048,7 @@ class Service:
             status = result.get("status")
             reason = str(result.get("reason") or f"{name} could not wake the session.")
             if status in ("queued", "completed"):
+                self._record_location(native, host, where)
                 return status, receipt, None
             if status == "busy":
                 busy.append({"host": host.name, "reason": result.get("reason")})
@@ -1064,6 +1070,26 @@ class Service:
             return "failed", receipt, error
         # Every host that located the session turned out unable to reach it: the mail waits for check.
         return "stored", {"route": None, "unlocated": skipped}, None
+
+    def _record_location(self, native, host, where):
+        """Record where a host just delivered a notice. Refreshed on every delivered notice, merged into what
+        the session's own environment recorded. Best effort."""
+        try:
+            fields = host.location(where)
+            if not fields:
+                return
+            with self.store.write() as db:
+                row = db.execute("SELECT data FROM locations WHERE host=? AND harness=? AND native_id=? AND frontend=?",
+                                 (self.config.host, native.harness, native.native_id, host.name)).fetchone()
+                data = json.dumps({**(json.loads(row["data"]) if row else {}), **fields}, sort_keys=True)
+                if row and row["data"] == data:
+                    return
+                db.execute(f"INSERT INTO locations(host,harness,native_id,frontend,data) VALUES(?,?,?,?,?) "
+                           f"ON CONFLICT(host,harness,native_id,frontend) DO UPDATE SET "
+                           f"data=excluded.data,updated_at=({NOW})",
+                           (self.config.host, native.harness, native.native_id, host.name, data))
+        except (Error, sqlite3.Error, ValueError, TypeError):
+            pass
 
     def _forget_location(self, native, frontend):
         try:
@@ -1795,6 +1821,9 @@ class Service:
                 elif seen["adapter"] == "offline" and now - started >= start_grace:
                     raise Error("offline_unobserved", f"{target.harness} reports {target} offline, it was not seen "
                                                       "live, and no front-end shows it.")
+                elif seen["host_state"] == "gone" and not watch.shown and now - started >= start_grace:
+                    raise Error("closed_unobserved", f"{seen['host']} no longer shows {target}, and this watch never "
+                                                     "saw it.")
             else:
                 unknown = 0
             if now >= deadline:

@@ -89,12 +89,17 @@ class HerdrHost(Host):
                         "agent_status": found.get("agent_status")}, complete
         return None, complete
 
+    def location(self, where):
+        return {key: where[key] for key in ("pane_id", "session") if where.get(key)} or None
+
     def state(self, native, recorded=None):
         where, complete = self._scan(native, recorded)
         if where:
             # A state Herdr does not name is not an end: keep waiting.
             return self._STATES.get(where.get("agent_status"), "working")
-        return "gone" if complete and str(native) in self._seen else None
+        # Not shown in a complete scan, though this process or the registry knew a pane for it. A fresh
+        # process (a remote probe) only has the record. A watcher accepts gone only after it saw the session.
+        return "gone" if complete and (str(native) in self._seen or recorded) else None
 
     def wake(self, native, text, where):
         state = where.get("agent_status")

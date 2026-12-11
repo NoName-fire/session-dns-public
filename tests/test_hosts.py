@@ -388,9 +388,25 @@ class FrontEndSupervisorTests(HostCase):
 
     def test_a_session_no_front_end_shows_stays_unobserved(self):
         dispatch = self.dispatch()
+        # The notice went through Herdr, which recorded the pane.
+        row, = self.lead.store.db.execute("SELECT frontend, data FROM locations").fetchall()
+        self.assertEqual((row["frontend"], json.loads(row["data"])), ("herdr", {"pane_id": "w1:p2", "session": "main"}))
+        # That pane is gone before the supervisor ever saw it: no mail, the session may have ended before.
+        result = self.supervisor([None]).supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "closed_unobserved"))
+        # Without a record no front-end shows it at all.
+        with self.lead.store.write() as db:
+            db.execute("DELETE FROM locations")
         result = self.supervisor([None]).supervise(dispatch, interval=5)
         self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "unsupported_wait"))
         self.assertEqual(self.settled(), [])
+
+    def test_herdr_answers_gone_from_a_recorded_pane_in_a_fresh_process(self):
+        self.shows(None)
+        self.assertIsNone(HerdrHost(self.config).state(NATIVE))
+        self.assertEqual(HerdrHost(self.config).state(NATIVE, {"pane_id": "w1:p2", "session": "main"}), "gone")
+        self.state("herdr", sessions="broken", agents={})
+        self.assertIsNone(HerdrHost(self.config).state(NATIVE, {"pane_id": "w1:p2"}))
 
     def test_the_registry_guard_stops_a_supervisor_polling_a_front_end(self):
         dispatch = self.dispatch()

@@ -128,10 +128,10 @@ class RemoteCase(unittest.TestCase):
         self.addCleanup(service.close)
         return service
 
-    def beta(self, *args, identity=None, stdin=None, expected=0):
+    def beta(self, *args, identity=None, stdin=None, expected=0, extra=None):
         """Run session-dns on the other machine, as one of its sessions when identity is given."""
         env = {k: v for k, v in os.environ.items() if k not in IDENTITY}
-        env.update(self.beta_env)
+        env.update(self.beta_env, **(extra or {}))
         if identity:
             env["DSH_SESSION_ID"] = identity
         done = subprocess.run([*CLI, *map(str, args), "--json"], env=env, input=stdin, encoding="utf-8",
@@ -458,6 +458,39 @@ class FollowTests(RemoteCase):
         settled, = self.settled_rows()
         self.assertEqual(settled["body"], f"beta:room/worker stopped (idle, observed in herdr on beta) after message "
                                           f"{sent['dispatch_id']}.")
+
+    def test_a_closed_pane_there_is_reported_as_gone(self):
+        self.herdr_on_beta()
+        self.dsh("offline")
+        self.shows("working")
+        # The worker runs in a Herdr pane there, which its own commands record.
+        self.beta("checkin", "on it", identity="session-worker", extra={"HERDR_PANE_ID": "w1:p1",
+                                                                        "HERDR_SESSION": "main"})
+        sent = self.send("long task")
+        self.clocked(lambda n: self.shows(None))
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual([e["state"] for e in result["ended"]], ["gone"])
+        self.assertEqual(self.settled_rows()[0]["body"],
+                         f"beta:room/worker is gone: its herdr pane on beta closed after message {sent['dispatch_id']}.")
+
+    def test_a_pane_already_closed_at_the_first_probe_sends_no_mail(self):
+        self.herdr_on_beta()
+        self.dsh("offline")
+        self.shows(None)
+        self.beta("checkin", "on it", identity="session-worker", extra={"HERDR_PANE_ID": "w1:p1",
+                                                                        "HERDR_SESSION": "main"})
+        self.send("long task")
+        seen = self.beta("outbox", "--for-host", "alpha-host", "--probe", "dsh:session-worker")
+        self.assertEqual(seen["observed"]["dsh:session-worker"]["host_state"], "gone")
+        message = self.beta("inbox", identity="session-worker")["messages"][0]
+
+        def later(n):
+            if n == 3:
+                self.beta("reply", message["id"], "was already done", identity="session-worker")
+        sleeps = self.clocked(later)
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual(([e["state"] for e in result["ended"]], sleeps), (["answered"], [15, 15, 15]))
+        self.assertEqual(self.settled_rows(), [])
 
     def test_an_unobservable_target_is_followed_until_it_answers(self):
         self.dsh("offline")
