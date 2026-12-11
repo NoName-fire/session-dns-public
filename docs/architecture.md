@@ -7,9 +7,9 @@
 | 表 | 主要字段 | 约束与含义 |
 | --- | --- | --- |
 | groups | id, host, name, scopes, description, created_at, updated_at, archived_at | 同一 host 的活动名称唯一。scopes 为绝对路径 JSON 数组，至少一项 |
-| members | id, group_id, host, alias, harness, native_id, role, model, scopes, status_note, handoff_note, checked_at, created_at, updated_at, archived_at | 活动 (group_id, alias) 和 (host, harness, native_id) 分别唯一。空 scopes 继承房间 |
+| members | id, group_id, host, alias, harness, native_id, role, model, scopes, status_note, handoff_note, checked_at, created_at, updated_at, archived_at, spawned_by | 活动 (group_id, alias) 和 (host, harness, native_id) 分别唯一。空 scopes 继承房间。spawned_by 为拉起它的成员行 ID，join 登记时为空 |
 | checkins | id, member_id, status_note, handoff_note, created_at | 追加历史，与 members 最新卡片同事务更新。一次未填 handoff 的新签到清空卡片旧交接 |
-| dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执 |
+| dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at, kind, form, body, reply_to, read_at, wake_count, woken_at, from_harness, from_native_id | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执。v3 起同时是信箱：body 为正文（v3 之前的行为空），kind 为 task、note、question、reply、done、failed 或 settled，form 为 inline 或 wake，from_harness/from_native_id 记录发件人原生身份，未登记的发件人也能收到回复 |
 | spawn_reservations | group_id, alias, token, created_at | 同一房间别名同时只能分配一次。token 标识具体尝试 |
 | metadata_cache | path, mtime_ns, size, member_id, data | 联合键，data 包含时间与最多 160 个字符的末条消息摘要。替换同成员的上一次缓存 |
 
@@ -21,7 +21,7 @@
 
 注册库使用 WAL、外键、5 秒 busy timeout。写事务使用 `BEGIN IMMEDIATE`。身份和范围的组合读取在同一个短读快照内完成。状态卡先取成员快照，随后再查外部进程。只读发现使用 SQLite 只读连接；库缺失时使用内存中的空 schema。有活动 WAL 时读取已提交帧，已 checkpoint 的库可以在内存中取快照。目录上的短时 flock 协调 Store 实例开关库，避免探测时新建 sidecar。发现非空 WAL 缺少 SHM 时要求先通过正常读写连接恢复。
 
-打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。只读命令仍可直接读取 v1。
+打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。v2 升到 v3 在同一个写事务内用 `ALTER TABLE ... ADD COLUMN` 增加信箱字段、`members.spawned_by` 和信箱索引，已有列不重复添加，旧行取默认值 `task`、`inline`。只读命令仍可直接读取 v1 和 v2，读取前按 `user_version` 判断可用字段，未读数按 0 计。
 
 投递从解析目标到记录 bridge 回执持有注册库旁 `.routing-lock` 文件的共享 flock。多个发送可并行，签到与发现可继续。加入、退房和归档需要排他锁，遇到正在投递或修改绑定时返回 `routing_busy`。spawn 的登记阶段等待排他锁。bridge 子进程继承投递锁的文件描述符，CLI 提前退出时，仍在运行的 bridge 继续保护当前绑定。最后一个持有者关闭描述符才释放锁。锁文件保留在原位置，运行中删除它会破坏互斥。该设计适用于受信任用户的单机本地文件系统及通过 Service 发起的更改。
 
@@ -42,9 +42,25 @@
 | failed | bridge 报告明确失败 |
 | unknown | 超时、未确认写入或回执无法校验，须对账 |
 
-幂等键在主机内匹配由发送身份、发送成员行、接收目标和正文共同计算的 SHA-256。已登记目标使用成员行，直发使用规范化原生 ID。相同请求已有 `queued` 或 `completed` 时返回原回执并标记 `deduplicated`。同键异请求报冲突，其余已尝试状态均阻止同键再次投递。未指定键时每次生成新 UUID。进程可能在外部接受写入之后、回填账本之前退出，人工确认前应保留原键。守卫拒绝发生在投递之前，此时没有 dispatch 行。
+投递有两种形式。`inline` 把全文交给适配器排队。`wake` 先在同一事务内存入正文，再只投递一行 ASCII 提示，路由按顺序取第一个存在的：目标适配器支持排队时用原生队列；否则询问已启用的宿主能否定位该会话；都没有时状态记为 `stored`。`auto` 在适配器支持排队、正文不超过 4000 字符且目标没有未读 `wake` 信件时取 `inline`，其余取 `wake`。没有任何路由时，`task` 仍报 `unsupported_send`，其他 kind 留信。`inline` 的非 `task` 消息在正文前加一行来源和回复命令。目标已有提示送达（`wake_count > 0`）且未读的信件时，新信件只入库，除非传 `--rewake`。`nudge` 为全部未读信件补发一条提示，送达后各行 `wake_count` 加一。`delivery_status` 描述提示的投递，宿主返回 `busy` 时记为 `stored`。
+
+信件归属发送时固定的 `(host, target_harness, target_native_id)`。`check` 用与 `whoami` 相同的调用者身份读取未读的 `wake` 信件，并在同一事务内写入 `read_at`。别名被顶替后，新会话的原生 ID 不同，读不到旧信件；改别名或换房间的会话保留信箱。`reply` 只允许原收件人回复，目标取原信件的发件人原生身份，v3 之前的行退回发件成员行。
+
+幂等键在主机内匹配由发送身份、发送成员行、接收目标和正文共同计算的 SHA-256。kind 不是 `task` 或带 `reply_to` 时，二者也计入摘要，原有回执的摘要不变。`stored` 与 `queued`、`completed` 一样视为已完成，重复请求返回原回执。已登记目标使用成员行，直发使用规范化原生 ID。相同请求已有 `queued` 或 `completed` 时返回原回执并标记 `deduplicated`。同键异请求报冲突，其余已尝试状态均阻止同键再次投递。未指定键时每次生成新 UUID。进程可能在外部接受写入之后、回填账本之前退出，人工确认前应保留原键。守卫拒绝发生在投递之前，此时没有 dispatch 行。
 
 `wait` 在开始时将引用解析为原生会话，随后轮询适配器，支持 `--all` 和 `--any`。房间引用 `@GROUP` 会跳过调用者自己。`send --wait` 和 `spawn --wait` 在保存投递回执并释放路由锁后等待，并留出短暂的启动宽限期。返回的 `settled` 表示会话达到 `live:idle`、`offline` 或 `live:loaded`。特定消息的处理结果可结合账本回执与历史记录核对。 [等待与恢复](../skill/references/semantics.md)
+
+## 派生关系与完工通知
+
+`spawn` 在调用者是活动成员时把其成员行 ID 写入新成员的 `spawned_by`，首条任务照常记录发件人身份。`tree` 按 `spawned_by` 组成活动成员的森林，父成员不在所选范围或已退房的成员作为根；节点包含别名、原生引用、角色、近况、未读数和最后一次投递状态，`--live` 另查实时状态。
+
+`report --done|--failed` 为调用者写一条签到，并向 `spawned_by` 指向的会话发送 `done` 或 `failed` 消息。拉起者已退房时按其原生身份投递。`--to` 可改投其他目标，既无拉起者又无 `--to` 时报 `no_parent`。
+
+`spawn`（调用者有身份时默认）和 `send --notify` 在投递回执提交、路由锁释放后启动监督进程。启动器以 `python -I -B` 运行本包，经 stdin 接收配置和 dispatch ID，fork 出监督进程后退出；监督进程在新会话中运行，不继承任何多余描述符，输出追加到注册库同目录的 `watch/<dispatch_id>.log`。它先用只读连接按 `wait` 的探测与启动宽限等待目标稳定，默认最长 24 小时，再检查目标在该 dispatch 之后是否已向发件人发过 `done` 或 `failed`。没有汇报时，以目标身份向发件人发送 `form=wake` 的 `settled` 信件，写明谁停了、状态（`idle`、`loaded`、`offline` 或 `timeout`）和可读到的末条消息摘要，幂等键为 `settled-<dispatch_id>`。连续探测失败或目标不支持探测时只写日志，不把无法观察的状态当作停止。`--wait` 已等到目标稳定时不启动监督进程。`Service.supervise` 可在进程内直接调用。
+
+## 宿主
+
+`hosts.Host` 定义 `locate(native)`、`wake(native, text)` 和 `annotate(native, tokens)`。`hosts.enabled(config)` 按 `SESSION_DNS_HOSTS` 的顺序返回实例，空值停用，未知名称报 `unknown_host`。本版本只有接口和接线，没有真实宿主，默认列表为空。`send`、`check`、`join`、`leave`、`report` 之后，服务尽力调用 `annotate`，传入 `dns`（别名引用）、`unread` 和 `parent`（拉起者别名），宿主异常不影响命令结果。 [宿主接口](../src/session_dns/hosts/__init__.py)
 
 ## 状态、能力与本机协议
 

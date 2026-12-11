@@ -18,6 +18,8 @@ description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消
    - 按别名读队友近况：`session-dns read <room>/<alias> --last 3` 或全组搜索 `session-dns search @<room> "<关键词>"`。
    - 队尾排队派活（绝不半路 `steer`）：`session-dns send <room>/<alias> --task-file <文件> --idempotency-key <键> [--wait]`。一次性联系可用 `session-dns send codex:<UUID> --task <文本>` 或 `session-dns send dsh:<ID> --task-file <文件>`，无须建房。已登记的 ID 仍受房间校验，跨组发送需显式加 `--cross-group`。
    - 等待一个或多个队友完工（适合放后台自动唤醒，无需手动定时轮询）：`session-dns wait <room>/<alias> [...] [--all|--any] [--timeout 1800]`，或直接 `session-dns wait @<room>` 等待房间内其他所有活跃队友。
+   - 收信与回复：看到 `[session-dns] N new message(s) ...` 提示行时运行 `session-dns check`，按每条信件附带的命令用 `session-dns reply <ID> '<回复>'` 作答。`session-dns inbox` 只列信件不标已读，`--sent` 看自己发出的信件和投递状态。长消息或目标不能排队时，`send` 会自动改为存信加提示（`--form wake`）。提示已送达但对方未读时不重复提示，需要时用 `session-dns nudge <目标>` 补发。
+   - 完工汇报：被 `spawn` 拉起的会话完成后运行 `session-dns report --done '<摘要>' [--handoff '<交接>']`，失败时用 `--failed`，拉起者会收到信件；没有拉起者时用 `--to <目标>`。拉起者用 `session-dns tree` 查看谁拉起了谁。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启：子会话停下却未汇报时，发件人会收到一封 `settled` 信件。
    - 保持房间精简：一次性排查或独立审查验收完工后，用 `session-dns leave <room>/<alias>` 退房；临时专题房间结束后用 `session-dns group archive <room>` 归档（均只移出活跃名单，不删底层对话日志）。
 
 Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.2-astra` 适合复杂实现和根因追查。

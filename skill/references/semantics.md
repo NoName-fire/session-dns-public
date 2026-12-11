@@ -29,12 +29,16 @@
 - **队列优先，绝不 `steer`**：Codex 投递通过 `codex-bridge send --no-wait` 走 `thread/queue/add`，DSH 投递通过 `dsh-bridge send --no-wait` 走 `sessionController.prompt({mode: "queue"})`，均在回合边界排队执行。AGY 投递由后台进程以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行；会话正被另一个 agy 进程打开时返回 `target_busy`，不会排队。Kimi / Claude Code 在 V1 诚实返回 `unsupported_send`。
 - **跨组护栏**：已入组的调用者向其它房间发消息会被 `cross_group` 拒绝，除非显式传 `--cross-group`。原生 ID 先按本机活跃成员查找，匹配时走同样的校验。无活跃登记的 Codex、DSH 或 AGY 目标可直接发送。调用者应核对完整目标 ID 和任务范围。
 - **幂等键（`--idempotency-key`）**：
-  - 同一主机上，键、发送者、目标和正文相同，且原回执为 `queued`/`completed` 时，返回原回执并标记 `deduplicated`。房间目标按成员记录识别，直发目标按规范化的原生 ID 识别。
+  - 同一主机上，键、发送者、目标和正文相同，且原回执为 `queued`/`completed`/`stored` 时，返回原回执并标记 `deduplicated`。房间目标按成员记录识别，直发目标按规范化的原生 ID 识别。
   - 同键的发送者、目标、正文或登记关系变化时，报 `idempotency_conflict`。
   - 原回执为 `pending`/`unknown`/`failed`：报 `dispatch_already_attempted`，必须先用 `session-dns dispatches` 与 `session-dns read` 核对现场，再决定是否换新键重发。
   - 桥接前先写入 `pending` 回执。新回执包含 `target_harness` 和 `target_native_id`。直发时 `to_member_id` 为空，登记目标仍保留成员外键。
 - **`spawn` 崩溃恢复**：`spawn` 先写入别名预留，再建外部线程，确认 `threadId` 后登记成员并释放预留，最后才派发首条任务。若在建线程后意外中断，残留预留会出现在 `group show <room>` 中；核对原生线程实际状态后，用 `spawn-cancel <room>/<alias> --token <token>` 释放预留，再用 `join` 认领已建线程或重新 `spawn`。
 - **等待语义（`wait` / `spawn --wait` / `send --wait`）**：发消息后先落盘入队回执并释放路由锁，再按目标会话状态轮询。短暂启动宽限期用来容纳刚入队到开始执行的延迟。`wait @<room>` 自动跳过自己，`--all` 等全部目标稳定（`live:idle` / `offline` / `live:loaded`），`--any` 在第一个目标稳定时返回。超时退出码为 `1`，连续 3 次探测为 `unknown` 会报 `wait_probe_failed`。等待结果反映会话状态，具体消息的结果可按回执用 `read` 检查。
+
+- **投递形式与信箱**：每条消息连同正文、kind 和发件人身份写入账本，归属发送时解析出的原生身份。`inline` 把全文排进队列，`check` 不返回它；`wake` 只排一行提示，正文留在信箱等 `check` 读取。提示的路由依次为目标的原生队列、能定位会话的宿主，都没有时为 `stored`。回执的 `delivery_status` 描述提示的投递。提示送达后未读期间，新信件不再提示（`--rewake` 除外），`nudge` 可补发。`check` 读取后写入 `read_at`，`--peek` 不写。改别名或换房间的会话保留信箱；`--replace` 顶替别名后，新会话读不到旧会话的信件。
+- **完工通知**：`report --done|--failed` 写签到并给拉起者（或 `--to`）发 `done`/`failed` 消息。开启 `--notify` 时，命令返回后由脱离终端的监督进程沿用 `wait` 的探测和启动宽限等待目标稳定，最长 24 小时。目标在此期间没有向发件人汇报时，发件人收到 `settled` 信件，状态为 `idle`、`loaded`、`offline` 或 `timeout`，附末条可见消息。探测持续失败时只写 `watch/` 日志，不发信。`--wait` 已等到目标稳定时不启动监督进程。
+- **不打断回合**：提示和信件同样只在回合边界排队或留待 `check`，session-dns 从不 `steer` 正在运行的回合。
 
 ## 4. 创建模型与宿主
 

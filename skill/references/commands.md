@@ -119,14 +119,52 @@ session-dns dispatches --limit 10
 session-dns spawn-cancel proj-x/backend --token <token-from-group-show>
 ```
 
+## 6. 信箱、汇报与派生关系
+
+```sh
+# 正文存入信箱，只向目标排队一行提示（默认 --form auto：长消息或对方有未读信件时自动如此）
+session-dns send proj-x/backend --task-file long-plan.md --form wake
+session-dns send proj-x/backend --kind question --task '迁移脚本放在哪个目录？'
+
+# 提示已送达但对方仍未读时不会重复提示；需要时强制提示或补发
+session-dns send proj-x/backend --task '补充说明' --rewake
+session-dns nudge proj-x/backend
+
+# 收件人读取并标记已读（--peek 只看），按附带命令回复原发件人
+session-dns check
+session-dns check --peek --json
+session-dns reply <ID> '在 scripts/migrate/ 下'
+session-dns reply <ID> --task-file answer.md
+
+# 列出收件或发件，不改变已读状态（--all 含已读的 wake 信件）
+session-dns inbox --limit 10
+session-dns inbox --sent
+
+# 子会话完工后通知拉起者；没有拉起者时用 --to
+session-dns report --done '接口改造完成，单测通过' --handoff '请 qa 跑回归'
+session-dns report --failed '缺少数据库权限' --to proj-x/lead
+
+# 按拉起关系查看活动成员
+session-dns tree
+session-dns tree @proj-x --live
+session-dns tree proj-x/backend
+
+# 目标停下却未汇报时，给自己留一封 settled 信件（spawn 在有身份时默认开启，--no-notify 关闭）
+session-dns send proj-x/backend --task-file task.md --notify
+session-dns spawn proj-x/qa --role 测试 --task-file qa.md --no-notify
+```
+
+`check` 的每条信件包含 `id`、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，`task` 报 `unsupported_send`，`note`、`question` 留信。
+
 Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题，AGY 只把它写进建会话的首条消息。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 
 完整 UUID 接受 `codex:<UUID>` 和 `codex://threads/<UUID>`。DSH 的 `dsh:<ID>` 可带或省略 `session-`。Claude Code 只接受完整的 `claude:<UUID>`。一次性联系未登记的会话可直接使用这些原生引用。已有房间成员仍按其当前登记确定路由和跨组校验。查阅和等待也可用原生引用。
 
-## 6. 退出码与环境变量
+## 7. 退出码与环境变量
 
 - **退出码**：`0` 成功（含 `check-scope` 完成判定）；`1` 业务/运行错误或投递状态为 `pending`/`unknown`/`failed`；`2` 参数用法错误。
 - **常用环境变量**：
   - `SESSION_DNS_DB`：覆盖默认注册库路径（默认 `~/.local/share/session-dns/registry.sqlite3`）。
   - `SESSION_DNS_HOST`：覆盖主机名。
   - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET` / `SESSION_DNS_AGY`：覆盖依赖命令或本机 bridge Unix socket 路径。
+  - `SESSION_DNS_HOSTS`：逗号分隔的宿主名，空值停用。本版本尚未内置宿主，默认为空。

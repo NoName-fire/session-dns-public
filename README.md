@@ -51,6 +51,19 @@ session-dns dispatches
 
 一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>` 和 `agy:<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
 
+## 信箱、派生关系与完工通知
+
+每条消息都写入注册库，归属于发送时解析出的原生身份 `(host, harness, native_id)`。收件人按 `whoami` 的方式识别自己，因此改别名、换房间不影响信箱，被 `--replace` 顶替的旧别名也不会把信件交给新会话。
+
+- **两种投递形式**：`inline` 沿用原有做法，把全文排进目标队列。`wake` 先把正文存进信箱，只向目标投递一行提示：``[session-dns] N new message(s) from SENDER. Run `session-dns check` to read and handle them.``。提示依次尝试目标 harness 的原生队列和能定位该会话的宿主；都没有时状态为 `stored`，等收件人自己运行 `check`。
+- **自动选择**：`send` 默认 `--form auto`。目标支持排队、正文不超过 4000 个字符且没有未读的 `wake` 信件时用 `inline`，否则用 `wake`。目标既不能排队也没有宿主可以唤醒时，`task` 仍报 `unsupported_send`，可显式加 `--form wake` 留信；`note`、`question` 和系统生成的回复、汇报直接留信。
+- **合并提示**：目标已有提示送达但仍未读的信件时，新的 `wake` 信件只入库不再提示，加 `--rewake` 强制再提示一次。`nudge REF` 为有未读信件的目标补发提示。
+- **收信与回复**：`check` 返回调用者未读的 `wake` 信件并标为已读，`--peek` 只看不标。每条信件附带回复命令。`reply ID TEXT` 把回复发给原发件人，不需要 `--cross-group`。`inbox` 列出收件或 `--sent` 发件，不改变已读状态。
+- **派生关系**：`spawn` 记录由哪个成员拉起，`tree` 按这一关系显示活动成员的树。
+- **完工通知**：子会话用 `report --done '<摘要>'` 或 `--failed` 签到并通知拉起它的会话。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启：命令返回后由一个脱离终端的监督进程等待目标停下，若目标没有用 `report` 汇报，就给发件人留一封 `settled` 信件，写明谁停了、观察到的状态和最后一条可见消息。`--wait` 已等到目标停下时不再启动监督进程。监督进程的日志在注册库同目录的 `watch/` 下。
+
+session-dns 仍只在回合边界排队，不打断正在运行的回合。
+
 ## 命令速查
 
 | 操作 | 用法 |
@@ -61,7 +74,9 @@ session-dns dispatches
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
 | 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY`。Claude Code 的截断页按结果给出的命令用 `--offset`、`--budget-chars`、`--snapshot` 续读 |
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
-| 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait` |
+| 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
+| 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
+| 派生与汇报 | `tree [REF\|@GROUP] [--live]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
 
@@ -73,13 +88,13 @@ session-dns dispatches
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主，空值表示停用；本版本尚未内置真实宿主，默认列表为空。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
 Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 
 Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能接收投递，也不能由 `spawn` 创建。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
 
-首次写入会把 v1 注册库原地升级到 v2，保留房间、成员和旧回执。新版本可以直接只读查询 v1。旧版 CLI 不支持 v2，回退工具版本前需考虑这点。
+首次写入会把 v1 或 v2 注册库原地升级到 v3，保留房间、成员和旧回执。v3 给投递账本增加信箱字段，给成员增加派生关系。新版本可以直接只读查询 v1 和 v2，此时未读数为 0，`check` 为空。旧版 CLI 不支持更新的 schema，回退工具版本前需考虑这点。
 
 把 `skill/` 整个目录作为 `session-dns` Skill 放入 harness 的 Skill 目录，并确保该 harness 可以调用 CLI。创建 Codex 会话时，省略模型和推理档位会继承本机配置。 [SKILL.md](skill/SKILL.md) · [投递与等待语义](skill/references/semantics.md)
 
