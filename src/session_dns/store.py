@@ -11,7 +11,7 @@ from pathlib import Path
 from .models import Error
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
 _DISPATCHES = f"""
@@ -146,7 +146,39 @@ _V3_LOCATIONS = f"""
 """
 _V3 = (tuple(f"ALTER TABLE {table} ADD COLUMN {column} {kind}" for table, column, kind in _V3_COLUMNS)
        + (_V3_INDEX, _V3_LOCATIONS))
-SCHEMA = _V2 + _V3
+# Version 4 adds other machines: foreign senders and addressees, outbound dispatches and the outbox.
+_V4_COLUMNS = (
+    # A sender on another machine: its host name and its alias reference there.
+    ("dispatches", "from_host", "TEXT"),
+    ("dispatches", "from_label", "TEXT"),
+    # An addressee on another machine (form 'outbox'); the other machine fetches the row.
+    ("dispatches", "target_host", "TEXT"),
+    ("dispatches", "fetched_at", "TEXT"),
+    # A dispatch to another machine (form 'remote'), and the receipt that machine returned.
+    ("dispatches", "target_machine", "TEXT"),
+    ("dispatches", "target_ref", "TEXT"),
+    ("dispatches", "remote_dispatch_id", "TEXT"),
+    ("dispatches", "remote_status", "TEXT"),
+    ("dispatches", "follow", "INTEGER NOT NULL DEFAULT 0"),
+    ("dispatches", "closed_at", "TEXT"),
+)
+_V4_INDEX = ("CREATE INDEX IF NOT EXISTS dispatches_outbox "
+             "ON dispatches (host, form, target_host, fetched_at)")
+_V4_MACHINES = f"""
+    CREATE TABLE IF NOT EXISTS machines (
+        host TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ssh TEXT NOT NULL,
+        command TEXT NOT NULL DEFAULT 'session-dns',
+        remote_host TEXT,
+        created_at TEXT NOT NULL DEFAULT ({NOW}),
+        updated_at TEXT NOT NULL DEFAULT ({NOW}),
+        PRIMARY KEY (host, name)
+    )
+"""
+_V4 = (tuple(f"ALTER TABLE {table} ADD COLUMN {column} {kind}" for table, column, kind in _V4_COLUMNS)
+       + (_V4_INDEX, _V4_MACHINES))
+SCHEMA = _V2 + _V3 + _V4
 
 ACTIVE_MEMBER = """
     SELECT m.*, g.name AS group_name
@@ -240,7 +272,7 @@ class Store:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (1, 2, SCHEMA_VERSION):
+            if version not in (1, 2, 3, SCHEMA_VERSION):
                 self._schema_error(version)
             # Read-only commands see an older file as it is. Callers check version before using newer columns.
             self.version = version
@@ -274,7 +306,7 @@ class Store:
 
     def _migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, SCHEMA_VERSION):
             self._schema_error(version)
         mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
         if mode != "wal":
@@ -305,14 +337,15 @@ class Store:
                 """)
                 db.execute("DROP TABLE dispatches_v1")
                 db.execute(_DISPATCHES_INDEX)
-            elif version not in (2, SCHEMA_VERSION):
+            elif version not in (2, 3, SCHEMA_VERSION):
                 self._schema_error(version)
-            if version in (1, 2):
-                for table, column, kind in _V3_COLUMNS:
+            if version in (1, 2, 3):
+                # Each step skips what an earlier build already added, so one path upgrades every version.
+                for table, column, kind in _V3_COLUMNS + _V4_COLUMNS:
                     if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-                db.execute(_V3_INDEX)
-                db.execute(_V3_LOCATIONS)
+                for statement in (_V3_INDEX, _V3_LOCATIONS, _V4_INDEX, _V4_MACHINES):
+                    db.execute(statement)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager

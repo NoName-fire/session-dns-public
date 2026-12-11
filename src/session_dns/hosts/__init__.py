@@ -17,6 +17,8 @@ class Host:
     ENV = {}
     # A location is recorded only when one of these fields is present.
     REQUIRED = ()
+    # Harnesses whose sessions this front-end can show; empty means any.
+    HARNESSES = ()
 
     def __init__(self, config=None):
         self.config = config
@@ -34,6 +36,8 @@ class Host:
         """Type one line into the session that locate found at where.
 
         Return {"status": "queued"|"failed"|"unknown"|"busy", ...}. busy means nothing was typed.
+        A failed result with "unlocated" counts as not having located the session; "forget" also drops
+        the session's recorded location for this host.
         """
         return {"status": "failed", "reason": f"{self.name or 'This host'} cannot wake sessions."}
 
@@ -71,13 +75,14 @@ def error_code(*documents):
 
 
 # The submodules subclass Host, so they are imported after it is defined.
+from .claude_inbox import ClaudeInboxHost  # noqa: E402
 from .herdr import HerdrHost  # noqa: E402
 from .orca import OrcaHost  # noqa: E402
 
 # Host classes by name. Each is constructed with the Config.
-HOSTS = {HerdrHost.name: HerdrHost, OrcaHost.name: OrcaHost}
-# Hosts used when SESSION_DNS_HOSTS is unset, each only when its executable is found.
-DEFAULT = (HerdrHost.name, OrcaHost.name)
+HOSTS = {ClaudeInboxHost.name: ClaudeInboxHost, HerdrHost.name: HerdrHost, OrcaHost.name: OrcaHost}
+# Hosts used when SESSION_DNS_HOSTS is unset, in order, each only when it is available here.
+DEFAULT = (ClaudeInboxHost.name, HerdrHost.name, OrcaHost.name)
 
 
 def enabled(config):
@@ -92,10 +97,12 @@ def enabled(config):
     return [HOSTS[name](config) for name in names]
 
 
-def locations(env):
-    """Location records found in a session's environment, by front-end name."""
+def locations(env, harness=None):
+    """Location records found in the environment of a session of harness, by front-end name."""
     found = {}
     for name, host in HOSTS.items():
+        if getattr(host, "HARNESSES", ()) and harness not in host.HARNESSES:
+            continue
         values = {field: env[variable] for field, variable in getattr(host, "ENV", {}).items() if env.get(variable)}
         if any(field in values for field in getattr(host, "REQUIRED", ())):
             found[name] = values

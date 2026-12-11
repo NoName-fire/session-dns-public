@@ -110,7 +110,8 @@ class CliTests(unittest.TestCase):
         for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
                      "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
                      "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
-                     "HERDR_TAB_ID", "HERDR_SESSION", "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID"):
+                     "HERDR_TAB_ID", "HERDR_SESSION", "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID",
+                     "CLAUDE_CODE_MESSAGING_SOCKET", "SESSION_DNS_SSH"):
             self.env.pop(name, None)
         self.env.update({
             "HOME": str(self.root),

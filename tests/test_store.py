@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from session_dns.config import Config
 from session_dns.models import Error
 from session_dns.service import Service
-from session_dns.store import _V2, SCHEMA_VERSION, Store
+from session_dns.store import _V2, _V3, SCHEMA_VERSION, Store
 
 
 class StoreTests(unittest.TestCase):
@@ -109,8 +109,8 @@ class StoreTests(unittest.TestCase):
         with closing(Service(config, self_ref="agy:caller")) as reopened:
             self.assertEqual(reopened.dispatches()["dispatches"], migrated)
 
-    def test_schema_version_is_three(self):
-        self.assertEqual(SCHEMA_VERSION, 3)
+    def test_schema_version_is_four(self):
+        self.assertEqual(SCHEMA_VERSION, 4)
         store = self.open()
         columns = {row["name"] for row in store.db.execute("PRAGMA table_info(dispatches)")}
         self.assertLessEqual({"kind", "form", "body", "reply_to", "read_at", "wake_count", "woken_at",
@@ -118,6 +118,11 @@ class StoreTests(unittest.TestCase):
         self.assertIn("spawned_by", {row["name"] for row in store.db.execute("PRAGMA table_info(members)")})
         self.assertEqual([row["name"] for row in store.db.execute("PRAGMA table_info(locations)")],
                          ["host", "harness", "native_id", "frontend", "data", "updated_at"])
+        self.assertLessEqual({"from_host", "from_label", "target_host", "fetched_at", "target_machine", "target_ref",
+                              "remote_dispatch_id", "remote_status", "follow", "closed_at"},
+                             {row["name"] for row in store.db.execute("PRAGMA table_info(dispatches)")})
+        self.assertEqual([row["name"] for row in store.db.execute("PRAGMA table_info(machines)")],
+                         ["host", "name", "ssh", "command", "remote_host", "created_at", "updated_at"])
 
     def test_v2_registry_reads_as_is_and_upgrades_on_first_write(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -175,6 +180,37 @@ class StoreTests(unittest.TestCase):
             bridge.send.return_value = {"status": "queued"}
             self.assertEqual(writer.send("worker", "new task")["body"], "new task")
             self.assertEqual(writer.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 0)
+
+    def test_v3_registry_reads_as_is_and_gains_other_machines_on_first_write(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for statement in _V2 + _V3:
+                db.execute(statement)
+            db.execute("INSERT INTO groups(id, host, name, scopes) VALUES (1, 'mac', 'room', '[\"/repo\"]')")
+            db.execute("INSERT INTO members(id, group_id, host, alias, harness, native_id) "
+                       "VALUES (10, 1, 'mac', 'lead', 'agy', 'caller'), (11, 1, 'mac', 'worker', 'codex', 'thread')")
+            db.execute("""
+                INSERT INTO dispatches(dispatch_id, idempotency_key, host, payload_hash, from_member_id, to_member_id,
+                    delivery_status, target_harness, target_native_id, kind, form, body, from_harness, from_native_id)
+                VALUES ('mail', 'key', 'mac', 'x', 10, 11, 'stored', 'codex', 'thread', 'note', 'wake', 'fyi',
+                    'agy', 'caller')
+            """)
+            db.execute("PRAGMA user_version=3")
+            db.commit()
+        config = Config(str(self.path), "mac", "/unused", "/unused", "/unused", hosts="")
+        with closing(Service(config, self_ref="codex:thread", readonly=True)) as reader:
+            self.assertEqual(reader.store.version, 3)
+            message, = reader.inbox()["messages"]
+            self.assertEqual((message["from"], message["to"], message["body"]), ("room/lead", "room/worker", "fyi"))
+            self.assertEqual(reader.machine_list(), {"machines": []})
+            self.assertEqual(reader.outbox("other")["messages"], [])
+            self.assertEqual(reader.tree()["roots"][1]["children"], [])
+        self.assertEqual(self.open(readonly=True).db.execute("PRAGMA user_version").fetchone()[0], 3)
+        with closing(Service(config, self_ref="codex:thread")) as writer:
+            self.assertEqual(writer.check()["messages"][0]["id"], "mail")
+            self.assertEqual(writer.store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            row = writer.store.db.execute("SELECT * FROM dispatches WHERE dispatch_id='mail'").fetchone()
+            self.assertEqual((row["from_host"], row["form"], row["follow"], row["closed_at"]), (None, "wake", 0, None))
+            self.assertEqual(writer.machine_list(), {"machines": []})
 
     def test_readonly_missing_registry_does_not_create_parent(self):
         self.path = self.path.parent / "missing" / self.path.name

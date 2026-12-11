@@ -14,9 +14,9 @@ from .models import Error
 
 _READONLY_OPERATIONS = frozenset({
     "group_list", "group_show", "resolve", "check_scope",
-    "read", "search", "dispatches", "suggest", "wait", "inbox", "tree",
+    "read", "search", "dispatches", "suggest", "wait", "inbox", "tree", "version", "machine_list", "on",
 })
-_OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check"})
+_OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
 
 class UsageError(Exception):
@@ -173,9 +173,17 @@ def _build_parser():
     send.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
     send.add_argument("--form", choices=("auto", "inline", "wake"), default="auto",
                       help="inline queues the whole text; wake stores it and queues a one-line notice (default: auto)")
-    send.add_argument("--kind", choices=("task", "note", "question"), default="task", help="message kind (default: task)")
+    send.add_argument("--kind", choices=("task", "note", "question", "reply", "done", "failed", "settled"),
+                      default="task", metavar="{task,note,question}", help="message kind (default: task)")
     send.add_argument("--rewake", action="store_true", help="deliver a notice even if an earlier one is still unread")
-    send.add_argument("--notify", action="store_true", help="tell the caller when the target stops")
+    send.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
+                      help="tell the caller when the target stops (default: on for another machine, else off)")
+    # Plumbing that another machine's session-dns uses to send for one of its sessions.
+    send.add_argument("--from-host", help=argparse.SUPPRESS)
+    send.add_argument("--from", dest="from_ref", help=argparse.SUPPRESS)
+    send.add_argument("--from-label", help=argparse.SUPPRESS)
+    send.add_argument("--from-dispatch", help=argparse.SUPPRESS)
+    send.add_argument("--reply-to", help=argparse.SUPPRESS)
 
     nudge = command(commands, "nudge", "Deliver the mail notice again to a session with unread mail", "nudge")
     nudge.add_argument("ref", help="member alias, group/alias, or a native HARNESS:ID reference")
@@ -218,6 +226,35 @@ def _build_parser():
 
     dispatches = command(commands, "dispatches", "List dispatch receipts", "dispatches")
     dispatches.add_argument("--limit", type=int, metavar="N", help="maximum number of receipts to show")
+
+    command(commands, "version", "Show this host's name, schema version and features", "version")
+
+    machine = command(commands, "machine", "Manage other machines reached through ssh")
+    machine_commands = machine.add_subparsers(title="commands", dest="machine_command", required=True)
+    machine_add = command(machine_commands, "add", "Register a machine", "machine_add")
+    machine_add.add_argument("name")
+    machine_add.add_argument("--ssh", required=True, metavar="DEST", help="ssh destination, such as a Host alias")
+    machine_add.add_argument("--command", dest="remote_command", default="session-dns", metavar="CMD",
+                             help="how to run session-dns there (default: session-dns)")
+    command(machine_commands, "list", "List machines", "machine_list")
+    machine_remove = command(machine_commands, "remove", "Remove a machine", "machine_remove")
+    machine_remove.add_argument("name")
+    machine_check = command(machine_commands, "check", "Check that a machine runs a compatible session-dns",
+                            "machine_check")
+    machine_check.add_argument("name")
+
+    outbox = command(commands, "outbox", "List or acknowledge mail stored here for another host", "outbox")
+    outbox.add_argument("--for-host", required=True, metavar="HOST", help="host name of the fetching machine")
+    outbox.add_argument("--ack", action="append", metavar="ID", help="mark a message fetched (repeatable)")
+    outbox.add_argument("--probe", action="append", metavar="HARNESS:ID", help="also report a session's live state")
+
+    sync = command(commands, "sync", "Fetch mail other machines hold for sessions here", "sync")
+    sync.add_argument("machines", nargs="*", metavar="MACHINE",
+                      help="machines to fetch from (default: those with open dispatches)")
+
+    on = command(commands, "on", "Run a read-only command on another machine", "on")
+    on.add_argument("machine")
+    on.add_argument("args", nargs=argparse.REMAINDER, metavar="-- COMMAND ...")
     return parser
 
 
@@ -508,7 +545,13 @@ def _search_result(result):
 def _receipt(result):
     dispatch_id = result.get("dispatch_id", result.get("id"))
     parts = [f"{dispatch_id} | {result['delivery_status']}"]
-    if result.get("target_harness") and result.get("target_native_id"):
+    if result.get("form") == "remote":
+        parts.append(f"{result['target_machine']}:{result['target_ref']}")
+        if result.get("remote_dispatch_id"):
+            parts.append(f"remote {result['remote_dispatch_id']}")
+    elif result.get("form") == "outbox":
+        parts.append(f"{result['target_host']}:{result['target_harness']}:{result['target_native_id']} | in the outbox")
+    elif result.get("target_harness") and result.get("target_native_id"):
         parts.append(f"{result['target_harness']}:{result['target_native_id']}")
     if result.get("form") == "wake":
         parts.append("form=wake")
@@ -676,6 +719,41 @@ def _dispatches(result):
     return "\n".join(_receipt(receipt) for receipt in result["dispatches"]) or "No dispatches"
 
 
+def _version_result(result):
+    return f"{result['host']} | schema {result['schema']} | {', '.join(result['features'])}"
+
+
+def _machine_line(machine):
+    parts = [machine["name"], f"ssh {machine['ssh']}", machine["command"]]
+    if machine.get("remote_host"):
+        parts.append(f"host {machine['remote_host']}")
+    return " | ".join(parts)
+
+
+def _machine_check_result(result):
+    parts = [result["machine"], "reachable", f"host {result.get('remote_host') or 'unknown'}",
+             f"schema {result['schema']}" if result.get("schema") else "schema unknown"]
+    parts.append(f"missing {', '.join(result['missing'])}" if result["missing"] else "compatible")
+    return " | ".join(parts)
+
+
+def _outbox_result(result):
+    lines = [f"[{m['kind']}] {m['id']} from {m['from'] or 'terminal'} to {m['to']}: {_one_line(m['body'])}"
+             for m in result["messages"]]
+    return "\n".join(lines) or f"No mail waiting on {result['host']}"
+
+
+def _sync_result(result):
+    lines = []
+    for item in result["machines"]:
+        if item.get("error"):
+            lines.append(f"{item['machine']} | error {item['error']['code']}: {item['error']['message']}")
+            continue
+        line = f"{item['machine']} | imported {len(item['imported'])} | already imported {item['duplicates']}"
+        lines.append(line + "".join(f" | {e['id']}: {e['code']}" for e in item["errors"]))
+    return "\n".join(lines) or "No machines to fetch from"
+
+
 def _json(value, indent=None):
     return json.dumps(value, ensure_ascii=False, indent=indent)
 
@@ -707,6 +785,13 @@ _FORMATTERS = {
     "tree": _tree_result,
     "wait": _wait_result,
     "dispatches": _dispatches,
+    "version": _version_result,
+    "machine_add": _machine_line,
+    "machine_list": lambda result: "\n".join(_machine_line(m) for m in result["machines"]) or "No machines",
+    "machine_remove": lambda result: f"removed {_machine_line(result['removed'])}",
+    "machine_check": _machine_check_result,
+    "outbox": _outbox_result,
+    "sync": _sync_result,
 }
 
 
@@ -747,8 +832,10 @@ def main(argv=None):
     db = arguments.pop("db", None)
     host = arguments.pop("host", None)
     self_ref = arguments.pop("self_ref", None)
-    for key in ("command", "group_command", "json"):
+    for key in ("command", "group_command", "machine_command", "json"):
         arguments.pop(key, None)
+    if operation == "on":
+        arguments["json_output"] = json_output
     watch = arguments.pop("watch", None)
     if watch is not None:
         try:
@@ -775,6 +862,11 @@ def main(argv=None):
         _print_error("registry_error", str(error), None, json_output)
         return 1
 
+    if operation == "on":
+        # The other machine's output and exit status, unchanged.
+        sys.stdout.write(result["stdout"])
+        sys.stderr.write(result["stderr"])
+        return result["returncode"]
     if json_output:
         print(_json(result))
     else:
@@ -784,4 +876,4 @@ def main(argv=None):
     receipt = result.get("dispatch", result)
     failed_delivery = bool(receipt and receipt.get("delivery_status") in {"pending", "unknown", "failed"})
     wait_timed_out = bool(result.get("timed_out") or (result.get("wait") or {}).get("timed_out"))
-    return int(failed_delivery or wait_timed_out)
+    return int(failed_delivery or wait_timed_out or bool(result.get("errors")))

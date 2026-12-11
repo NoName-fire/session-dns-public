@@ -12,14 +12,15 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import hosts, identity, scope
+from . import hosts, identity, remote, scope
 from .adapters import SessionView, adapters_for
 from .config import Config, discovery_timeout
 from .models import Error, Native
-from .store import ACTIVE_MEMBER, NOW, Store
+from .store import ACTIVE_MEMBER, NOW, SCHEMA_VERSION, Store
 
 
 _ISO_FRAC = re.compile(r"\.(\d+)(?=[Zz]|[+-]\d{2}:?\d{2}$|$)")
@@ -36,11 +37,25 @@ _SUPERVISE_TIMEOUT = 86400.0
 _WAKE_TIMEOUT = 6 * 3600.0
 _WAKE_INTERVAL = 5.0
 _UNREAD = "host=? AND target_harness=? AND target_native_id=? AND form='wake' AND read_at IS NULL"
+# A delivered notice announces all unread mail. Notes count in it but never record a notice.
+_COUNT_NOTICE = (f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) "
+                 f"WHERE {_UNREAD} AND kind!='note'")
 # The detached supervisor imports this package from the same source tree as its parent.
 _SUPERVISOR = ("import sys; sys.path.insert(0, sys.argv[1]); "
                "from session_dns.service import _supervise_main; sys.exit(_supervise_main())")
 _WAKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
           "from session_dns.service import _wake_main; sys.exit(_wake_main())")
+_FOLLOWER = ("import sys; sys.path.insert(0, sys.argv[1]); "
+             "from session_dns.service import _follow_main; sys.exit(_follow_main())")
+# What this build understands, as `version` reports it. Another machine needs the remote features.
+FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox")
+_REMOTE_FEATURES = ("remote-send", "outbox")
+# Commands `on MACHINE --` may run there.
+_REMOTE_READABLE = ("status", "tree", "read", "search", "resolve", "whoami", "dispatches", "inbox")
+_MACHINE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# A remote dispatch is followed by pulling that machine's outbox this often, for at most a day.
+_FOLLOW_INTERVAL = 15.0
+_FOLLOW_FAILURES = 20
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|$)", re.DOTALL)
 _WRAPPER_BLOCK = re.compile(
     r"<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>.*?(?:</(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>|$)",
@@ -94,10 +109,63 @@ def _require_text(value, label):
     return value
 
 
-def _notice(count, senders):
+def _notice(count, senders, number=1):
+    """The one-line mail notice. A later notice for the same unread mail carries its number, because
+    Claude Code drops an identical message repeated within a short time."""
     names = ", ".join(senders[:3]) + (f" and {len(senders) - 3} more" if len(senders) > 3 else "")
     return (f"[session-dns] {count} new message(s) from {names or 'terminal'}. "
-            "Run `session-dns check` to read and handle them.")
+            "Run `session-dns check` to read and handle them." + (f" (notice #{number})" if number > 1 else ""))
+
+
+def _notice_number(rows):
+    """Number of the next notice for these unread rows: one more than any of them has had."""
+    return 1 + max([row["wake_count"] or 0 for row in rows if row["kind"] != "note"] or [0])
+
+
+def _col(row, name):
+    """A column that older registries read as they are may lack."""
+    return row[name] if name in row.keys() else None
+
+
+@contextmanager
+def _sole(path):
+    """Hold an exclusive lock file for the life of a single background worker. Yields False if taken."""
+    while True:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            yield False
+            return
+        try:
+            if os.fstat(fd).st_ino == os.stat(path).st_ino:
+                break
+        except FileNotFoundError:
+            pass
+        # Another worker removed this file after we opened it. Lock the current one instead.
+        os.close(fd)
+    try:
+        yield True
+    finally:
+        os.unlink(path)
+        os.close(fd)
+
+
+def _held(path):
+    """Whether a worker holds this lock file now."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 
 def _reply_command(dispatch_id):
@@ -149,6 +217,8 @@ class Service:
         self.view = SessionView(config)
         self.adapters = adapters_for(config)
         self.hosts = hosts.enabled(config)
+        # Whether opening the registry records the caller's front-end location.
+        self.remember = True
 
     @property
     def store(self):
@@ -283,6 +353,7 @@ class Service:
         if ref == "self":
             return self._self(required=True)
         if ":" in ref:
+            self._refuse_remote(ref, "Use `session-dns on MACHINE -- COMMAND` to look at another machine.")
             native = identity.native(ref)
             record = self.store.member_by_native(native.harness, native.native_id)
             return record or {"id": None, "host": self.config.host, "harness": native.harness,
@@ -767,20 +838,50 @@ class Service:
         """Distinct sender labels of these dispatches, in order."""
         senders = []
         for row in rows:
-            sender = self._sender(row)
-            name = self._label(sender) if sender else "terminal"
+            name = self._sender_label(row) or "terminal"
             if name not in senders:
                 senders.append(name)
         return senders
 
+    def _machine_for_host(self, host_name):
+        """The registered machine that reports this host name, or None."""
+        if self.store.version < 4 or not host_name:
+            return None
+        row = self.store.db.execute(
+            "SELECT name FROM machines WHERE host=? AND (remote_host=? OR (remote_host IS NULL AND name=?)) "
+            "ORDER BY remote_host IS NULL, name LIMIT 1", (self.config.host, host_name, host_name)).fetchone()
+        return row["name"] if row else None
+
+    def _foreign_label(self, host_name, native, label=None):
+        """MACHINE:label when the origin host is a registered machine here, else host:harness:native-id."""
+        machine = self._machine_for_host(host_name)
+        if machine:
+            return f"{machine}:{label or native}"
+        return f"{host_name}:{native}" if native else host_name
+
+    def _sender_label(self, row):
+        sender = self._sender(row)
+        if _col(row, "from_host"):
+            return self._foreign_label(row["from_host"], sender, _col(row, "from_label"))
+        return self._label(sender) if sender else None
+
+    def _addressee_label(self, row):
+        if _col(row, "form") == "remote":
+            return f"{row['target_machine']}:{row['target_ref']}"
+        if _col(row, "form") == "outbox":
+            return f"{row['target_host']}:{row['target_harness']}:{row['target_native_id']}"
+        return self._label(Native(row["target_harness"], row["target_native_id"]))
+
     def _message(self, row):
         sender = self._sender(row)
-        return {"id": row["dispatch_id"], "kind": row["kind"], "form": row["form"],
-                "from": self._label(sender) if sender else None,
-                "to": self._label(Native(row["target_harness"], row["target_native_id"])),
-                "created_at": row["created_at"], "body": row["body"], "reply_to": row["reply_to"],
-                "read_at": row["read_at"], "delivery_status": row["delivery_status"],
-                "reply_command": _reply_command(row["dispatch_id"]) if sender else None}
+        message = {"id": row["dispatch_id"], "kind": row["kind"], "form": row["form"],
+                   "from": self._sender_label(row), "to": self._addressee_label(row),
+                   "created_at": row["created_at"], "body": row["body"], "reply_to": row["reply_to"],
+                   "read_at": row["read_at"], "delivery_status": row["delivery_status"],
+                   "reply_command": _reply_command(row["dispatch_id"]) if sender else None}
+        if _col(row, "remote_dispatch_id"):
+            message["remote_dispatch_id"] = row["remote_dispatch_id"]
+        return message
 
     def _dispatch(self, dispatch_id):
         row = self.store.db.execute("SELECT * FROM dispatches WHERE host=? AND dispatch_id=?",
@@ -806,12 +907,12 @@ class Service:
 
     def _remember_location(self):
         """Record where front-ends show the caller, from its own environment. Best effort."""
-        if self.readonly or self.self_ref is not None or self._store.version < 3:
+        if self.readonly or not self.remember or self.self_ref is not None or self._store.version < 3:
             # An explicit --self may name another session than the terminal this command runs in.
             return
         try:
             caller = self._caller()
-            found = hosts.locations(os.environ) if caller else {}
+            found = hosts.locations(os.environ, caller.harness) if caller else {}
             if not found:
                 return
             db = self._store.db
@@ -858,14 +959,16 @@ class Service:
                 status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
                 return status, {**receipt, "route": "adapter"}, exc
             return receipt["status"], {**receipt, "route": "adapter"}, None
-        busy = []
+        busy, failures, skipped = [], [], []
         for host, where in found:
             name = f"host:{host.name}"
             try:
                 result = host.wake(native, text, where) or {}
             except Exception as exc:
-                return "failed", {"route": name}, Error("wake_failed", f"{name} could not wake the session: {exc}")
-            receipt = {**result, "route": name}
+                failures.append(({"route": name}, Error("wake_failed", f"{name} could not wake the session: {exc}")))
+                continue
+            receipt = {key: value for key, value in result.items() if key not in ("unlocated", "forget")}
+            receipt["route"] = name
             status = result.get("status")
             reason = str(result.get("reason") or f"{name} could not wake the session.")
             if status in ("queued", "completed"):
@@ -874,9 +977,30 @@ class Service:
                 busy.append({"host": host.name, "reason": result.get("reason")})
                 continue
             if status == "unknown":
+                # The text may have been shown. Never type it again through another host.
                 return "unknown", receipt, Error("wake_unconfirmed", f"{name} could not confirm the notice. {reason}")
-            return "failed", receipt, Error("wake_failed", reason)
-        return "stored", {"route": None, "deferred": True, "busy": busy}, None
+            if result.get("forget"):
+                self._forget_location(native, host.name)
+            if result.get("unlocated"):
+                skipped.append({"host": host.name, "reason": result.get("reason")})
+                continue
+            # A failed host lets the next host that located the session try.
+            failures.append((receipt, Error("wake_failed", reason)))
+        if busy:
+            return "stored", {"route": None, "deferred": True, "busy": busy}, None
+        if failures:
+            receipt, error = failures[0]
+            return "failed", receipt, error
+        # Every host that located the session turned out unable to reach it: the mail waits for check.
+        return "stored", {"route": None, "unlocated": skipped}, None
+
+    def _forget_location(self, native, frontend):
+        try:
+            with self.store.write() as db:
+                db.execute("DELETE FROM locations WHERE host=? AND harness=? AND native_id=? AND frontend=?",
+                           (self.config.host, native.harness, native.native_id, frontend))
+        except (Error, sqlite3.Error):
+            pass
 
     def _annotate(self, *natives):
         """Tell enabled hosts the display tokens of these sessions. Best effort."""
@@ -920,12 +1044,34 @@ class Service:
         return {"dispatches": [dict(row) for row in rows]}
 
     def send(self, ref, text, idempotency_key=None, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
-             form="auto", kind="task", rewake=False, notify=False):
+             form="auto", kind="task", rewake=False, notify=None, from_host=None, from_ref=None, from_label=None,
+             reply_to=None, from_dispatch=None):
+        if from_host is not None:
+            # Another machine delivers for its own session: the sender is that foreign identity.
+            return self._send_for(ref, text, idempotency_key, form, kind, rewake, from_host, from_ref, from_label,
+                                  reply_to, from_dispatch, wait or notify)
+        if any(value is not None for value in (from_ref, from_label, reply_to, from_dispatch)):
+            raise Error("invalid_argument", "--from, --from-label, --from-dispatch and --reply-to need --from-host.")
         if kind not in _SEND_KINDS:
             raise Error("invalid_kind", f"--kind must be one of {', '.join(_SEND_KINDS)}.")
         if wait:
             self._validate_positive_number(timeout, "invalid_timeout", "--timeout")
             self._validate_positive_number(interval, "invalid_interval", "--interval")
+        with self.store.snapshot():
+            away = self._destination(ref)
+        if away is not None:
+            if wait:
+                raise Error("unsupported_wait", "--wait is unavailable for another machine. The sender is told "
+                            "when the target reports or stops unless --no-notify is given.")
+            # The origin has no other way to hear back, so a caller follows its remote dispatches by default.
+            if notify is None:
+                notify = self._caller() is not None
+            elif notify:
+                self._require_caller("send --notify")
+            saved = self._send_away(away, text, idempotency_key, kind=kind, form=form, rewake=rewake, follow=notify)
+            if notify and saved.get("form") == "remote" and not saved.get("deduplicated"):
+                saved["watch"] = self._start_follower(saved["target_machine"])
+            return saved
         if notify:
             self._require_caller("send --notify")
         saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake)
@@ -938,7 +1084,31 @@ class Service:
             saved["watch"] = self._start_supervisor(saved["dispatch_id"])
         return saved
 
+    def _send_for(self, ref, text, idempotency_key, form, kind, rewake, from_host, from_ref, from_label, reply_to,
+                  from_dispatch, waiting):
+        """Store and deliver a message another machine sends for one of its sessions."""
+        if kind not in _KINDS:
+            raise Error("invalid_kind", f"--kind must be one of {', '.join(_KINDS)}.")
+        if waiting:
+            raise Error("invalid_argument", "--wait and --notify are unavailable with --from-host.")
+        if not isinstance(from_host, str) or not from_host.strip() or ":" in from_host:
+            raise Error("invalid_argument", "--from-host must be a host name.")
+        if from_host == self.config.host:
+            raise Error("invalid_argument", "--from-host names this host. Send without it.")
+        origin = identity.native(from_ref) if from_ref else None
+        if reply_to is not None:
+            with self.store.snapshot():
+                self._dispatch(reply_to)
+        # The sending machine's dispatch ID lets a reply sent back there name the message it answers.
+        return self._send(ref, text, idempotency_key, True, None, kind=kind, form=form, rewake=rewake,
+                          reply_to=reply_to, origin=origin, origin_host=from_host, from_label=from_label,
+                          remote_dispatch_id=from_dispatch)
+
     def _send(self, ref, text, idempotency_key, cross_group, expected, **options):
+        with self.store.snapshot():
+            away = self._destination(ref)
+        if away is not None:
+            return self._send_away(away, text, idempotency_key, **options)
         with self.store.routing() as routing_fd:
             saved = self._deliver(ref, text, idempotency_key, cross_group, expected, routing_fd, **options)
         target = Native(saved["target_harness"], saved["target_native_id"])
@@ -948,8 +1118,180 @@ class Service:
         self._annotate(target)
         return saved
 
+    # Other machines
+
+    def _machine(self, name):
+        if self.store.version < 4:
+            raise Error("machine_not_found", f"No machine {name} is registered.")
+        row = self.store.db.execute("SELECT * FROM machines WHERE host=? AND name=?",
+                                    (self.config.host, name)).fetchone()
+        if row is None:
+            raise Error("machine_not_found", f"No machine {name} is registered. Add it with machine add.")
+        return dict(row)
+
+    def _refuse_remote(self, ref, hint, code="remote_ref"):
+        """Commands other than send and reply work on this machine only."""
+        prefix = ref.partition(":")[0]
+        if ":" in ref and prefix not in identity.HARNESSES and self.store.version >= 4 and self.store.db.execute(
+                "SELECT 1 FROM machines WHERE host=? AND name=?", (self.config.host, prefix)).fetchone():
+            raise Error(code, f"{prefix} is another machine. {hint}", machine=prefix)
+
+    def _destination(self, ref):
+        """("remote", machine, ref) for MACHINE:ref, ("foreign", host, native) for a known foreign identity
+        written host:harness:native-id, or None for a local reference."""
+        prefix, sep, rest = ref.partition(":")
+        if not sep or prefix in identity.HARNESSES or self.store.version < 4:
+            return None
+        row = self.store.db.execute("SELECT * FROM machines WHERE host=? AND name=?",
+                                    (self.config.host, prefix)).fetchone()
+        if row is not None:
+            if not rest:
+                raise Error("invalid_ref", "Expected MACHINE:group/alias or MACHINE:harness:native-id.")
+            return "remote", dict(row), rest
+        try:
+            native = identity.native(rest)
+        except Error:
+            native = None
+        known = native and self.store.db.execute(
+            "SELECT 1 FROM dispatches WHERE host=? AND from_host=? AND from_harness=? AND from_native_id=? LIMIT 1",
+            (self.config.host, prefix, native.harness, native.native_id)).fetchone()
+        if not known:
+            raise Error("unknown_machine", f"{prefix} is neither a registered machine nor a host that sent mail here.")
+        return "foreign", prefix, native
+
+    def _send_away(self, away, text, idempotency_key, kind="task", form="auto", rewake=False, reply_to=None,
+                   remote_reply_to=None, follow=False, origin=None, **_):
+        """Send to another machine, or leave mail for a foreign identity in the outbox."""
+        _require_text(text, "Message")
+        if origin is not None:
+            raise Error("invalid_argument", "Mail for another machine is sent by a session on this one.")
+        if away[0] == "foreign":
+            _, host_name, native = away
+            with self.store.snapshot():
+                machine = self._machine_for_host(host_name)
+                machine = self._machine(machine) if machine else None
+            if machine is None:
+                return self._outbox(host_name, native, text, idempotency_key, kind, reply_to)
+            away = ("remote", machine, str(native))
+        _, machine, ref = away
+        return self._send_remote(machine, ref, text, idempotency_key, kind, form, rewake, reply_to,
+                                 remote_reply_to, follow)
+
+    def _outbox(self, host_name, native, text, idempotency_key, kind, reply_to):
+        """Store mail for a session on another machine. That machine fetches it with outbox."""
+        caller = self._caller()
+        key = str(uuid.uuid4()) if idempotency_key is None else _require_text(idempotency_key, "Idempotency key")
+        request = [str(caller) if caller else None, f"{host_name}:{native}", text, kind, reply_to]
+        digest = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
+        with self.store.write() as db:
+            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
+            previous = db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
+                                  (self.config.host, key)).fetchone()
+            if previous:
+                if previous["payload_hash"] != digest:
+                    raise Error("idempotency_conflict", "This key identifies a different sender, target or message.",
+                                dispatch_id=previous["dispatch_id"])
+                return {**dict(previous), "deduplicated": True}
+            dispatch_id = str(uuid.uuid4())
+            db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,from_member_id,"
+                       "delivery_status,target_harness,target_native_id,target_host,kind,form,body,reply_to,"
+                       "from_harness,from_native_id) VALUES(?,?,?,?,?,'stored',?,?,?,?,'outbox',?,?,?,?)",
+                       (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None,
+                        native.harness, native.native_id, host_name, kind, text, reply_to,
+                        caller.harness if caller else None, caller.native_id if caller else None))
+            saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        return {**saved, "notice": {"route": "outbox", "text": None, "coalesced": False}}
+
+    def _send_remote(self, machine, ref, text, idempotency_key, kind, form, rewake, reply_to, remote_reply_to,
+                     follow):
+        """Record a dispatch to another machine once, then run send there with this caller as the sender."""
+        caller = self._caller()
+        key = str(uuid.uuid4()) if idempotency_key is None else _require_text(idempotency_key, "Idempotency key")
+        request = [str(caller) if caller else None, f"{machine['name']}:{ref}", text, kind, reply_to]
+        digest = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
+        try:
+            native = identity.native(ref)
+        except Error:
+            native = Native("", "")
+        with self.store.write() as db:
+            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
+            previous = db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
+                                  (self.config.host, key)).fetchone()
+            if previous:
+                if previous["payload_hash"] != digest:
+                    raise Error("idempotency_conflict", "This key identifies a different sender, target or message.",
+                                dispatch_id=previous["dispatch_id"])
+                if previous["delivery_status"] in ("queued", "completed", "stored"):
+                    return {**dict(previous), "deduplicated": True}
+                # The other machine keeps the same key, so a retry cannot deliver twice.
+                dispatch_id = previous["dispatch_id"]
+            else:
+                dispatch_id = str(uuid.uuid4())
+                db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,from_member_id,"
+                           "delivery_status,target_harness,target_native_id,kind,form,body,reply_to,from_harness,"
+                           "from_native_id,target_machine,target_ref,follow)"
+                           " VALUES(?,?,?,?,?,'pending',?,?,?,'remote',?,?,?,?,?,?,?)",
+                           (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None,
+                            native.harness, native.native_id, kind, text, reply_to,
+                            caller.harness if caller else None, caller.native_id if caller else None,
+                            machine["name"], ref, int(bool(follow))))
+            label = f"{sender['group_name']}/{sender['alias']}" if sender else None
+        args = ["send", ref, "-", "--idempotency-key", key, "--kind", kind, "--form", form]
+        if caller:
+            args += ["--from-host", self.config.host, "--from", str(caller), "--from-dispatch", dispatch_id]
+            if label:
+                args += ["--from-label", label]
+        if rewake:
+            args.append("--rewake")
+        if remote_reply_to:
+            args += ["--reply-to", remote_reply_to]
+        receipt, failure = {}, None
+        try:
+            reply = remote.run(self.config, machine, [*args, "--json"], stdin=text)
+        except Error as exc:
+            status, failure = "failed", exc
+        else:
+            document, error = reply.document, reply.error
+            if reply.code is None:
+                status = "unknown"
+                failure = Error("remote_unconfirmed", f"{machine['name']} did not answer in time. Retry with "
+                                f"--idempotency-key {key}; the other machine delivers it once.")
+            elif error is not None:
+                receipt = (error.get("details") or {}).get("dispatch") or {}
+                # Without a receipt the other machine refused the message before storing it.
+                status = receipt.get("delivery_status") or "failed"
+                failure = Error(error.get("code", "remote_error"), f"{machine['name']}: {error.get('message', '')}")
+            elif isinstance(document, dict) and document.get("dispatch_id"):
+                receipt = document
+                status = receipt.get("delivery_status") or "unknown"
+                if status not in ("queued", "completed", "stored"):
+                    failure = Error("remote_delivery_failed", f"{machine['name']} stored the message, delivery "
+                                    f"status {status}. {receipt.get('error') or ''}".strip())
+            else:
+                status = "unknown"
+                detail = (reply.stderr or reply.stdout).strip()
+                failure = Error("remote_unconfirmed", f"{machine['name']}: unexpected answer (exit {reply.code})."
+                                + (f" {detail}" if detail else ""))
+        with self.store.write() as db:
+            db.execute(f"UPDATE dispatches SET delivery_status=?,remote_status=?,remote_dispatch_id="
+                       f"COALESCE(?,remote_dispatch_id),target_harness=COALESCE(?,target_harness),"
+                       f"target_native_id=COALESCE(?,target_native_id),error=?,updated_at=({NOW}) WHERE dispatch_id=?",
+                       (status, receipt.get("delivery_status"), receipt.get("dispatch_id"),
+                        receipt.get("target_harness"), receipt.get("target_native_id"),
+                        failure.message if failure else None, dispatch_id))
+            if receipt.get("host"):
+                db.execute(f"UPDATE machines SET remote_host=?,updated_at=({NOW}) WHERE host=? AND name=? "
+                           "AND remote_host IS NOT ?", (receipt["host"], self.config.host, machine["name"],
+                                                        receipt["host"]))
+            saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        saved["notice"] = {"route": f"machine:{machine['name']}", "remote": receipt.get("notice")}
+        if failure:
+            raise Error(failure.code, failure.message, dispatch=saved, machine=machine["name"]) from failure
+        return saved
+
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
-                 kind="task", form="auto", reply_to=None, rewake=False, origin=None):
+                 kind="task", form="auto", reply_to=None, rewake=False, origin=None, origin_host=None,
+                 from_label=None, remote_dispatch_id=None, **_):
         _require_text(text, "Message")
         if kind not in _KINDS:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
@@ -970,8 +1312,10 @@ class Service:
         coalesced = False
         with self.store.write() as db:
             # origin sends on behalf of another session, as the supervisor does for the session that settled.
-            caller = origin or self._caller()
-            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
+            # With origin_host that session is on another machine and has no member row here.
+            caller = origin if origin_host else origin or self._caller()
+            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller and not origin_host \
+                else None
             member = self.resolve(ref)
             if (member["harness"], member["native_id"]) != (target.harness, target.native_id):
                 raise Error("routing_busy", "The target binding changed during delivery. Retry the send.")
@@ -992,7 +1336,8 @@ class Service:
             if form == "inline" and not adapter.supports_send:
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
             target_key = member["id"] if member["id"] is not None else _target(member)
-            request = [str(caller) if caller else None, sender["id"] if sender else None, target_key, text]
+            who = (f"{origin_host}:{caller}" if origin_host else str(caller)) if caller else origin_host
+            request = [who, sender["id"] if sender else None, target_key, text]
             if kind != "task" or reply_to is not None:
                 request += [kind, reply_to]
             digest = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
@@ -1014,13 +1359,16 @@ class Service:
             dispatch_id = str(uuid.uuid4())
             db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,"
                        "from_member_id,to_member_id,delivery_status,target_harness,target_native_id,"
-                       "kind,form,body,reply_to,from_harness,from_native_id)"
-                       " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       "kind,form,body,reply_to,from_harness,from_native_id,from_host,from_label,remote_dispatch_id)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None, member["id"],
                         "pending" if delivering else "stored", member["harness"], member["native_id"],
                         kind, form, text, reply_to, caller.harness if caller else None,
-                        caller.native_id if caller else None))
-            label = self._label(caller) if caller else "terminal"
+                        caller.native_id if caller else None, origin_host, from_label, remote_dispatch_id))
+            if origin_host:
+                label = self._foreign_label(origin_host, caller, from_label)
+            else:
+                label = self._label(caller) if caller else "terminal"
             if form == "inline":
                 payload = text
                 if kind != "task":
@@ -1031,7 +1379,7 @@ class Service:
             else:
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
                                   (self.config.host, target.harness, target.native_id)).fetchall()
-                payload = _notice(len(rows), self._senders(rows))
+                payload = _notice(len(rows), self._senders(rows), _notice_number(rows))
             if not delivering:
                 saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if not delivering:
@@ -1048,8 +1396,7 @@ class Service:
                        (status, receipt.get("queue_id"), receipt.get("turnId"), receipt.get("clientUserMessageId"),
                         failure.message if failure else None, dispatch_id))
             if form == "wake" and status in ("queued", "completed"):
-                db.execute(f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) WHERE dispatch_id=?",
-                           (dispatch_id,))
+                db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if form == "wake":
             saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
@@ -1070,7 +1417,7 @@ class Service:
                     (self.config.host, target.harness, target.native_id)).fetchall()
                 if not rows:
                     raise Error("no_unread_mail", f"{self._label(target)} has no unread mail.")
-                text = _notice(len(rows), self._senders(rows))
+                text = _notice(len(rows), self._senders(rows), _notice_number(rows))
             adapter = self.adapters[target.harness]
             route = self._route(adapter, target)
             result = {"target": str(target), "unread": len(rows), "route": None, "notice": text}
@@ -1079,8 +1426,7 @@ class Service:
             status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
             if status in ("queued", "completed"):
                 with self.store.write() as db:
-                    db.executemany(f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) "
-                                   "WHERE dispatch_id=?", [(row["dispatch_id"],) for row in rows])
+                    db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
         result.update(route=receipt.get("route"), delivery_status=status, queue_id=receipt.get("queue_id"),
                       client_user_message_id=receipt.get("clientUserMessageId"))
         if receipt.get("deferred"):
@@ -1147,6 +1493,10 @@ class Service:
             sender = self._sender(row)
         if sender is None:
             raise Error("no_sender", "The message has no sender identity to answer.")
+        if _col(row, "from_host"):
+            # The sender is on another machine: send it there, or leave it in the outbox for that machine.
+            return self._send_away(("foreign", row["from_host"], sender), text, None, kind="reply",
+                                   reply_to=row["dispatch_id"], remote_reply_to=row["remote_dispatch_id"])
         return self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"])
 
     def report(self, summary, failed=False, handoff=None, to=None):
@@ -1196,10 +1546,29 @@ class Service:
                                   "unread": self._unread(m["harness"], m["native_id"]),
                                   "shown": self._shown(Native(m["harness"], m["native_id"])),
                                   "last_dispatch": last["delivery_status"] if last else None, "children": []}
+                if self.store.version >= 4:
+                    # Sessions on other machines this member sent to, as leaves with the last status.
+                    leaves = {}
+                    for row in self.store.db.execute(
+                            "SELECT target_machine, target_ref, target_harness, target_native_id, delivery_status "
+                            "FROM dispatches WHERE host=? AND form='remote' AND from_harness=? AND from_native_id=? "
+                            "ORDER BY rowid", (self.config.host, m["harness"], m["native_id"])):
+                        native = f"{row['target_harness']}:{row['target_native_id']}" if row["target_harness"] \
+                            else row["target_ref"]
+                        earlier = leaves.get((row["target_machine"], native))
+                        # One leaf per session there, named by an alias reference when one was used.
+                        ref = earlier["ref"] if earlier and "/" in earlier["ref"] else \
+                            f"{row['target_machine']}:{row['target_ref']}"
+                        leaves[(row["target_machine"], native)] = {
+                            "ref": ref, "native": f"{row['target_machine']}:{native}", "remote": True, "unread": 0,
+                            "last_dispatch": row["delivery_status"], "children": []}
+                    nodes[m["id"]]["remote"] = list(leaves.values())
         roots = []
         for m in members:
             parent = nodes.get(m.get("spawned_by"))
             (parent["children"] if parent else roots).append(nodes[m["id"]])
+        for node in nodes.values():
+            node["children"].extend(node.pop("remote", []))
         if root is not None:
             roots = [nodes[root["id"]]]
         if live:
@@ -1313,26 +1682,10 @@ class Service:
         notice, when the timeout passes, or when a host fails.
         """
         target = identity.native(str(target))
-        path = self._wake_lock_path(target)
-        while True:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(fd)
+        with _sole(self._wake_lock_path(target)) as sole:
+            if not sole:
                 return {"target": str(target), "status": "duplicate"}
-            try:
-                if os.fstat(fd).st_ino == os.stat(path).st_ino:
-                    break
-            except FileNotFoundError:
-                pass
-            # Another waker removed this file after we opened it. Lock the current one instead.
-            os.close(fd)
-        try:
             return self._wake_later(target, timeout, interval)
-        finally:
-            os.unlink(path)
-            os.close(fd)
 
     def _wake_later(self, target, timeout, interval):
         deadline = time.monotonic() + timeout
@@ -1355,19 +1708,19 @@ class Service:
                         waiting, rows = self._pending_notice(target)
                     if not waiting:
                         return {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
-                    text = _notice(len(rows), self._senders(rows))
+                    text = _notice(len(rows), self._senders(rows), _notice_number(rows))
                     status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
                     if status != "stored":
                         with self.store.write() as db:
-                            woken = status in ("queued", "completed")
-                            # Recorded as an immediate notice is: on the mail it announces for the first time.
+                            # Recorded as an immediate notice is: the delivery status on the mail it announces
+                            # for the first time, and one more notice on all unread mail.
                             db.executemany(
                                 f"UPDATE dispatches SET delivery_status=?,queue_id=?,client_user_message_id=?,"
-                                f"error=?,wake_count=wake_count+?,woken_at=CASE WHEN ? THEN ({NOW}) "
-                                f"ELSE woken_at END,updated_at=({NOW}) WHERE dispatch_id=?",
+                                f"error=?,updated_at=({NOW}) WHERE dispatch_id=?",
                                 [(status, receipt.get("queue_id"), receipt.get("clientUserMessageId"),
-                                  failure.message if failure else None, int(woken), int(woken), row["dispatch_id"])
-                                 for row in waiting])
+                                  failure.message if failure else None, row["dispatch_id"]) for row in waiting])
+                            if status in ("queued", "completed"):
+                                db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
                 if status != "stored":
                     self._annotate(target)
                     result = {"target": str(target), "status": "notified" if not failure else status,
@@ -1385,17 +1738,8 @@ class Service:
         path = self._wake_lock_path(target)
         log_path = Path(self.config.db).parent / "watch" / f"wake-{Path(path).name.split('.wake-')[1][:16]}.log"
         record = {"target": str(target), "log": str(log_path)}
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except BlockingIOError:
-                return {**record, "status": "running"}
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            return {**record, "error": f"Could not start the waker: {exc}"}
+        if _held(path):
+            return {**record, "status": "running"}
         job = {"config": dataclasses.asdict(self.config), "target": str(target)}
         return {**record, **(self._detach(_WAKER, job, log_path, "the waker") or {"status": "started"})}
 
@@ -1424,6 +1768,293 @@ class Service:
             return {"error": f"Could not start {what}: {exc}"}
         return {}
 
+    # Other machines: registration, the outbox, pulling it, following remote dispatches
+
+    def version(self):
+        """What this build understands. Another machine runs this through ssh to check it."""
+        return {"host": self.config.host, "schema": SCHEMA_VERSION, "features": list(FEATURES)}
+
+    def machine_add(self, name, ssh, remote_command="session-dns"):
+        command = remote_command
+        if not isinstance(name, str) or not _MACHINE_NAME.fullmatch(name) or name in identity.HARNESSES \
+                or name == "self":
+            raise Error("invalid_name", "A machine name uses lowercase letters, digits and dashes, starts with a "
+                        "letter or digit, and is neither a harness name nor self.")
+        if not isinstance(ssh, str) or not ssh.strip() or ssh.startswith("-") or any(c.isspace() for c in ssh):
+            raise Error("invalid_argument", "--ssh must be one ssh destination, such as a Host alias.")
+        _require_text(command, "Command")
+        with self.store.write() as db:
+            if db.execute("SELECT 1 FROM machines WHERE host=? AND name=?", (self.config.host, name)).fetchone():
+                raise Error("machine_exists", f"Machine {name} is already registered. Remove it first.")
+            db.execute("INSERT INTO machines(host,name,ssh,command) VALUES(?,?,?,?)",
+                       (self.config.host, name, ssh, command))
+            return self._machine(name)
+
+    def machine_list(self):
+        if self.store.version < 4:
+            return {"machines": []}
+        rows = self.store.db.execute("SELECT * FROM machines WHERE host=? ORDER BY name", (self.config.host,))
+        return {"machines": [dict(row) for row in rows]}
+
+    def machine_remove(self, name):
+        with self.store.write() as db:
+            machine = self._machine(name)
+            db.execute("DELETE FROM machines WHERE host=? AND name=?", (self.config.host, name))
+        return {"removed": machine}
+
+    def machine_check(self, name):
+        """Run version on the machine, record the host name it reports and list missing features."""
+        with self.store.snapshot():
+            machine = self._machine(name)
+        reply = remote.run(self.config, machine, ["version", "--json"], timeout=60)
+        result = {"machine": name, "ssh": machine["ssh"], "reachable": True}
+        document = reply.document if reply.code == 0 else None
+        if reply.code is None:
+            raise Error("remote_timeout", f"{name} did not answer in time.", machine=name)
+        if reply.code in (126, 127):
+            raise Error("remote_command_missing", f"{name}: {(reply.stderr or reply.stdout).strip()}", machine=name)
+        if not isinstance(document, dict) or not document.get("host"):
+            # A build from before this round has no version command.
+            return {**result, "remote_host": machine["remote_host"], "schema": None, "features": [],
+                    "missing": list(_REMOTE_FEATURES)}
+        with self.store.write() as db:
+            db.execute(f"UPDATE machines SET remote_host=?,updated_at=({NOW}) WHERE host=? AND name=?",
+                       (document["host"], self.config.host, name))
+        features = [str(feature) for feature in document.get("features") or []]
+        return {**result, "remote_host": document["host"], "schema": document.get("schema"), "features": features,
+                "missing": [feature for feature in _REMOTE_FEATURES if feature not in features]}
+
+    def on(self, machine, args, json_output=False):
+        """Run a read-only session-dns command on another machine and return its output unchanged."""
+        args = list(args)
+        if args[:1] == ["--"]:
+            args = args[1:]
+        if not args or args[0] not in _REMOTE_READABLE:
+            raise Error("not_remote_readable", f"on runs only {', '.join(_REMOTE_READABLE)} on another machine.",
+                        command=args[0] if args else None)
+        if json_output and "--json" not in args:
+            args.append("--json")
+        with self.store.snapshot():
+            row = self._machine(machine)
+        reply = remote.run(self.config, row, args, timeout=120)
+        if reply.code is None:
+            raise Error("remote_timeout", f"{machine} did not answer in time.", machine=machine)
+        return {"machine": machine, "returncode": reply.code, "stdout": reply.stdout, "stderr": reply.stderr}
+
+    def outbox(self, for_host, ack=None, probe=None):
+        """Mail stored here for sessions on another host, which that host fetches. ack marks rows fetched;
+        probe adds the live state of local sessions so one call can serve the fetching side's supervisor."""
+        _require_text(for_host, "Host")
+        states = {}
+        for ref in probe or []:
+            native = identity.native(ref)
+            adapter = self.adapters.get(native.harness)
+            state = "unknown"
+            if adapter is not None and adapter.supports_probe:
+                try:
+                    state = adapter.probe(native.native_id).get("state", "unknown")
+                except Error:
+                    pass
+            states[str(native)] = state
+        result = {"host": self.config.host, "messages": [], "states": states, "acked": 0}
+        if self.store.version < 4:
+            return result
+        with (self.store.write() if ack else self.store.snapshot()) as db:
+            db = self.store.db
+            if ack:
+                marks = ",".join("?" for _ in ack)
+                result["acked"] = db.execute(
+                    f"UPDATE dispatches SET fetched_at=({NOW}),delivery_status='fetched',updated_at=({NOW}) "
+                    f"WHERE host=? AND form='outbox' AND target_host=? AND fetched_at IS NULL "
+                    f"AND dispatch_id IN ({marks})", (self.config.host, for_host, *ack)).rowcount
+            rows = db.execute("SELECT * FROM dispatches WHERE host=? AND form='outbox' AND target_host=? "
+                              "AND fetched_at IS NULL ORDER BY rowid", (self.config.host, for_host)).fetchall()
+            for row in rows:
+                sender = self._sender(row)
+                result["messages"].append({
+                    "id": row["dispatch_id"], "kind": row["kind"], "body": row["body"], "reply_to": row["reply_to"],
+                    "from": self._label(sender) if sender else None, "from_identity": str(sender) if sender else None,
+                    "to": f"{row['target_harness']}:{row['target_native_id']}", "created_at": row["created_at"]})
+        return result
+
+    def sync(self, machines=None):
+        """Fetch mail other machines hold for sessions here, import it as wake mail, and acknowledge it."""
+        with self.store.snapshot():
+            names = list(machines or [])
+            if not names:
+                names = [row["target_machine"] for row in self.store.db.execute(
+                    "SELECT DISTINCT target_machine FROM dispatches WHERE host=? AND form='remote' "
+                    "AND closed_at IS NULL ORDER BY target_machine", (self.config.host,))] \
+                    if self.store.version >= 4 else []
+            selected = [self._machine(name) for name in names]
+        results = []
+        for machine in selected:
+            try:
+                pulled = self._pull(machine)
+                if pulled["ack"]:
+                    remote.json_call(self.config, machine, ["outbox", "--for-host", self.config.host,
+                                                            *[f"--ack={item}" for item in pulled["ack"]]])
+            except Error as exc:
+                results.append({"machine": machine["name"], "error": {"code": exc.code, "message": exc.message}})
+                continue
+            results.append({key: pulled[key] for key in ("machine", "imported", "duplicates", "errors")})
+        return {"machines": results, "errors": [r for r in results if r.get("error") or r.get("errors")]}
+
+    def _pull(self, machine, probe=(), ack=()):
+        """One outbox call to machine: acknowledge earlier imports, fetch new mail, and import it."""
+        document = remote.json_call(self.config, machine, [
+            "outbox", "--for-host", self.config.host, *[f"--probe={ref}" for ref in probe],
+            *[f"--ack={item}" for item in ack]])
+        remote_host = document.get("host") or machine["remote_host"] or machine["name"]
+        if document.get("host") and document["host"] != machine["remote_host"]:
+            with self.store.write() as db:
+                db.execute(f"UPDATE machines SET remote_host=?,updated_at=({NOW}) WHERE host=? AND name=?",
+                           (document["host"], self.config.host, machine["name"]))
+            machine = {**machine, "remote_host": document["host"]}
+        result = {"machine": machine["name"], "imported": [], "duplicates": 0, "ack": [], "errors": [],
+                  "states": document.get("states") or {}}
+        for message in document.get("messages") or []:
+            try:
+                saved = self._import(machine, remote_host, message)
+            except Error as exc:
+                result["errors"].append({"id": message.get("id"), "code": exc.code, "message": exc.message})
+                continue
+            if saved.get("deduplicated"):
+                result["duplicates"] += 1
+            else:
+                result["imported"].append(saved["dispatch_id"])
+            result["ack"].append(message["id"])
+        return result
+
+    def _import(self, machine, remote_host, message):
+        """Store one outbox message as wake mail for its local addressee. Importing it again does nothing."""
+        addressee = identity.native(message["to"])
+        sender = identity.native(message["from_identity"]) if message.get("from_identity") else None
+        reply_to = None
+        if message.get("reply_to"):
+            with self.store.snapshot():
+                row = self.store.db.execute(
+                    "SELECT dispatch_id FROM dispatches WHERE host=? AND form='remote' AND target_machine=? "
+                    "AND remote_dispatch_id=?", (self.config.host, machine["name"], message["reply_to"])).fetchone()
+            reply_to = row["dispatch_id"] if row else None
+        try:
+            saved = self._send(str(addressee), message["body"], f"import:{remote_host}:{message['id']}", True, None,
+                               kind=message["kind"], form="wake", reply_to=reply_to, origin=sender,
+                               origin_host=remote_host, from_label=message.get("from"),
+                               remote_dispatch_id=message["id"])
+        except Error as exc:
+            if exc.code == "dispatch_already_attempted":
+                saved = {**exc.details["dispatch"], "deduplicated": True}
+            elif exc.details.get("dispatch"):
+                # Stored, but the notice failed; check still shows it.
+                saved = exc.details["dispatch"]
+            else:
+                raise
+        if message["kind"] in ("done", "failed") and sender is not None:
+            # A report ends the dispatches to that session.
+            with self.store.write() as db:
+                db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE host=? AND form='remote' "
+                           "AND target_machine=? AND target_harness=? AND target_native_id=? AND closed_at IS NULL",
+                           (self.config.host, machine["name"], sender.harness, sender.native_id))
+        return saved
+
+    def _follow_lock_path(self, machine):
+        digest = hashlib.sha256(f"{self.config.host}:{machine}".encode()).hexdigest()[:16]
+        return f"{self.config.db}.follow-{digest}.lock"
+
+    def follow(self, machine, timeout=_SUPERVISE_TIMEOUT, interval=_FOLLOW_INTERVAL, max_failures=_FOLLOW_FAILURES):
+        """Serve every open, followed dispatch to machine: pull its outbox each round, end a dispatch when its
+        target reported or settled, after timeout seconds, or for all of them after max_failures failed calls."""
+        with _sole(self._follow_lock_path(machine)) as sole:
+            if not sole:
+                return {"machine": machine, "status": "duplicate"}
+            return self._follow(machine, timeout, interval, max_failures)
+
+    def _open_remote(self, machine):
+        return self.store.db.execute(
+            "SELECT *, (julianday('now') - julianday(created_at)) * 86400.0 AS age FROM dispatches "
+            "WHERE host=? AND form='remote' AND target_machine=? AND follow=1 AND closed_at IS NULL "
+            "AND delivery_status NOT IN ('pending','failed') ORDER BY rowid",
+            (self.config.host, machine)).fetchall()
+
+    def _follow(self, machine, timeout, interval, max_failures):
+        failures, rounds, pending, seen = 0, 0, [], set()
+        ended = []
+        while True:
+            with self.store.snapshot():
+                row = self._machine(machine)
+                rows = self._open_remote(machine)
+            if not rows:
+                if pending:
+                    try:
+                        self._pull(row, ack=pending)
+                    except Error:
+                        pass  # The next sync imports them again, which is a no-op.
+                return {"machine": machine, "status": "done", "rounds": rounds, "ended": ended}
+            probe = sorted({f"{r['target_harness']}:{r['target_native_id']}" for r in rows if r["target_harness"]})
+            rounds += 1
+            try:
+                pulled = self._pull(row, probe=probe, ack=pending)
+            except Error as exc:
+                failures += 1
+                if failures >= max_failures:
+                    for open_row in rows:
+                        ended.append(self._settle_remote(row, open_row, "unreachable", exc.message, failures))
+                    return {"machine": machine, "status": "unreachable", "rounds": rounds, "ended": ended,
+                            "error": {"code": exc.code, "message": exc.message}}
+                time.sleep(interval)
+                continue
+            failures, pending = 0, pulled["ack"]
+            with self.store.snapshot():
+                rows = self._open_remote(machine)
+            for open_row in rows:
+                state = pulled["states"].get(f"{open_row['target_harness']}:{open_row['target_native_id']}", "unknown")
+                if open_row["age"] > timeout:
+                    ended.append(self._settle_remote(row, open_row, "timeout"))
+                elif state in _SETTLED_WAIT_STATES:
+                    # Two rounds in a row, so a task still waiting to start is not taken for a stop.
+                    if open_row["dispatch_id"] in seen:
+                        ended.append(self._settle_remote(row, open_row, state.removeprefix("live:")))
+                    seen.add(open_row["dispatch_id"])
+                else:
+                    seen.discard(open_row["dispatch_id"])
+            time.sleep(interval)
+
+    def _settle_remote(self, machine, row, state, reason=None, attempts=None):
+        """Tell the sender of a remote dispatch that its target stopped, timed out or cannot be reached."""
+        label = f"{machine['name']}:{row['target_ref']}"
+        if state == "unreachable":
+            body = f"{machine['name']} could not be reached {attempts} times in a row while following message " \
+                   f"{row['dispatch_id']} to {label}. Last error: {reason}"
+        else:
+            action = "is still running" if state == "timeout" else "stopped"
+            body = f"{label} {action} ({state}) after message {row['dispatch_id']}."
+        sender = self._sender(row)
+        target = Native(row["target_harness"], row["target_native_id"]) if row["target_harness"] else None
+        settled = None
+        if sender is not None:
+            try:
+                settled = self._send(str(sender), body, f"settled-{row['dispatch_id']}", True, None, kind="settled",
+                                     form="wake", reply_to=row["dispatch_id"], origin=target,
+                                     origin_host=machine["remote_host"] or machine["name"],
+                                     from_label=row["target_ref"])
+            except Error as exc:
+                settled = exc.details.get("dispatch") or {"error": exc.message}
+        with self.store.write() as db:
+            db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE dispatch_id=?", (row["dispatch_id"],))
+        return {"dispatch_id": row["dispatch_id"], "state": state,
+                "settled": settled.get("dispatch_id") if isinstance(settled, dict) else None}
+
+    def _start_follower(self, machine):
+        """Start one detached follower for machine unless one is running. Logs under watch/."""
+        path = self._follow_lock_path(machine)
+        log_path = Path(self.config.db).parent / "watch" / f"machine-{machine}.log"
+        record = {"machine": machine, "log": str(log_path)}
+        if _held(path):
+            return {**record, "status": "running"}
+        job = {"config": dataclasses.asdict(self.config), "machine": machine}
+        return {**record, **(self._detach(_FOLLOWER, job, log_path, "the follower") or {"status": "started"})}
+
     def spawn_cancel(self, ref, token):
         name, alias = identity.qualified(ref)
         with self.store.write() as db:
@@ -1437,6 +2068,9 @@ class Service:
     def spawn(self, ref, harness="codex", cwd=None, model=None, effort=None, role="", scopes=None,
               prompt=None, preamble=True, replace=False, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
               *, name=None, notify=None):
+        with self.store.snapshot():
+            self._refuse_remote(ref, "spawn creates sessions on this machine only. Send a task to a session there.",
+                                code="unsupported_spawn")
         group_name, alias = identity.qualified(ref)
         adapter = self.adapters.get(harness)
         if not adapter or not adapter.supports_spawn:
@@ -1546,6 +2180,23 @@ def _wake_main():
     service = Service(Config(**job["config"]), self_ref=job["target"])
     try:
         result = service.wake_later(job["target"])
+    except Error as exc:
+        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
+    finally:
+        service.close()
+    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    return 0
+
+
+def _follow_main():
+    """Entry point of the detached follower started by Service._start_follower."""
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    _detached()
+    print(json.dumps({"event": "started", "machine": job["machine"], "pid": os.getpid()}), flush=True)
+    service = Service(Config(**job["config"]))
+    service.remember = False
+    try:
+        result = service.follow(job["machine"])
     except Error as exc:
         result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
     finally:

@@ -1,0 +1,384 @@
+import dataclasses
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import ANY, MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns import remote
+from session_dns.config import Config
+from session_dns.models import Error
+from session_dns.service import Service
+
+CLI = [sys.executable, str(ROOT / "bin/session-dns")]
+IDENTITY = ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+            "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION", "ORCA_TERMINAL_HANDLE",
+            "ORCA_PANE_KEY", "ORCA_WORKTREE_ID", "CLAUDE_CODE_MESSAGING_SOCKET")
+NOTICE = "[session-dns] {count} new message(s) from {sender}. Run `session-dns check` to read and handle them."
+
+# Stands in for ssh: runs the remote command locally in the environment of another "machine".
+FAKE_SSH = '''
+import json, os, subprocess, sys, time
+from pathlib import Path
+here = Path(__file__).resolve().parent
+machines = json.loads((here / "ssh-machines.json").read_text())
+args = sys.argv[1:]
+with open(here / "ssh-calls.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\\n")
+while args[:1] == ["-o"]:
+    args = args[2:]
+dest, separator, command = args[0], args[1], " ".join(args[2:])
+assert separator == "--", args
+machine = machines.get(dest)
+if machine is None or machine.get("down"):
+    print(f"ssh: connect to host {dest} port 22: Connection refused", file=sys.stderr)
+    sys.exit(255)
+env = {k: v for k, v in os.environ.items() if k not in IDENTITY}
+env.update(machine["env"])
+code = subprocess.run(["/bin/sh", "-c", command], env=env).returncode
+if machine.get("hang"):
+    time.sleep(machine["hang"])
+sys.exit(code)
+'''
+
+# The other machine's DSH bridge: accepts queue requests and reports the state written in a file.
+FAKE_DSH = '''
+import json, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+if sys.argv[1] == "send":
+    sys.stdin.read()
+    print(json.dumps({"status": "queued", "sessionId": sys.argv[2], "requestId": "req-1"}))
+else:
+    state = (here / "dsh-state").read_text().strip() if (here / "dsh-state").exists() else "live:running"
+    print(json.dumps({"sessionId": sys.argv[2], "state": state, "reason": "fixture"}))
+'''
+
+
+class RemoteCase(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in IDENTITY:
+            os.environ.pop(name, None)
+        parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
+        parent.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name).resolve()
+        (self.path / "work").mkdir()
+        self.ssh = self.executable("ssh", FAKE_SSH.replace("IDENTITY", repr(IDENTITY)))
+        self.command = " ".join(shlex.quote(part) for part in CLI)
+        self.beta_env = {
+            "SESSION_DNS_DB": str(self.path / "beta.sqlite3"), "SESSION_DNS_HOST": "beta-host",
+            "SESSION_DNS_HOSTS": "", "SESSION_DNS_SSH": self.ssh,
+            "SESSION_DNS_DSH_BRIDGE": self.executable("dsh-bridge", FAKE_DSH),
+            "SESSION_DNS_SESSION_VIEW": str(self.path / "absent-view"), "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.alpha_env = {**self.beta_env, "SESSION_DNS_DB": str(self.path / "alpha.sqlite3"),
+                          "SESSION_DNS_HOST": "alpha-host"}
+        self.machines({})
+        config = Config(str(self.path / "alpha.sqlite3"), "alpha-host", str(self.path / "absent-view"),
+                        "/missing/bridge", "/missing/sock")
+        self.config = dataclasses.replace(config, hosts="", ssh=self.ssh)
+        self.bridge = MagicMock(supports_send=True, supports_probe=True)
+        self.bridge.send.return_value = {"status": "queued", "queue_id": "q", "clientUserMessageId": "m"}
+        self.lead = self.service("dsh:session-lead")
+        self.lead.group_create("home", [self.path / "work"])
+        self.lead.join("home/lead")
+        self.beta("group", "create", "room", "--scope", self.path / "work")
+        self.beta("join", "room/worker", "dsh:session-worker")
+        self.lead.machine_add("beta", "beta-dest", self.command)
+
+    def executable(self, name, source):
+        path = self.path / name
+        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        path.chmod(0o700)
+        return str(path)
+
+    def machines(self, overrides):
+        machines = {"beta-dest": {"env": self.beta_env}, "alpha-dest": {"env": self.alpha_env}}
+        for dest, values in overrides.items():
+            machines[dest] = {**machines.get(dest, {"env": self.beta_env}), **values}
+        (self.path / "ssh-machines.json").write_text(json.dumps(machines), encoding="utf-8")
+
+    def ssh_calls(self):
+        path = self.path / "ssh-calls.jsonl"
+        lines = path.read_text().splitlines() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return [json.loads(line) for line in lines]
+
+    def service(self, caller):
+        service = Service(self.config, self_ref=caller)
+        service.adapters["dsh"] = self.bridge
+        self.addCleanup(service.close)
+        return service
+
+    def beta(self, *args, identity=None, stdin=None, expected=0):
+        """Run session-dns on the other machine, as one of its sessions when identity is given."""
+        env = {k: v for k, v in os.environ.items() if k not in IDENTITY}
+        env.update(self.beta_env)
+        if identity:
+            env["DSH_SESSION_ID"] = identity
+        done = subprocess.run([*CLI, *map(str, args), "--json"], env=env, input=stdin, encoding="utf-8",
+                              capture_output=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, expected, (args, done.stdout, done.stderr))
+        return json.loads(done.stdout)
+
+    def alpha_cli(self, *args, expected=0):
+        env = {k: v for k, v in os.environ.items() if k not in IDENTITY}
+        env.update(self.alpha_env)
+        done = subprocess.run([*CLI, *map(str, args)], env=env, encoding="utf-8", capture_output=True, timeout=30,
+                              check=False)
+        self.assertEqual(done.returncode, expected, (args, done.stdout, done.stderr))
+        return done
+
+    def error(self, code, method, *args, **kwargs):
+        with self.assertRaises(Error) as ctx:
+            method(*args, **kwargs)
+        self.assertEqual(ctx.exception.code, code, ctx.exception.message)
+        return ctx.exception
+
+
+class MachineTests(RemoteCase):
+    def test_machine_add_check_list_and_remove(self):
+        for name in ("Beta", "codex", "self", "-x", "a" * 64):
+            self.error("invalid_name", self.lead.machine_add, name, "dest")
+        self.error("invalid_argument", self.lead.machine_add, "gamma", "-oProxyCommand=x")
+        self.error("invalid_argument", self.lead.machine_add, "gamma", "two words")
+        self.error("machine_exists", self.lead.machine_add, "beta", "beta-dest")
+        self.ssh_calls()
+
+        checked = self.lead.machine_check("beta")
+        self.assertEqual((checked["reachable"], checked["remote_host"], checked["schema"], checked["missing"]),
+                         (True, "beta-host", 4, []))
+        self.assertEqual(self.ssh_calls(), [["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "beta-dest", "--",
+                                             f"{self.command} version --json"]])
+        self.assertEqual(self.lead.machine_list()["machines"][0]["remote_host"], "beta-host")
+
+        # A build from before this round has no version command.
+        old = self.executable("old-session-dns", "import sys\nprint('usage: session-dns', file=sys.stderr)\n"
+                                                  "sys.exit(2)\n")
+        self.lead.machine_add("old", "beta-dest", old)
+        self.assertEqual(self.lead.machine_check("old")["missing"], ["remote-send", "outbox"])
+        self.lead.machine_add("bare", "beta-dest", str(self.path / "absent" / "session-dns"))
+        self.error("remote_command_missing", self.lead.machine_check, "bare")
+        self.lead.machine_add("down", "down-dest")
+        error = self.error("machine_unreachable", self.lead.machine_check, "down")
+        self.assertEqual(error.message, "ssh: connect to host down-dest port 22: Connection refused")
+
+        self.assertEqual([m["name"] for m in self.lead.machine_list()["machines"]], ["bare", "beta", "down", "old"])
+        self.assertEqual(self.lead.machine_remove("old")["removed"]["name"], "old")
+        self.error("machine_not_found", self.lead.machine_remove, "old")
+        self.error("machine_not_found", self.lead.machine_check, "old")
+
+
+class MailTests(RemoteCase):
+    def test_send_out_reply_through_the_outbox_sync_and_reply_back(self):
+        sent = self.lead.send("beta:room/worker", "please review", form="wake", notify=False)
+        self.assertEqual((sent["form"], sent["delivery_status"], sent["target_machine"], sent["target_ref"]),
+                         ("remote", "queued", "beta", "room/worker"))
+        self.assertEqual((sent["target_harness"], sent["target_native_id"]), ("dsh", "session-worker"))
+        self.assertEqual(self.lead.machine_list()["machines"][0]["remote_host"], "beta-host")
+        call = self.ssh_calls()[-1]
+        self.assertIn("--from-host alpha-host --from dsh:session-lead --from-dispatch", call[-1])
+        self.assertIn("--from-label home/lead", call[-1])
+        self.assertNotIn("please review", call[-1])  # The body travels on stdin.
+
+        # The other machine stores it like local mail from a foreign identity.
+        message, = self.beta("check", identity="session-worker")["messages"]
+        self.assertEqual((message["from"], message["body"], message["kind"]), ("alpha-host:dsh:session-lead",
+                                                                               "please review", "task"))
+        self.assertEqual(message["remote_dispatch_id"], sent["dispatch_id"])
+        self.assertEqual(message["reply_command"], f"session-dns reply {message['id']} '<text>'")
+        self.assertEqual(sent["remote_dispatch_id"], message["id"])
+
+        # Its reply cannot reach this machine, so it waits in the outbox until this side fetches it.
+        reply = self.beta("reply", message["id"], "looks good", identity="session-worker")
+        self.assertEqual((reply["form"], reply["delivery_status"], reply["target_host"]),
+                         ("outbox", "stored", "alpha-host"))
+        waiting, = self.beta("outbox", "--for-host", "alpha-host")["messages"]
+        self.assertEqual((waiting["to"], waiting["from"], waiting["from_identity"], waiting["reply_to"]),
+                         ("dsh:session-lead", "room/worker", "dsh:session-worker", message["id"]))
+
+        # Importing twice is a no-op: one pull without acknowledging, then a sync.
+        beta = self.lead._machine("beta")
+        first = self.lead._pull(beta)
+        self.assertEqual((len(first["imported"]), first["ack"]), (1, [waiting["id"]]))
+        synced = self.lead.sync()
+        self.assertEqual(synced["machines"], [{"machine": "beta", "imported": [], "duplicates": 1, "errors": []}])
+        self.assertEqual(self.beta("outbox", "--for-host", "alpha-host")["messages"], [])
+        self.assertEqual(self.beta("inbox", "--sent", identity="session-worker")["messages"][0]["delivery_status"],
+                         "fetched")
+        self.assertEqual(self.lead.sync()["machines"][0]["imported"], [])
+        self.bridge.send.assert_called_once_with("session-lead", NOTICE.format(count=1, sender="beta:room/worker"),
+                                                 routing_fd=ANY)
+
+        imported, = self.lead.check()["messages"]
+        self.assertEqual((imported["kind"], imported["from"], imported["body"], imported["reply_to"]),
+                         ("reply", "beta:room/worker", "looks good", sent["dispatch_id"]))
+
+        # A reply to imported mail goes back through ssh and names the message it answers there.
+        back = self.lead.reply(imported["id"], "thanks, merging")
+        self.assertEqual((back["form"], back["kind"], back["delivery_status"]), ("remote", "reply", "queued"))
+        # Short mail to a session with an empty mailbox is queued inline, so inbox rather than check shows it.
+        answer = self.beta("inbox", identity="session-worker")["messages"][0]
+        self.assertEqual((answer["kind"], answer["form"], answer["reply_to"], answer["body"]),
+                         ("reply", "inline", reply["dispatch_id"], "thanks, merging"))
+
+        # Where the origin host is a registered machine, mail from it is labelled MACHINE:alias, and replies
+        # go there directly instead of waiting in the outbox.
+        self.beta("machine", "add", "home", "--ssh", "alpha-dest", "--command", self.command)
+        self.assertEqual(self.beta("machine", "check", "home")["remote_host"], "alpha-host")
+        self.assertEqual(self.beta("inbox", "--all", identity="session-worker")["messages"][0]["from"],
+                         "home:home/lead")
+        direct = self.beta("reply", answer["id"], "done", identity="session-worker")
+        self.assertEqual((direct["form"], direct["delivery_status"]), ("remote", "queued"))
+        last = self.lead.inbox()["messages"][0]
+        self.assertEqual((last["from"], last["body"], last["reply_to"]), ("beta:room/worker", "done", back["dispatch_id"]))
+
+        # tree shows the remote target as a leaf of the session that sent to it.
+        lead = next(node for node in self.lead.tree()["roots"] if node["ref"] == "home/lead")
+        leaf, = lead["children"]
+        self.assertEqual((leaf["ref"], leaf["native"], leaf["remote"], leaf["last_dispatch"]),
+                         ("beta:room/worker", "beta:dsh:session-worker", True, "queued"))
+
+    def test_ssh_failures_and_retries_with_the_same_key(self):
+        self.machines({"beta-dest": {"down": True}})
+        error = self.error("machine_unreachable", self.lead.send, "beta:room/worker", "first", idempotency_key="k1",
+                           notify=False)
+        self.assertEqual(error.message, "ssh: connect to host beta-dest port 22: Connection refused")
+        self.assertEqual(error.details["dispatch"]["delivery_status"], "failed")
+        self.machines({})
+        retried = self.lead.send("beta:room/worker", "first", idempotency_key="k1", notify=False)
+        self.assertEqual((retried["dispatch_id"], retried["delivery_status"]),
+                         (error.details["dispatch"]["dispatch_id"], "queued"))
+        self.assertTrue(self.lead.send("beta:room/worker", "first", idempotency_key="k1", notify=False)["deduplicated"])
+
+        # A timeout after the command started is unknown; the other machine delivers a retry once.
+        self.machines({"beta-dest": {"hang": 3}})
+        with patch.object(remote, "TIMEOUT", 1):
+            error = self.error("remote_unconfirmed", self.lead.send, "beta:room/worker", "second",
+                               idempotency_key="k2", notify=False)
+        self.assertEqual(error.details["dispatch"]["delivery_status"], "unknown")
+        self.machines({})
+        self.assertEqual(self.lead.send("beta:room/worker", "second", idempotency_key="k2",
+                                        notify=False)["delivery_status"], "queued")
+        bodies = [m["body"] for m in self.beta("inbox", "--all", identity="session-worker")["messages"]]
+        self.assertEqual(sorted(bodies), ["first", "second"])
+
+        # The other machine refused the message: its error code, and nothing stored there.
+        refused = self.error("member_not_found", self.lead.send, "beta:room/nobody", "x", notify=False)
+        self.assertEqual(refused.details["dispatch"]["delivery_status"], "failed")
+        self.error("unsupported_wait", self.lead.send, "beta:room/worker", "x", wait=True)
+        self.error("unsupported_spawn", self.lead.spawn, "beta:room/child", prompt="x")
+        self.error("remote_ref", self.lead.status, "beta:room/worker")
+        self.error("remote_ref", self.lead.nudge, "beta:room/worker")
+        self.error("unknown_machine", self.lead.send, "gamma:room/worker", "x")
+        self.error("idempotency_conflict", self.lead.send, "beta:room/worker", "other", idempotency_key="k1",
+                   notify=False)
+
+    def test_on_runs_only_read_only_commands_there(self):
+        self.lead.close()
+        tree = self.alpha_cli("on", "beta", "--", "tree")
+        self.assertIn("room/worker | dsh:session-worker", tree.stdout)
+        as_json = json.loads(self.alpha_cli("--json", "on", "beta", "--", "tree").stdout)
+        self.assertEqual(as_json["roots"][0]["ref"], "room/worker")
+        missing = self.alpha_cli("on", "beta", "--", "resolve", "room/nobody", expected=1)
+        self.assertIn("member_not_found", missing.stderr)
+        for args in (["send", "room/worker", "x"], ["machine", "list"], ["check"], []):
+            refused = self.alpha_cli("--json", "on", "beta", "--", *args, expected=1)
+            self.assertEqual(json.loads(refused.stdout)["error"]["code"], "not_remote_readable")
+        self.assertIn("not_remote_readable", self.alpha_cli("on", "beta", "--", "join", "x/y", expected=1).stderr)
+        self.alpha_cli("machine", "add", "down", "--ssh", "down-dest")
+        self.assertIn("Connection refused", self.alpha_cli("on", "down", "--", "tree", expected=1).stderr)
+
+
+class FollowTests(RemoteCase):
+    def send(self, text):
+        with patch.object(Service, "_start_follower", return_value={"status": "patched"}) as follower:
+            sent = self.lead.send("beta:room/worker", text)
+        follower.assert_called_once_with("beta")
+        self.assertEqual((sent["follow"], sent["watch"]), (1, {"status": "patched"}))
+        return sent
+
+    def test_follower_imports_a_report_and_ends(self):
+        sent = self.send("build it")
+        # The target reports to the foreign sender it got mail from.
+        report = self.beta("report", "--done", "built", "--to", "alpha-host:dsh:session-lead", identity="session-worker")
+        self.assertEqual(report["dispatch"]["form"], "outbox")
+        result = self.lead.follow("beta", interval=0.01)
+        self.assertEqual((result["status"], result["ended"]), ("done", []))
+        done, = self.lead.check()["messages"]
+        self.assertEqual((done["kind"], done["from"], done["body"]), ("done", "beta:room/worker", "built"))
+        row = self.lead.store.db.execute("SELECT closed_at FROM dispatches WHERE dispatch_id=?",
+                                         (sent["dispatch_id"],)).fetchone()
+        self.assertIsNotNone(row["closed_at"])
+        self.assertEqual(self.beta("outbox", "--for-host", "alpha-host")["messages"], [])
+        # Every round is one ssh call; the last acknowledges what the earlier one imported.
+        calls = [call[-1] for call in self.ssh_calls() if " outbox " in call[-1]]
+        self.assertIn("--probe=dsh:session-worker", calls[0])
+        self.assertIn("--ack=", calls[-1])
+
+    def test_follower_reports_a_settled_target_and_an_unreachable_machine(self):
+        sent = self.send("quick task")
+        (self.path / "dsh-state").write_text("live:idle")
+        result = self.lead.follow("beta", interval=0.01)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["ended"][0]["state"], "idle")
+        settled, = self.lead.check()["messages"]
+        self.assertEqual((settled["kind"], settled["from"], settled["reply_to"]),
+                         ("settled", "beta:room/worker", sent["dispatch_id"]))
+        self.assertEqual(settled["body"], f"beta:room/worker stopped (idle) after message {sent['dispatch_id']}.")
+
+        (self.path / "dsh-state").write_text("live:running")
+        lost = self.send("long task")
+        self.machines({"beta-dest": {"down": True}})
+        result = self.lead.follow("beta", interval=0.01, max_failures=3)
+        self.assertEqual((result["status"], result["rounds"], result["ended"][0]["state"]), ("unreachable", 3,
+                                                                                             "unreachable"))
+        unreachable, = self.lead.check()["messages"]
+        self.assertEqual(unreachable["reply_to"], lost["dispatch_id"])
+        self.assertIn("could not be reached 3 times in a row", unreachable["body"])
+        self.assertIn("Connection refused", unreachable["body"])
+
+        # One follower per machine, and a timeout ends a dispatch that never settles.
+        self.machines({})
+        old = self.send("forever")
+        lock = os.open(self.lead._follow_lock_path("beta"), os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertEqual(self.lead.follow("beta")["status"], "duplicate")
+        self.assertEqual(self.lead._start_follower("beta")["status"], "running")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        result = self.lead.follow("beta", timeout=0, interval=0.01)
+        self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]], [(old["dispatch_id"], "timeout")])
+        self.assertIn("is still running (timeout)", self.lead.check()["messages"][0]["body"])
+
+    def test_detached_follower_starts_and_ends_without_open_dispatches(self):
+        self.lead.send("beta:room/worker", "no follow", notify=False)
+        started = self.lead._start_follower("beta")
+        log = Path(started["log"])
+        self.assertEqual((started["status"], log.parent), ("started", self.path / "watch"))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
+            time.sleep(0.1)
+        self.assertIn('"status": "done"', log.read_text(encoding="utf-8"))
+        # An anonymous terminal cannot be told, so it does not follow by default.
+        anonymous = Service(self.config)
+        self.addCleanup(anonymous.close)
+        self.assertEqual(anonymous.send("beta:room/worker", "x")["follow"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -45,6 +45,8 @@ class Config:
     hosts: Optional[str] = None
     herdr: Optional[str] = None
     orca: Optional[str] = None
+    # The ssh executable that reaches other machines (SESSION_DNS_SSH).
+    ssh: Optional[str] = None
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -68,4 +70,5 @@ class Config:
             env.get("SESSION_DNS_HOSTS"),
             env.get("SESSION_DNS_HERDR") or shutil.which("herdr"),
             env.get("SESSION_DNS_ORCA") or shutil.which("orca"),
+            env.get("SESSION_DNS_SSH") or shutil.which("ssh"),
         )

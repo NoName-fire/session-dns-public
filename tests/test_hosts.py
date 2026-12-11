@@ -1,7 +1,11 @@
+import dataclasses
 import json
 import os
+import shutil
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,6 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from session_dns import hosts
 from session_dns.config import Config
+from session_dns.hosts.claude_inbox import ClaudeInboxHost
 from session_dns.hosts.herdr import HerdrHost
 from session_dns.hosts.orca import OrcaHost
 from session_dns.models import Error, Native
@@ -86,7 +91,7 @@ class HostCase(unittest.TestCase):
         self.addCleanup(environment.stop)
         for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
                      "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
-                     "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID"):
+                     "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID", "CLAUDE_CODE_MESSAGING_SOCKET"):
             os.environ.pop(name, None)
         parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
         parent.mkdir(exist_ok=True)
@@ -242,10 +247,148 @@ class OrcaTests(HostCase):
         self.assertEqual(self.calls("orca"), [])
 
 
+class Inbox:
+    """A Unix socket server standing in for a Claude Code session's inbox."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lines = []
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            with connection:
+                data = b""
+                while chunk := connection.recv(65536):
+                    data += chunk
+            self.lines.extend(data.decode("utf-8").splitlines())
+
+    def wait(self, count):
+        for _ in range(200):
+            if len(self.lines) >= count:
+                return self.lines
+            threading.Event().wait(0.01)
+        return self.lines
+
+    def close(self):
+        self.server.close()
+
+
+class Located(hosts.Host):
+    name = "next"
+
+    def __init__(self):
+        super().__init__()
+        self.woken = []
+
+    def locate(self, native, recorded=None):
+        return {"pane_id": "p1"}
+
+    def wake(self, native, text, where):
+        self.woken.append(text)
+        return {"status": "queued"}
+
+
+class ClaudeInboxTests(HostCase):
+    def setUp(self):
+        super().setUp()
+        # Unix socket paths are limited to about a hundred bytes.
+        base = tempfile.gettempdir() if len(tempfile.gettempdir()) < 60 else "/tmp"
+        self.sockets = tempfile.mkdtemp(prefix="sdns-", dir=base)
+        self.addCleanup(shutil.rmtree, self.sockets, True)
+        self.socket = os.path.join(self.sockets, "inbox.sock")
+        self.config = dataclasses.replace(self.config, hosts="claude-inbox")
+        os.environ.update({"CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDE_CODE_MESSAGING_SOCKET": self.socket,
+                           "CLAUDE_CODE_MESSAGING_TOKEN": "token-that-must-stay-private"})
+        target = Service(self.config)
+        self.addCleanup(target.close)
+        target.group_create("room", [self.path])
+        target.join("room/claude")
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        self.lead = Service(self.config, self_ref="agy:lead")
+        self.addCleanup(self.lead.close)
+        self.lead.adapters["agy"] = MagicMock(supports_send=True)
+        self.lead.join("room/lead")
+        self.target = Service(self.config, self_ref=str(NATIVE))
+        self.addCleanup(self.target.close)
+
+    def test_a_claude_caller_records_only_its_socket_path(self):
+        row, = self.lead.store.db.execute("SELECT * FROM locations").fetchall()
+        self.assertEqual((row["harness"], row["frontend"], json.loads(row["data"])),
+                         ("claude", "claude-inbox", {"socket": self.socket}))
+        self.lead.close()
+        for name in os.listdir(self.path):
+            if name.startswith("db"):
+                self.assertNotIn(b"token-that-must-stay-private", (self.path / name).read_bytes(), name)
+        # Another harness's session does not record a Claude Code socket.
+        os.environ["CODEX_THREAD_ID"] = "other"
+        codex = Service(self.config)
+        self.addCleanup(codex.close)
+        codex.group_list()
+        codex.join("room/codex")
+        self.assertEqual(codex.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 1)
+
+    def test_locate_needs_a_claude_session_and_a_live_socket(self):
+        host = ClaudeInboxHost(self.config)
+        self.assertIsNone(host.locate(NATIVE, {"socket": self.socket}))  # Nothing listens yet.
+        inbox = Inbox(self.socket)
+        self.addCleanup(inbox.close)
+        self.assertEqual(host.locate(NATIVE, {"socket": self.socket}), {"host": "claude-inbox", "socket": "inbox.sock"})
+        self.assertIsNone(host.locate(Native("codex", "x"), {"socket": self.socket}))
+        self.assertIsNone(host.locate(NATIVE, {"socket": str(self.path / "db")}))
+        self.assertIsNone(host.locate(NATIVE))
+
+    def test_wake_writes_one_line_and_a_dead_inbox_falls_through(self):
+        inbox = Inbox(self.socket)
+        self.addCleanup(inbox.close)
+        sent = self.lead.send("claude", "review the diff")
+        self.assertEqual((sent["form"], sent["delivery_status"], sent["notice"]["route"]),
+                         ("wake", "queued", "host:claude-inbox"))
+        self.assertNotIn(self.sockets, json.dumps(sent))
+        notice = "[session-dns] 1 new message(s) from room/lead. Run `session-dns check` to read and handle them."
+        line, = inbox.wait(1)
+        self.assertEqual(json.loads(line), {
+            "type": "user", "from": "session-dns",
+            "message": {"role": "user", "content": f'<cross-session-message from-name="session-dns">\n{notice}\n'
+                                                   "</cross-session-message>"}})
+        # A notice sent again for the same unread mail differs, so Claude Code does not drop it as a repeat.
+        self.lead.nudge("claude")
+        self.assertIn(notice + " (notice #2)", json.loads(inbox.wait(2)[1])["message"]["content"])
+        self.target.check()
+
+        # The session ended: its socket file stays but refuses connections. The location is dropped and the
+        # next host that located the session tries.
+        inbox.close()
+        following = Located()
+        self.lead.hosts = [ClaudeInboxHost(self.config), following]
+        moved = self.lead.send("claude", "second")
+        self.assertEqual((moved["delivery_status"], moved["notice"]["route"]), ("queued", "host:next"))
+        self.assertEqual(len(following.woken), 1)
+        self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 0)
+        self.target.check()
+
+        # With no other host the mail is stored for check, not failed.
+        self.lead.store.db.execute("INSERT INTO locations(host,harness,native_id,frontend,data) VALUES(?,?,?,?,?)",
+                                   ("test", "claude", SESSION, "claude-inbox", json.dumps({"socket": self.socket})))
+        self.lead.hosts = [ClaudeInboxHost(self.config)]
+        stored = self.lead.send("claude", "third")
+        self.assertEqual((stored["delivery_status"], stored["notice"]["route"]), ("stored", None))
+        self.assertEqual(self.target.check()["messages"][0]["body"], "third")
+
+
 class DefaultHostTests(HostCase):
     def test_default_hosts_are_the_front_ends_that_are_installed(self):
-        self.assertEqual([h.name for h in hosts.enabled(self.config)], ["herdr", "orca"])
-        self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", orca="/bin/orca"))], ["orca"])
+        self.assertEqual([h.name for h in hosts.enabled(self.config)], ["claude-inbox", "herdr", "orca"])
+        self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", orca="/bin/orca"))],
+                         ["claude-inbox", "orca"])
         self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s", hosts="", herdr="/bin/herdr")), [])
         self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="orca"))], ["orca"])
         with patch.dict(os.environ, {"SESSION_DNS_HERDR": self.herdr, "SESSION_DNS_ORCA": "", "PATH": str(self.path),

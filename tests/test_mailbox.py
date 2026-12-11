@@ -52,7 +52,7 @@ class MailboxTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
-                     *LOCATION_VARIABLES):
+                     *LOCATION_VARIABLES, "CLAUDE_CODE_MESSAGING_SOCKET"):
             os.environ.pop(name, None)
         parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
         parent.mkdir(exist_ok=True)
@@ -132,13 +132,16 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.bridge.send.call_count, 1)
         again = self.open("codex:foreign").send("a/worker", "from b", cross_group=True, rewake=True)
         self.assertEqual(again["delivery_status"], "queued")
+        # A notice sent again for the same unread mail carries its number, and counts on all of it.
         self.bridge.send.assert_called_with(
-            "worker", NOTICE.format(count=3, sender="a/lead, b/foreign"), routing_fd=ANY)
+            "worker", NOTICE.format(count=3, sender="a/lead, b/foreign") + " (notice #2)", routing_fd=ANY)
+        self.assertEqual(self.row(short["dispatch_id"])["wake_count"], 1)
 
         nudged = self.lead.nudge("worker")
         self.assertEqual((nudged["unread"], nudged["delivery_status"], nudged["route"]), (3, "queued", "adapter"))
-        self.assertEqual(self.row(short["dispatch_id"])["wake_count"], 1)
-        self.assertEqual(self.row(long["dispatch_id"])["wake_count"], 2)
+        self.assertEqual(nudged["notice"], NOTICE.format(count=3, sender="a/lead, b/foreign") + " (notice #3)")
+        self.assertEqual(self.row(short["dispatch_id"])["wake_count"], 2)
+        self.assertEqual(self.row(long["dispatch_id"])["wake_count"], 3)
         self.assertEqual(len(self.worker.check()["messages"]), 3)
         self.error("no_unread_mail", self.lead.nudge, "worker")
         # With the mailbox empty, a short message goes inline again.
@@ -377,7 +380,7 @@ class MailboxTests(unittest.TestCase):
             self.assertEqual([host.name for host in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="fake"))],
                              ["fake"])
             self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s", hosts="")), [])
-            self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s")), [])
+            self.assertEqual([host.name for host in hosts.enabled(Config("db", "h", "v", "b", "s"))], ["claude-inbox"])
             with self.assertRaises(Error) as ctx:
                 hosts.enabled(Config("db", "h", "v", "b", "s", hosts="fake, missing"))
         self.assertEqual(ctx.exception.code, "unknown_host")
