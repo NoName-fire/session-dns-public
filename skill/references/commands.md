@@ -146,7 +146,7 @@ session-dns reply <ID> '先跑测试' --no-notify
 session-dns inbox --limit 10
 session-dns inbox --sent
 
-# 子会话完工后通知拉起者；没有拉起者时用 --to
+# 完工后通知最新一条任务或问题的发件人（拉起后没有别人派活时就是拉起者）；都没有时用 --to
 session-dns report --done '接口改造完成，单测通过' --handoff '请 qa 跑回归'
 session-dns report --failed '缺少数据库权限' --to proj-x/lead
 
@@ -176,7 +176,7 @@ session-dns machine list
 session-dns send lab:proj-x/backend --task-file task.md --idempotency-key lab-task-1
 session-dns send lab:codex:<UUID> --kind question --task '测试机上的数据在哪里？'
 
-# 手动取回那台机器留给本机会话的信件（回复、汇报），导入后照常 check
+# 手动取回其他机器留给本机会话的信件（回复、汇报），不带参数时问所有登记的机器，导入后照常 check
 session-dns sync
 session-dns sync lab
 

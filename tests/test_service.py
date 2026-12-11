@@ -96,6 +96,13 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(other.check_scope([self.a])["verdict"], "outside_scope_known_group")
         self.assertEqual(other.check_scope([self.a])["verdict"], "outside_scope_unknown")
 
+    def assertInline(self, send, target, text, dispatch_id, sender):
+        """One inline task: the text after the header that tells the target whom to answer and how."""
+        send.assert_called_once_with(target, ANY, routing_fd=ANY)
+        self.assertEqual(send.call_args.args[1], (
+            f"[session-dns] task {dispatch_id} from {sender}. Answer: session-dns reply {dispatch_id} '<text>'. "
+            f"When finished: session-dns report --done '<summary>'.\n\n{text}"))
+
     def test_dedup_cross_group_and_unsupported(self):
         self.error("cross_group", self.service.send, "b/worker", "task")
         self.error("cross_group", self.service.send, "codex:foreign", "task")
@@ -108,7 +115,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(again["dispatch_id"], first["dispatch_id"])
         self.assertTrue(again["deduplicated"])
         self.error("idempotency_conflict", self.service.send, "worker", "task", "milestone")
-        self.bridge.send.assert_called_once_with("foreign", "task", routing_fd=ANY)
+        self.assertInline(self.bridge.send, "foreign", "task", first["dispatch_id"], "a/lead")
 
     def test_unregistered_native_delivery_deduplicates_normalized_target(self):
         native_id = "12345678-abcd-1234-1234-123456789abc"
@@ -127,7 +134,7 @@ class ServiceTests(unittest.TestCase):
         self.error("cross_group", self.service.send, f"codex://threads/{native_id}", "task", "direct")
         self.error("idempotency_conflict", self.service.send, f"codex:{native_id}", "task", "direct",
                    cross_group=True)
-        self.bridge.send.assert_called_once_with(native_id, "task", routing_fd=ANY)
+        self.assertInline(self.bridge.send, native_id, "task", first["dispatch_id"], "a/lead")
 
     def test_unregistered_dsh_crash_leaves_pending_receipt_without_a_room(self):
         session = self.open("dsh:unregistered")
@@ -142,7 +149,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(receipt["to_member_id"])
         self.assertEqual(receipt["delivery_status"], "pending")
         self.error("dispatch_already_attempted", session.send, "dsh:session-direct", "task", "crash")
-        dsh.send.assert_called_once_with("session-direct", "task", routing_fd=ANY)
+        self.assertInline(dsh.send, "session-direct", "task", receipt["dispatch_id"], "dsh:session-unregistered")
 
     def test_send_wait_pins_native_target_if_alias_was_replaced(self):
         wait = self.service.wait
@@ -186,7 +193,7 @@ class ServiceTests(unittest.TestCase):
             receipt = future.result(timeout=5)
         self.service.join("b/moved", "codex:worker", move=True)
         self.assertEqual(receipt["to_member_id"], self.worker["id"])
-        self.bridge.send.assert_called_once_with("worker", "go", routing_fd=ANY)
+        self.assertInline(self.bridge.send, "worker", "go", receipt["dispatch_id"], "a/lead")
 
     def test_uncertain_dispatch_preserves_ids(self):
         self.bridge.send.side_effect = Error("timeout", "no ack", unconfirmed=True, receipt={"clientUserMessageId": "m"})

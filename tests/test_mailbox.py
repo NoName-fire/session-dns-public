@@ -105,7 +105,11 @@ class MailboxTests(unittest.TestCase):
 
     def test_inline_keeps_todays_delivery_and_records_body_kind_and_sender(self):
         receipt = self.lead.send("worker", "short task")
-        self.bridge.send.assert_called_once_with("worker", "short task", routing_fd=ANY)
+        # A task from a session says whom to answer and how to report, like other mail.
+        dispatch = receipt["dispatch_id"]
+        self.bridge.send.assert_called_once_with("worker", (
+            f"[session-dns] task {dispatch} from a/lead. Answer: session-dns reply {dispatch} '<text>'. "
+            "When finished: session-dns report --done '<summary>'.\n\nshort task"), routing_fd=ANY)
         self.assertNotIn("notice", receipt)
         self.assertEqual((receipt["form"], receipt["kind"], receipt["body"]), ("inline", "task", "short task"))
         self.assertEqual((receipt["from_harness"], receipt["from_native_id"]), ("agy", "lead"))
@@ -120,6 +124,11 @@ class MailboxTests(unittest.TestCase):
         self.assertTrue(text.endswith("\n\nwhich branch?"))
         self.assertEqual(question["body"], "which branch?")
         self.error("invalid_kind", self.lead.send, "worker", "x", kind="settled")
+        # Without a sender identity there is nothing to answer: the text goes as it is.
+        anonymous = self.anonymous()
+        anonymous.adapters["codex"] = self.bridge
+        anonymous.send("codex:worker", "from a terminal")
+        self.assertEqual(self.bridge.send.call_args.args[1], "from a terminal")
 
     def test_auto_selects_wake_for_long_bodies_and_unread_mail_then_coalesces(self):
         long = self.lead.send("worker", "x" * 4001)
@@ -776,6 +785,35 @@ class MailboxTests(unittest.TestCase):
         result = self.lead.supervise(dispatch, interval=5)
         self.assertEqual(result["observed"], "fake")
         self.assertTrue(result["settled"]["body"].endswith("\nLast message: all green"))
+
+    def test_report_goes_to_whoever_gave_the_work(self):
+        with patch.object(Service, "_start_supervisor"):
+            self.lead.spawn("a/child", prompt="first part", notify=False)
+        child = self.open("codex:child")
+        # Only the spawn's own prompt so far: the spawner, as before.
+        self.assertEqual(child.report("first part done")["dispatch"]["target_native_id"], "lead")
+        # A newer task from another session: the report answers that one.
+        foreign = self.open("codex:foreign")
+        task = foreign.send("a/child", "second part", cross_group=True, form="wake")
+        report = child.report("second part done")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("foreign", task["dispatch_id"]))
+        # A session nobody spawned reports to the sender of the newest task or question.
+        self.error("no_parent", self.worker.report, "nothing")
+        asked = self.lead.send("worker", "is it safe?", kind="question", form="wake")
+        report = self.worker.report("yes, safe")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("lead", asked["dispatch_id"]))
+        with self.assertRaises(Error) as ctx:
+            self.open(CLAUDE).report("alone")
+        self.assertIn("session-dns inbox", ctx.exception.message)
+        self.assertIn("--to REF", ctx.exception.message)
+
+    def test_check_says_where_mail_comes_from(self):
+        self.lead.send("worker", "plan", form="wake")
+        checked = self.worker.check()
+        self.assertEqual(checked["scope"], "Mail here is from sessions registered in this machine's registry. "
+                                           "session-dns reply writes to the same registry; it does not leave "
+                                           "these machines.")
+        self.assertEqual(self.worker.check()["scope"], checked["scope"])
 
     def test_front_end_locations_are_recorded_and_shown(self):
         os.environ.update({"CODEX_THREAD_ID": "worker", "HERDR_PANE_ID": "w1:p2", "HERDR_WORKSPACE_ID": "w1",

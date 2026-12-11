@@ -577,7 +577,11 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         self.assertEqual(len(self.read_log("bridge-calls.jsonl")), original_count)
         self.result("send", "other/peer", "--task-file", task, "--cross-group")
         final = self.read_log("bridge-calls.jsonl")
-        self.assertEqual(final[-1]["text"], task.read_text(encoding="utf-8"))
+        # A task from a session says whom to answer; a spawn's first prompt has the preamble instead.
+        self.assertTrue(final[-1]["text"].startswith("[session-dns] task "))
+        self.assertIn(". Answer: session-dns reply ", final[-1]["text"])
+        self.assertTrue(final[-1]["text"].endswith("\n\n" + task.read_text(encoding="utf-8")))
+        self.assertTrue(bridge[1]["text"].startswith("Room room/worker."))
         self.assertEqual(len(self.result("dispatches")["dispatches"]), 3)
         self.assertEqual(len(self.result("dispatches", "--limit", "1")["dispatches"]), 1)
 
@@ -767,6 +771,8 @@ else:
         text = self.cli("check", "--peek").stdout
         self.assertIn("[settled] from dsh:session-worker", text)
         self.assertIn(f"stopped (idle) after message {receipt['dispatch_id']}", text)
+        self.assertTrue(text.rstrip().endswith("session-dns reply writes to the same registry; it does not leave "
+                                               "these machines."))
         message, = self.result("check")["messages"]
         self.assertEqual(message["reply_to"], receipt["dispatch_id"])
         self.assertEqual(self.result("check")["messages"], [])

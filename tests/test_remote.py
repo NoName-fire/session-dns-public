@@ -299,6 +299,9 @@ class MailTests(RemoteCase):
                    notify=False)
 
     def test_an_answer_to_a_machine_that_cannot_be_reached_waits_in_the_outbox(self):
+        # sync without arguments asks every registered machine, open dispatches or not.
+        self.assertEqual(self.lead.sync()["machines"], [{"machine": "beta", "imported": [], "duplicates": 0,
+                                                         "errors": []}])
         sent = self.lead.send("beta:room/worker", "please review", form="wake", notify=False)
         message, = self.beta("check", identity="session-worker")["messages"]
         # Both sides registered each other, but this machine is asleep when the answer is pushed.
@@ -312,9 +315,13 @@ class MailTests(RemoteCase):
         self.assertEqual(reply["notice"]["push"]["code"], "machine_unreachable")
         # The origin fetches it like any outbox mail.
         self.assertEqual(len(self.lead.sync()["machines"][0]["imported"]), 1)
-        answer, = self.lead.check()["messages"]
+        checked = self.lead.check()
+        answer, = checked["messages"]
         self.assertEqual((answer["kind"], answer["body"], answer["reply_to"]), ("reply", "looks good",
                                                                                  sent["dispatch_id"]))
+        self.assertEqual(checked["scope"], "Mail here is from sessions registered in this machine's registry or on "
+                                           "machines registered with session-dns machine add. session-dns reply "
+                                           "writes to the same registry; it does not leave these machines.")
         # With the machine back, the push is the fast path again.
         self.machines({})
         back = self.lead.reply(answer["id"], "thanks")

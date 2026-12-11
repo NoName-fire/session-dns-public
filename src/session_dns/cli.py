@@ -257,7 +257,7 @@ def _build_parser():
 
     sync = command(commands, "sync", "Fetch mail other machines hold for sessions here", "sync")
     sync.add_argument("machines", nargs="*", metavar="MACHINE",
-                      help="machines to fetch from (default: those with open dispatches)")
+                      help="machines to fetch from (default: every registered machine)")
 
     on = command(commands, "on", "Run a read-only command on another machine", "on")
     on.add_argument("machine")
@@ -613,7 +613,8 @@ def _check_result(result):
     if not messages:
         return f"No new messages for {result['self']}."
     header = f"{len(messages)} new message(s) for {result['self']}."
-    return "\n\n".join([header, *(_message_text(message) for message in messages)])
+    scope = [result["scope"]] if result.get("scope") else []
+    return "\n\n".join([header, *(_message_text(message) for message in messages), *scope])
 
 
 def _inbox_result(result):

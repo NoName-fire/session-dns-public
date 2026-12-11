@@ -46,6 +46,13 @@ def _saw_end(waited):
                                            for m in waited["members"])
 
 
+def _scope(foreign):
+    """Where the mail check lists comes from, and where a reply goes: facts, not instructions."""
+    return ("Mail here is from sessions registered in this machine's registry"
+            + (" or on machines registered with session-dns machine add" if foreign else "")
+            + ". session-dns reply writes to the same registry; it does not leave these machines.")
+
+
 def _blocked(seen):
     """Whether an observation shows the target waiting at an approval or a question."""
     return seen.get("adapter") == "live:blocked" or seen.get("host_state") == "blocked"
@@ -1491,7 +1498,7 @@ class Service:
 
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
                  kind="task", form="auto", reply_to=None, rewake=False, origin=None, origin_host=None,
-                 from_label=None, remote_dispatch_id=None, **_):
+                 from_label=None, remote_dispatch_id=None, header=True, **_):
         _require_text(text, "Message")
         if kind not in _KINDS:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
@@ -1571,7 +1578,11 @@ class Service:
                 label = self._label(caller) if caller else "terminal"
             if form == "inline":
                 payload = text
-                if kind != "task":
+                if kind == "task" and caller and header:
+                    # Whom to answer and how, as other mail has. A spawn's first prompt has its own preamble.
+                    payload = (f"[session-dns] task {dispatch_id} from {label}. Answer: {_reply_command(dispatch_id)}. "
+                               f"When finished: session-dns report --done '<summary>'.\n\n{text}")
+                elif kind != "task":
                     answer = f" Answer with `{_reply_command(dispatch_id)}`." if caller else ""
                     payload = f"[session-dns] {kind} from {label} (message {dispatch_id}).{answer}\n\n{text}"
             elif kind == "note":
@@ -1666,7 +1677,7 @@ class Service:
         """Return the caller's unread wake mail, oldest first, and mark it read unless peeking."""
         caller = self._require_caller("check")
         if self.store.version < 3:
-            return {"self": str(caller), "messages": []}
+            return {"self": str(caller), "messages": [], "scope": _scope(False)}
         mark = not peek and not self.readonly
         with (self.store.write() if mark else self.store.snapshot()):
             db = self.store.db
@@ -1678,7 +1689,7 @@ class Service:
             label = self._label(caller)
         if mark:
             self._annotate(caller)
-        return {"self": label, "messages": messages}
+        return {"self": label, "messages": messages, "scope": _scope(any(_col(row, "from_host") for row in rows))}
 
     def inbox(self, sent=False, all=False, limit=20):
         """List the caller's mail without marking it. Read wake mail is hidden unless all is set."""
@@ -1746,26 +1757,46 @@ class Service:
         return saved
 
     def report(self, summary, failed=False, handoff=None, to=None):
-        """Record a final checkin and tell the spawner (or --to) that the caller is done or failed."""
+        """Record a final checkin and tell whoever gave the caller its work that it is done or failed: --to, else
+        the sender of the newest task or question addressed to the caller since its spawn, else its spawner."""
         _require_text(summary, "Summary")
         caller = self._require_caller("report")
+        task = None
         with self.store.write() as db:
             member = self.store.member_by_native(caller.harness, caller.native_id)
             if member:
                 self._record_note(member, ("Failed: " if failed else "Done: ") + summary, handoff)
             target = to
             if target is None:
+                # Every task to a spawned session is newer than its spawn, except the spawn's own first prompt.
+                for row in db.execute(
+                        "SELECT * FROM dispatches WHERE host=? AND target_harness=? AND target_native_id=? "
+                        "AND kind IN ('task','question') AND idempotency_key NOT LIKE 'spawn-%' ORDER BY rowid DESC",
+                        (self.config.host, caller.harness, caller.native_id)):
+                    if self._sender(row) is not None:
+                        task = row
+                        break
                 parent = None
                 if member and member.get("spawned_by"):
                     parent = db.execute("SELECT harness,native_id FROM members WHERE id=? AND host=?",
                                         (member["spawned_by"], self.config.host)).fetchone()
-                if parent is None:
-                    raise Error("no_parent", "No spawner is recorded for this session. Pass --to REF.")
-                # The spawner's session receives the report even after it left its room.
-                target = f"{parent['harness']}:{parent['native_id']}"
+                if task is None and parent is None:
+                    raise Error("no_parent", "No spawner is recorded for this session and no task or question to it "
+                                "names a sender. Run session-dns inbox to see who wrote, or pass --to REF.")
+                if task is None:
+                    # The spawner's session receives the report even after it left its room.
+                    target = f"{parent['harness']}:{parent['native_id']}"
             card = self.store.member_by_native(caller.harness, caller.native_id)
         body = summary + (f"\n\nHandoff: {handoff}" if handoff else "")
-        dispatch = self._send(target, body, None, True, None, kind="failed" if failed else "done")
+        kind = "failed" if failed else "done"
+        if task is not None and _col(task, "from_host"):
+            dispatch = self._send_away(("foreign", task["from_host"], self._sender(task)), body, None, kind=kind,
+                                       reply_to=task["dispatch_id"], remote_reply_to=task["remote_dispatch_id"])
+        elif task is not None:
+            dispatch = self._send(str(self._sender(task)), body, None, True, None, kind=kind,
+                                  reply_to=task["dispatch_id"])
+        else:
+            dispatch = self._send(target, body, None, True, None, kind=kind)
         self._annotate(caller)
         return {"member": card, "dispatch": dispatch}
 
@@ -2297,9 +2328,9 @@ class Service:
         with self.store.snapshot():
             names = list(machines or [])
             if not names:
-                names = [row["target_machine"] for row in self.store.db.execute(
-                    "SELECT DISTINCT target_machine FROM dispatches WHERE host=? AND form='remote' "
-                    "AND closed_at IS NULL ORDER BY target_machine", (self.config.host,))] \
+                # Every registered machine: mail for a session here may wait there without an open dispatch.
+                names = [row["name"] for row in self.store.db.execute(
+                    "SELECT name FROM machines WHERE host=? ORDER BY name", (self.config.host,))] \
                     if self.store.version >= 4 else []
             selected = [self._machine(name) for name in names]
         results = []
