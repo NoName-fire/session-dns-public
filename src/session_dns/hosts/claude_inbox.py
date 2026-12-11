@@ -4,6 +4,11 @@ Claude Code exports the socket path to the session's processes as CLAUDE_CODE_ME
 line written to it reaches the session: a busy session reads it between tool calls, an idle one starts a
 turn. Nothing is sent back. The interface is undocumented, so every failure counts as "cannot locate" and
 the next host tries. Only the socket path is recorded; no other variable of that family is read.
+
+The host is opt-in. Claude Code holds a message from an unidentified sender for its user's approval unless
+the receiving session's own settings accept messages from other sessions, so a successful write may deliver
+nothing to the model while it interrupts the person at that terminal. session-dns never changes that
+setting and does not claim a permission mode for the sender.
 """
 
 import json
@@ -28,6 +33,7 @@ class ClaudeInboxHost(Host):
     REQUIRED = ("socket",)
     # Only a Claude Code caller's socket is recorded.
     HARNESSES = ("claude",)
+    OPT_IN = True
 
     def __init__(self, config=None):
         super().__init__(config)
@@ -67,4 +73,5 @@ class ClaudeInboxHost(Host):
                     "reason": f"The Claude Code inbox {reason}."}
         finally:
             client.close()
-        return {"status": "queued"}
+        # queued means written to the socket: Claude Code sends no receipt.
+        return {"status": "queued", "receipt": "none"}

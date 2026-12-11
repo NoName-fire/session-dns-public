@@ -380,7 +380,7 @@ class MailboxTests(unittest.TestCase):
             self.assertEqual([host.name for host in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="fake"))],
                              ["fake"])
             self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s", hosts="")), [])
-            self.assertEqual([host.name for host in hosts.enabled(Config("db", "h", "v", "b", "s"))], ["claude-inbox"])
+            self.assertEqual([host.name for host in hosts.enabled(Config("db", "h", "v", "b", "s"))], [])
             with self.assertRaises(Error) as ctx:
                 hosts.enabled(Config("db", "h", "v", "b", "s", hosts="fake, missing"))
         self.assertEqual(ctx.exception.code, "unknown_host")

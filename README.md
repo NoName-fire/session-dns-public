@@ -67,11 +67,11 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 ## 前端宿主：Claude Code 收件箱、Herdr 与 Orca
 
-有些会话没有原生队列，但显示在终端前端里，或有自己的收件通道。session-dns 内置三个宿主，按以下顺序尝试，可用时默认启用：
+有些会话没有原生队列，但显示在终端前端里，或有自己的收件通道。session-dns 内置三个宿主，按以下顺序尝试。Herdr 和 Orca 在找到可执行文件时默认启用，Claude Code 收件箱默认关闭：
 
-- **Claude Code 收件箱**（`claude-inbox`）：Claude Code 给每个会话一个接收其他会话消息的 Unix socket，并以 `CLAUDE_CODE_MESSAGING_SOCKET` 告诉会话自己的进程。Claude Code 会话运行带身份的命令时，session-dns 只记录这个 socket 路径，不读取、不保存同族的令牌等其他变量。提示以一行 JSON 写入该 socket：忙碌的会话在工具调用之间读到，空闲的会话开始新回合。这是 Claude Code 未公开的接口，任何失败都视为找不到会话并交给下一个宿主；连接被拒或 socket 已不存在时同时删除记录。会话设置要求审批来自其他会话的消息时，提示会先展示给它的用户。`SESSION_DNS_HOSTS=herdr,orca`（或空值）可停用它。
+- **Claude Code 收件箱**（`claude-inbox`，需在 `SESSION_DNS_HOSTS` 中写明才启用，例如 `SESSION_DNS_HOSTS=claude-inbox,herdr,orca`）：Claude Code 给每个会话一个接收其他会话消息的 Unix socket，并以 `CLAUDE_CODE_MESSAGING_SOCKET` 告诉会话自己的进程。默认关闭的原因：Claude Code 会把来源未声明权限模式的消息扣下等它的用户批准，除非接收会话自己的设置接受来自其他会话的消息（`crossSessionInbound`）；这由用户在 Claude Code 里决定，session-dns 从不修改这项设置，也不为发送方声明权限模式。此时写入成功，模型却什么也没收到，而批准对话框会打断那个终端前的人。启用该宿主且接收会话的设置接受这类消息时，空闲会话开始新回合，忙碌会话在工具调用之间读到提示。启用后，Claude Code 会话运行带身份的命令时只记录这个 socket 路径，不读取、不保存同族的令牌等其他变量；未启用时什么都不记录。提示以一行 JSON 写入该 socket，Claude Code 不返回回执，因此状态 `queued` 只表示已写入 socket（回执带 `"receipt": "none"`）。这是 Claude Code 未公开的接口，任何失败都视为找不到会话并交给下一个宿主；连接被拒或 socket 已不存在时同时删除记录。
 
-- **Herdr**（`herdr`，或 `SESSION_DNS_HERDR` 指定的路径）：在所有运行中的 Herdr 会话里按 agent 会话 ID 找到对应窗格。agent 空闲时用 `herdr agent prompt` 键入一行提示；agent 正在工作、状态未知或停在确认对话框时不键入。每次命令后还会给窗格写上 `dns`、`unread`、`parent` 元数据。
+- **Herdr**（`herdr`，或 `SESSION_DNS_HERDR` 指定的路径）：在所有运行中的 Herdr 会话里按 agent 会话 ID 找到对应窗格。agent 空闲时用 `herdr agent prompt` 键入一行提示；agent 正在工作、状态未知或停在确认对话框时不键入。每次命令后还会给窗格写上 `dns`、`unread`（如 `2 new`）、`parent` 元数据。
 - **Orca**（`orca`，或 `SESSION_DNS_ORCA`）：Orca CLI 无法按会话 ID 查找终端，只能使用会话自己记录的 `ORCA_TERMINAL_HANDLE`。先等终端空闲最多 3 秒，再发送提示并等待提交；Orca 只确认收到输入时结果为 `unknown`，session-dns 不会自行重发。
 
 提示只在 agent 空闲时键入终端。所有能定位目标的宿主都回答忙时，信件保持 `stored`，并为该目标启动一个后台唤醒进程：每隔几秒重试，送达一次提示后退出；目标已没有待提示的未读信件或等满 6 小时也会退出。同一目标只有一个唤醒进程，日志在注册库同目录的 `watch/` 下。
@@ -80,7 +80,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
 
-`SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为 `claude-inbox` 和已安装的前端，空值停用，逗号分隔的名称按顺序选择。
+`SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为已安装的 `herdr`、`orca`，空值停用，逗号分隔的名称按顺序选择，`claude-inbox` 只在这里写明时使用。
 
 `tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --last N` 打开某个节点的历史。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
 
@@ -124,11 +124,11 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用 `claude-inbox` 和已安装的前端；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用已安装的 `herdr`、`orca`，`claude-inbox` 须写明才启用；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
 Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 
-Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能排队接收全文，也不能由 `spawn` 创建；信件提示经 Claude Code 收件箱或前端宿主送达。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
+Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_CODE_SESSION_ID`。它可以登记进房、签到和被查阅，不能排队接收全文，也不能由 `spawn` 创建；信件提示经前端宿主送达，或在启用后经 Claude Code 收件箱送达。历史由 `session-dns` 在进程内离线读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的主对话，只返回用户与助手的可见文本，每次调用重新解析目录和文件，不写入缓存。检查范围时应尽量传具体路径。并发语义和中断恢复见 [架构说明](docs/architecture.md)。
 
 首次写入会把 v1、v2 或 v3 注册库原地升级到 v4，保留房间、成员和旧回执。v3 给投递账本增加信箱字段，给成员增加派生关系，并新增记录前端位置的 `locations` 表；v4 增加外来发件人、发往其他机器的投递、发件箱字段和 `machines` 表。新版本可以直接只读查询 v1 到 v3，此时缺少的字段按默认值读取，v1 和 v2 的未读数为 0、`check` 为空。旧版 CLI 不支持更新的 schema，回退工具版本前需考虑这点。
 

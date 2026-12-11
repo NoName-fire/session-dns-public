@@ -174,7 +174,7 @@ class HerdrTests(HostCase):
         host.annotate(NATIVE, {"dns": "room/lead", "unread": 2, "parent": None})
         self.assertEqual(self.calls("herdr")[-1], ["--session", "main", "pane", "report-metadata", "w1:p2",
                                                    "--source", "session-dns", "--token", "dns=room/lead",
-                                                   "--token", "unread=2", "--clear-token", "parent"])
+                                                   "--token", "unread=2 new", "--clear-token", "parent"])
         host.annotate(NATIVE, {"dns": "room/lead", "unread": 0, "parent": "room/boss"})
         self.assertEqual(self.calls("herdr")[-1][-4:], ["--clear-token", "unread", "--token", "parent=room/boss"])
         host.annotate(Native("claude", "absent"), {"dns": "x"})
@@ -335,6 +335,14 @@ class ClaudeInboxTests(HostCase):
         codex.group_list()
         codex.join("room/codex")
         self.assertEqual(codex.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 1)
+        codex.close()
+        # By default the host is off, and a Claude Code session records nothing about its socket.
+        del os.environ["CODEX_THREAD_ID"]
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "0b5c6f2e-1d3a-4e8f-9a7b-2c4d6e8f0a1b"
+        default = Service(dataclasses.replace(self.config, hosts=None, herdr=None, orca=None))
+        self.addCleanup(default.close)
+        default.join("room/other")
+        self.assertEqual(default.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 1)
 
     def test_locate_needs_a_claude_session_and_a_live_socket(self):
         host = ClaudeInboxHost(self.config)
@@ -350,8 +358,8 @@ class ClaudeInboxTests(HostCase):
         inbox = Inbox(self.socket)
         self.addCleanup(inbox.close)
         sent = self.lead.send("claude", "review the diff")
-        self.assertEqual((sent["form"], sent["delivery_status"], sent["notice"]["route"]),
-                         ("wake", "queued", "host:claude-inbox"))
+        self.assertEqual((sent["form"], sent["delivery_status"], sent["notice"]["route"], sent["notice"]["receipt"]),
+                         ("wake", "queued", "host:claude-inbox", "none"))
         self.assertNotIn(self.sockets, json.dumps(sent))
         notice = "[session-dns] 1 new message(s) from room/lead. Run `session-dns check` to read and handle them."
         line, = inbox.wait(1)
@@ -386,8 +394,11 @@ class ClaudeInboxTests(HostCase):
 
 class DefaultHostTests(HostCase):
     def test_default_hosts_are_the_front_ends_that_are_installed(self):
-        self.assertEqual([h.name for h in hosts.enabled(self.config)], ["claude-inbox", "herdr", "orca"])
+        self.assertEqual([h.name for h in hosts.enabled(self.config)], ["herdr", "orca"])
         self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", orca="/bin/orca"))],
+                         ["orca"])
+        # The Claude Code inbox is used only when named.
+        self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="claude-inbox,orca"))],
                          ["claude-inbox", "orca"])
         self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s", hosts="", herdr="/bin/herdr")), [])
         self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="orca"))], ["orca"])

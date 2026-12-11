@@ -19,6 +19,8 @@ class Host:
     REQUIRED = ()
     # Harnesses whose sessions this front-end can show; empty means any.
     HARNESSES = ()
+    # An opt-in host is used, and its location recorded, only when SESSION_DNS_HOSTS names it.
+    OPT_IN = False
 
     def __init__(self, config=None):
         self.config = config
@@ -82,7 +84,7 @@ from .orca import OrcaHost  # noqa: E402
 # Host classes by name. Each is constructed with the Config.
 HOSTS = {ClaudeInboxHost.name: ClaudeInboxHost, HerdrHost.name: HerdrHost, OrcaHost.name: OrcaHost}
 # Hosts used when SESSION_DNS_HOSTS is unset, in order, each only when it is available here.
-DEFAULT = (ClaudeInboxHost.name, HerdrHost.name, OrcaHost.name)
+DEFAULT = (HerdrHost.name, OrcaHost.name)
 
 
 def enabled(config):
@@ -97,11 +99,16 @@ def enabled(config):
     return [HOSTS[name](config) for name in names]
 
 
-def locations(env, harness=None):
-    """Location records found in the environment of a session of harness, by front-end name."""
+def locations(env, harness=None, selected=()):
+    """Location records found in the environment of a session of harness, by front-end name.
+
+    selected names the enabled hosts; an opt-in host's location is recorded only when it is among them.
+    """
     found = {}
     for name, host in HOSTS.items():
         if getattr(host, "HARNESSES", ()) and harness not in host.HARNESSES:
+            continue
+        if getattr(host, "OPT_IN", False) and name not in selected:
             continue
         values = {field: env[variable] for field, variable in getattr(host, "ENV", {}).items() if env.get(variable)}
         if any(field in values for field in getattr(host, "REQUIRED", ())):

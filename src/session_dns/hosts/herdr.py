@@ -100,6 +100,9 @@ class HerdrHost(Host):
                 value = tokens.get(name)
                 if value in (None, "", 0):
                     args += ["--clear-token", name]
+                elif name == "unread":
+                    # The sidebar shows the raw value next to the alias.
+                    args += ["--token", f"unread={value} new"]
                 else:
                     args += ["--token", f"{name}={value}"]
             self._herdr(*args, session=where.get("session"))

@@ -912,7 +912,7 @@ class Service:
             return
         try:
             caller = self._caller()
-            found = hosts.locations(os.environ, caller.harness) if caller else {}
+            found = hosts.locations(os.environ, caller.harness, [host.name for host in self.hosts]) if caller else {}
             if not found:
                 return
             db = self._store.db
@@ -1402,6 +1402,9 @@ class Service:
             saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
             if receipt.get("deferred"):
                 saved["notice"].update(deferred=True, busy=receipt.get("busy"))
+            if receipt.get("receipt"):
+                # The host's own word on confirmation, e.g. none when queued only means written.
+                saved["notice"]["receipt"] = receipt["receipt"]
         if failure:
             raise Error(failure.code, failure.message, dispatch=saved) from failure
         return saved
