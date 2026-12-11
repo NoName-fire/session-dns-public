@@ -1,6 +1,7 @@
 import json
 import os
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -108,7 +109,8 @@ class CliTests(unittest.TestCase):
         self.env = os.environ.copy()
         for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
                      "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
-                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"):
+                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
+                     "HERDR_TAB_ID", "HERDR_SESSION", "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID"):
             self.env.pop(name, None)
         self.env.update({
             "HOME": str(self.root),
@@ -123,6 +125,8 @@ class CliTests(unittest.TestCase):
             "SESSION_DNS_SESSION_VIEW": self.executable("fake-view", FAKE_VIEW),
             "SESSION_DNS_CODEX_BRIDGE": self.executable("fake-bridge", FAKE_BRIDGE),
             "SESSION_DNS_TEST_ROOT": str(self.root),
+            # A front-end on the machine running the tests must not take part.
+            "SESSION_DNS_HOSTS": "",
             "PYTHONDONTWRITEBYTECODE": "1",
             **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.root)),
         })
@@ -150,6 +154,16 @@ class CliTests(unittest.TestCase):
     def create_room_and_join(self):
         self.result("group", "create", "room", "--scope", self.scope)
         return self.result("join", "room/lead", "--role", "Coordinator")
+
+    def stop_background(self, log):
+        """End a detached worker that a failed test left running."""
+        for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+            event = json.loads(line)
+            if event.get("event") == "started" and '"finished"' not in log.read_text(encoding="utf-8"):
+                try:
+                    os.kill(event["pid"], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
 
     def read_log(self, name):
         return [json.loads(line) for line in (self.root / name).read_text(encoding="utf-8").splitlines()]
@@ -594,6 +608,76 @@ else:
         self.assertEqual(len((self.root / "bridge-calls.jsonl").read_text().splitlines()), 1)
         self.assertEqual(self.result("send", uri, "text", "--task", "duplicate", expected=2)["error"]["code"],
                          "usage_error")
+
+    def test_deferred_waker_reaches_a_busy_herdr_agent_after_the_cli_exits(self):
+        session = "50000000-0000-4000-8000-000000000006"
+        state = self.root / "herdr-state.json"
+
+        def agents(status):
+            state.write_text(json.dumps([{"pane_id": "w1:p2", "agent": "claude", "agent_status": status,
+                                          "agent_session": {"kind": "id", "value": session}}]), encoding="utf-8")
+
+        agents("working")
+        self.env.update({"SESSION_DNS_HOSTS": "herdr", "HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": "main",
+                         "SESSION_DNS_HERDR": self.executable("fake-herdr", """\
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+with open(root / "herdr-calls.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+argv = sys.argv[3:] if sys.argv[1:2] == ["--session"] else sys.argv[1:]
+if argv[:2] == ["session", "list"]:
+    print(json.dumps({"sessions": [{"name": "main", "running": True}]}))
+elif argv[:2] == ["api", "snapshot"]:
+    agents = json.loads((root / "herdr-state.json").read_text())
+    print(json.dumps({"result": {"snapshot": {"agents": agents}}}))
+else:
+    print("{}")
+""")})
+        self.create_room_and_join()
+        self.result("join", "room/claude", f"claude:{session}")
+        receipt = self.result("send", "claude", "--task", "review the diff")
+        log = Path(receipt["notice"]["waker"]["log"])
+        self.addCleanup(self.stop_background, log)
+        self.assertEqual((receipt["form"], receipt["delivery_status"], receipt["notice"]["deferred"]),
+                         ("wake", "stored", True))
+        self.assertEqual(log.parent, self.registry.parent / "watch")
+        # A second busy send finds the waker running instead of starting another.
+        again = self.result("send", "claude", "--task", "and the tests")
+        self.assertEqual(again["notice"]["waker"]["status"], "running")
+        self.assertIn("target busy, notice deferred", self.cli("send", "claude", "ok?", "--kind", "question").stdout)
+        self.assertIn("quiet note, no notice", self.cli("send", "claude", "fyi", "--kind", "note").stdout)
+        agents("idle")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and '"finished"' not in log.read_text(encoding="utf-8"):
+            time.sleep(0.2)
+        self.assertIn('"status": "notified"', log.read_text(encoding="utf-8"))
+        prompts = [argv for argv in self.read_log("herdr-calls.jsonl") if "prompt" in argv]
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0][:6], ["--session", "main", "agent", "prompt", "w1:p2",
+                                          "[session-dns] 4 new message(s) from room/lead. "
+                                          "Run `session-dns check` to read and handle them."])
+        self.assertEqual([(d["kind"], d["wake_count"]) for d in self.result("dispatches")["dispatches"]],
+                         [("note", 0), ("question", 1), ("task", 1), ("task", 1)])
+
+        # The caller's own pane was recorded and shows in the tree, with the history hint.
+        text = self.cli("tree").stdout
+        self.assertIn("room/lead | codex:10000000-0000-0000-0000-000000000000 | Coordinator | shown herdr w1:p1",
+                      text)
+        self.assertTrue(text.rstrip().endswith("History of a node: session-dns read <ref> --last N"))
+        self.assertEqual(self.result("tree", "--watch", "0", expected=2)["error"]["code"], "usage_error")
+        watcher = subprocess.Popen([sys.executable, str(WORKSPACE / "bin/session-dns"), "tree", "--watch", "0.2"],
+                                   cwd=self.scope, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   encoding="utf-8")
+        self.addCleanup(watcher.kill)
+        frames = [watcher.stdout.readline() for _ in range(40)]
+        watcher.send_signal(signal.SIGINT)
+        out, err = watcher.communicate(timeout=10)
+        self.assertEqual((watcher.returncode, err), (0, ""))
+        output = "".join(frames) + out
+        self.assertGreaterEqual(output.count("session-dns tree, every 0.2s"), 2)
+        self.assertNotIn("\x1b[", output)
+        self.assertIn("room/claude | claude:", output)
 
     def test_detached_supervisor_tells_the_sender_after_the_cli_exits(self):
         self.create_room_and_join()

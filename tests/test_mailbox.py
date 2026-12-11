@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -14,6 +15,8 @@ from session_dns.models import Error, Native
 from session_dns.service import Service
 
 CLAUDE = "claude:02345678-1234-1234-1234-123456789abc"
+LOCATION_VARIABLES = ("HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
+                      "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID")
 NOTICE = ("[session-dns] {count} new message(s) from {sender}. "
           "Run `session-dns check` to read and handle them.")
 
@@ -21,20 +24,25 @@ NOTICE = ("[session-dns] {count} new message(s) from {sender}. "
 class FakeHost(hosts.Host):
     name = "fake"
 
-    def __init__(self, located=(), status="queued"):
+    def __init__(self, located=(), status="queued", name="fake"):
+        self.name = name
         self.located = set(located)
-        self.status = status
+        # One status per wake; the last one repeats.
+        self.statuses = [status] if isinstance(status, str) else list(status)
         self.woken = []
         self.annotations = []
+        self.recorded = []
 
-    def locate(self, native):
-        return {"pane": "1"} if str(native) in self.located else None
+    def locate(self, native, recorded=None):
+        self.recorded.append(recorded)
+        return {"pane_id": "1"} if str(native) in self.located else None
 
-    def wake(self, native, text):
+    def wake(self, native, text, where):
         self.woken.append((str(native), text))
-        return {"status": self.status}
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return {"status": status, "pane_id": where["pane_id"]}
 
-    def annotate(self, native, tokens):
+    def annotate(self, native, tokens, recorded=None):
         self.annotations.append((str(native), tokens))
 
 
@@ -43,7 +51,8 @@ class MailboxTests(unittest.TestCase):
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"):
+        for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+                     *LOCATION_VARIABLES):
             os.environ.pop(name, None)
         parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
         parent.mkdir(exist_ok=True)
@@ -76,6 +85,11 @@ class MailboxTests(unittest.TestCase):
         self.addCleanup(service.close)
         return service
 
+    def anonymous(self, **options):
+        service = Service(self.config, **options)
+        self.addCleanup(service.close)
+        return service
+
     def error(self, code, method, *args, **kwargs):
         with self.assertRaises(Error) as ctx:
             method(*args, **kwargs)
@@ -97,11 +111,11 @@ class MailboxTests(unittest.TestCase):
         received, = self.worker.inbox()["messages"]
         self.assertEqual((received["id"], received["from"], received["form"]), (receipt["dispatch_id"], "a/lead", "inline"))
         # Other kinds carry a header so an inline recipient can answer.
-        note = self.lead.send("worker", "fyi", kind="note")
+        question = self.lead.send("worker", "which branch?", kind="question")
         text = self.bridge.send.call_args.args[1]
-        self.assertTrue(text.startswith(f"[session-dns] note from a/lead (message {note['dispatch_id']})."))
-        self.assertTrue(text.endswith("\n\nfyi"))
-        self.assertEqual(note["body"], "fyi")
+        self.assertTrue(text.startswith(f"[session-dns] question from a/lead (message {question['dispatch_id']})."))
+        self.assertTrue(text.endswith("\n\nwhich branch?"))
+        self.assertEqual(question["body"], "which branch?")
         self.error("invalid_kind", self.lead.send, "worker", "x", kind="settled")
 
     def test_auto_selects_wake_for_long_bodies_and_unread_mail_then_coalesces(self):
@@ -323,6 +337,7 @@ class MailboxTests(unittest.TestCase):
 
     def test_hosts_wake_unreachable_sessions_and_receive_annotations(self):
         self.lead.hosts = [FakeHost(located={CLAUDE})]
+        # --form auto reaches a queue-less session through a host.
         receipt = self.lead.send("claude", "task for a host-shown session")
         self.assertEqual((receipt["form"], receipt["delivery_status"]), ("wake", "queued"))
         self.assertEqual(receipt["notice"]["route"], "host:fake")
@@ -332,10 +347,16 @@ class MailboxTests(unittest.TestCase):
         # Adapter queues come first, so the host never sees a codex session.
         self.lead.send("worker", "x" * 5000)
         self.assertEqual(len(self.lead.hosts[0].woken), 1)
-        # A busy host leaves the mail stored without a delivered notice.
+        # A busy host leaves the mail stored and starts a deferred waker.
         self.lead.hosts = [FakeHost(located={CLAUDE}, status="busy")]
-        self.assertEqual(self.lead.send("claude", "later")["delivery_status"], "stored")
-        self.assertEqual(self.lead.send("claude", "again")["notice"]["coalesced"], False)
+        with patch.object(Service, "_start_waker", return_value={"status": "started"}) as waker:
+            later = self.lead.send("claude", "later")
+            self.assertEqual(later["delivery_status"], "stored")
+            self.assertEqual(later["notice"]["deferred"], True)
+            self.assertEqual(later["notice"]["waker"], {"status": "started"})
+            self.assertEqual(self.lead.send("claude", "again")["notice"]["coalesced"], False)
+        self.assertEqual(waker.call_count, 2)
+        waker.assert_called_with(Native("claude", CLAUDE.split(":", 1)[1]))
         failing = FakeHost(located={CLAUDE}, status="failed")
         self.lead.hosts = [failing]
         details = self.error("wake_failed", self.lead.send, "claude", "fails")
@@ -360,7 +381,7 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaises(Error) as ctx:
                 hosts.enabled(Config("db", "h", "v", "b", "s", hosts="fake, missing"))
         self.assertEqual(ctx.exception.code, "unknown_host")
-        self.assertEqual(hosts.Host().wake(Native("codex", "x"), "text")["status"], "failed")
+        self.assertEqual(hosts.Host().wake(Native("codex", "x"), "text", {})["status"], "failed")
 
     def test_whoami_and_status_report_unread_mail(self):
         self.lead.send("worker", "one", form="wake")
@@ -371,6 +392,104 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.lead.status("worker")["members"][0]["unread"], 2)
         self.worker.check()
         self.assertEqual(self.lead.status("@a")["members"][-1]["unread"], 0)
+
+    def test_notes_are_quiet_and_wait_for_check(self):
+        self.lead.hosts = [FakeHost(located={CLAUDE})]
+        note = self.lead.send("worker", "build is green", kind="note")
+        self.bridge.send.assert_not_called()
+        self.assertEqual((note["form"], note["delivery_status"], note["wake_count"]), ("wake", "stored", 0))
+        self.assertEqual(note["notice"], {"route": None, "text": None, "coalesced": False, "quiet": True})
+        self.lead.send("claude", "status only", kind="note", form="wake")
+        self.assertEqual(self.lead.hosts[0].woken, [])
+        self.error("invalid_form", self.lead.send, "worker", "x", kind="note", form="inline")
+        self.assertEqual(self.worker.whoami()["self"]["unread"], 1)
+        # A question still notifies, and its notice counts the waiting note.
+        question = self.lead.send("worker", "ready?", kind="question", form="wake")
+        self.assertEqual(question["wake_count"], 1)
+        self.bridge.send.assert_called_once_with("worker", NOTICE.format(count=2, sender="a/lead"), routing_fd=ANY)
+        self.assertEqual([m["kind"] for m in self.worker.check()["messages"]], ["note", "question"])
+        self.assertEqual(self.row(note["dispatch_id"])["wake_count"], 0)
+
+    def test_deferred_waker_delivers_one_notice_when_the_target_is_free(self):
+        host = FakeHost(located={CLAUDE}, status=["busy", "busy", "queued"])
+        self.lead.hosts = [host]
+        with patch.object(Service, "_start_waker") as waker:
+            first = self.lead.send("claude", "first")
+            note = self.lead.send("claude", "fyi", kind="note")
+            second = self.lead.send("claude", "second")
+        self.assertEqual(waker.call_count, 2)
+        result = self.lead.wake_later(CLAUDE, timeout=5, interval=0.01)
+        self.assertEqual((result["status"], result["route"], result["attempts"]), ("notified", "host:fake", 1))
+        self.assertEqual(result["dispatches"], [first["dispatch_id"], second["dispatch_id"]])
+        self.assertEqual(host.woken[-1], (CLAUDE, NOTICE.format(count=3, sender="a/lead")))
+        for dispatch in (first, second):
+            row = self.row(dispatch["dispatch_id"])
+            self.assertEqual((row["delivery_status"], row["wake_count"]), ("queued", 1))
+            self.assertIsNotNone(row["woken_at"])
+        self.assertEqual((self.row(note["dispatch_id"])["delivery_status"],
+                          self.row(note["dispatch_id"])["wake_count"]), ("stored", 0))
+        self.assertFalse(Path(self.lead._wake_lock_path(Native("claude", CLAUDE.split(":", 1)[1]))).exists())
+        # Mail announced once is not announced again; read mail ends the waker as well.
+        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "nothing_waiting")
+        self.assertEqual(len(host.woken), 3)
+
+        host.statuses = ["busy"]
+        with patch.object(Service, "_start_waker"):
+            self.lead.send("claude", "third")
+        self.assertEqual(self.lead.wake_later(CLAUDE, timeout=0.05, interval=0.01)["status"], "timed_out")
+        # One waker per target.
+        import fcntl
+        lock = os.open(self.lead._wake_lock_path(Native("claude", CLAUDE.split(":", 1)[1])), os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "duplicate")
+        self.assertEqual(self.lead._start_waker(Native("claude", CLAUDE.split(":", 1)[1]))["status"], "running")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        host.statuses = ["unknown"]
+        result = self.lead.wake_later(CLAUDE, interval=0.01)
+        self.assertEqual((result["status"], result["error"]["code"]), ("unknown", "wake_unconfirmed"))
+        self.open(CLAUDE).check()
+        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "nothing_waiting")
+        self.lead.hosts = []
+        with patch.object(Service, "_start_waker"):
+            self.lead.send("claude", "fourth", form="wake")
+        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "unroutable")
+        self.lead.hosts = [host]
+        os.rename(self.config.db, self.path / "moved")
+        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "registry_gone")
+
+    def test_front_end_locations_are_recorded_and_shown(self):
+        os.environ.update({"CODEX_THREAD_ID": "worker", "HERDR_PANE_ID": "w1:p2", "HERDR_WORKSPACE_ID": "w1",
+                           "HERDR_TAB_ID": "w1:t1", "HERDR_SESSION": "work",
+                           "ORCA_TERMINAL_HANDLE": "term_1", "ORCA_PANE_KEY": "tab:1"})
+        self.assertEqual(self.anonymous().whoami()["self"]["alias"], "worker")
+        rows = {row["frontend"]: row for row in self.lead.store.db.execute("SELECT * FROM locations")}
+        self.assertEqual(set(rows), {"herdr", "orca"})
+        self.assertEqual(rows["herdr"]["harness"], "codex")
+        self.assertEqual(json.loads(rows["herdr"]["data"]),
+                         {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t1", "session": "work"})
+        self.assertEqual(json.loads(rows["orca"]["data"]), {"terminal_handle": "term_1", "pane_key": "tab:1"})
+        worker = next(node for node in self.lead.tree()["roots"] if node["ref"] == "a/worker")
+        self.assertEqual(worker["shown"], "herdr w1:p2, orca term_1")
+        # Hosts receive the record. A read-only command or an explicit --self records nothing.
+        host = FakeHost(name="herdr")
+        self.lead.hosts = [host]
+        self.lead.send("claude", "x", form="wake")
+        self.lead._route(MagicMock(supports_send=False), Native("codex", "worker"))
+        self.assertEqual(host.recorded[-1]["pane_id"], "w1:p2")
+        os.environ["HERDR_PANE_ID"] = "w2:p1"
+        self.anonymous(readonly=True).whoami()
+        self.anonymous(self_ref="codex:worker").whoami()
+        self.assertEqual(json.loads(self.lead.store.db.execute(
+            "SELECT data FROM locations WHERE frontend='herdr'").fetchone()[0])["pane_id"], "w1:p2")
+        self.anonymous().whoami()
+        self.assertEqual(json.loads(self.lead.store.db.execute(
+            "SELECT data FROM locations WHERE frontend='herdr'").fetchone()[0])["pane_id"], "w2:p1")
+        # Without a caller identity nothing is recorded.
+        del os.environ["CODEX_THREAD_ID"]
+        os.environ["HERDR_PANE_ID"] = "w3:p1"
+        self.anonymous().group_list()
+        self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 2)
 
 
 if __name__ == "__main__":

@@ -1,39 +1,90 @@
 """Hosts show sessions to people, for example in a terminal multiplexer or a desktop app.
 
 A host can find where a session is shown, wake it with a one-line notice, and annotate its display.
-No real host is registered yet; tests register a fake one.
+Each front-end injects its own identifiers into the terminals it runs; session-dns records them as the
+session's location and hands that record to the host.
 """
+
+import json
+import subprocess
 
 from ..models import Error
 
 
 class Host:
     name = ""
+    # Location fields read from the session's own environment: field -> variable.
+    ENV = {}
+    # A location is recorded only when one of these fields is present.
+    REQUIRED = ()
 
-    def locate(self, native):
-        """Return a dict describing where the session is shown, or None."""
+    def __init__(self, config=None):
+        self.config = config
+
+    @classmethod
+    def available(cls, config):
+        """Whether the default host list includes this host."""
+        return False
+
+    def locate(self, native, recorded=None):
+        """Return a dict describing where the session is shown, or None. recorded is its location record."""
         return None
 
-    def wake(self, native, text):
-        """Show one line to the session. Return {"status": "queued"|"failed"|"unknown"|"busy", ...}."""
+    def wake(self, native, text, where):
+        """Type one line into the session that locate found at where.
+
+        Return {"status": "queued"|"failed"|"unknown"|"busy", ...}. busy means nothing was typed.
+        """
         return {"status": "failed", "reason": f"{self.name or 'This host'} cannot wake sessions."}
 
-    def annotate(self, native, tokens):
+    def annotate(self, native, tokens, recorded=None):
         """Best effort display metadata (dns, unread, parent). Never raises."""
 
 
+def run_json(argv, timeout):
+    """Run a front-end CLI. Returns (exit status or None on timeout, parsed stdout, parsed stderr)."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                              timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return None, None, None
+
+    def parse(text):
+        try:
+            return json.loads(text) if text and text.strip() else None
+        except ValueError:
+            return None
+
+    return done.returncode, parse(done.stdout), parse(done.stderr)
+
+
+def error_code(*documents):
+    """The error code of a CLI's JSON error document, if any."""
+    for document in documents:
+        if isinstance(document, dict):
+            error = document.get("error")
+            if isinstance(error, dict) and isinstance(error.get("code"), str):
+                return error["code"]
+            if isinstance(document.get("code"), str):
+                return document["code"]
+    return None
+
+
+# The submodules subclass Host, so they are imported after it is defined.
+from .herdr import HerdrHost  # noqa: E402
+from .orca import OrcaHost  # noqa: E402
+
 # Host classes by name. Each is constructed with the Config.
-HOSTS = {}
-# Hosts used when SESSION_DNS_HOSTS is unset.
-DEFAULT = ()
+HOSTS = {HerdrHost.name: HerdrHost, OrcaHost.name: OrcaHost}
+# Hosts used when SESSION_DNS_HOSTS is unset, each only when its executable is found.
+DEFAULT = (HerdrHost.name, OrcaHost.name)
 
 
 def enabled(config):
     """Return the selected host instances in order."""
     if config.hosts is None:
-        names = list(DEFAULT)
-    else:
-        names = [name.strip() for name in config.hosts.split(",") if name.strip()]
+        return [HOSTS[name](config) for name in DEFAULT if HOSTS[name].available(config)]
+    names = [name.strip() for name in config.hosts.split(",") if name.strip()]
     unknown = [name for name in names if name not in HOSTS]
     if unknown:
         raise Error("unknown_host", f"Unknown host in SESSION_DNS_HOSTS: {', '.join(unknown)}.",
@@ -41,4 +92,14 @@ def enabled(config):
     return [HOSTS[name](config) for name in names]
 
 
-__all__ = ["DEFAULT", "HOSTS", "Host", "enabled"]
+def locations(env):
+    """Location records found in a session's environment, by front-end name."""
+    found = {}
+    for name, host in HOSTS.items():
+        values = {field: env[variable] for field, variable in getattr(host, "ENV", {}).items() if env.get(variable)}
+        if any(field in values for field in getattr(host, "REQUIRED", ())):
+            found[name] = values
+    return found
+
+
+__all__ = ["DEFAULT", "HOSTS", "Host", "enabled", "locations"]

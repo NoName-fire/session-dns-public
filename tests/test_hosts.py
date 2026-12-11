@@ -1,0 +1,264 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns import hosts
+from session_dns.config import Config
+from session_dns.hosts.herdr import HerdrHost
+from session_dns.hosts.orca import OrcaHost
+from session_dns.models import Error, Native
+from session_dns.service import Service
+
+SESSION = "0a1b2c3d-1111-2222-3333-444455556666"
+NATIVE = Native("claude", SESSION)
+
+# Fake front-end CLIs. Each records its argv and answers from a JSON state file beside it.
+FAKE_HERDR = '''
+import json, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+state = json.loads((here / "herdr-state.json").read_text())
+argv = sys.argv[1:]
+with open(here / "herdr-calls.jsonl", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+session = None
+if argv[:1] == ["--session"]:
+    session, argv = argv[1], argv[2:]
+def fail(code):
+    print(json.dumps({"error": {"code": code, "message": code}, "id": "cli"}), file=sys.stderr)
+    sys.exit(1)
+if argv == ["session", "list", "--json"]:
+    print(json.dumps({"sessions": state["sessions"]}))
+elif argv == ["api", "snapshot"]:
+    print(json.dumps({"id": "cli", "result": {"type": "snapshot", "snapshot": {
+        "agents": state["agents"].get(session, []), "panes": []}}}))
+elif argv[:2] == ["agent", "prompt"]:
+    if state.get("prompt_error"):
+        fail(state["prompt_error"])
+    print(json.dumps({"id": "cli", "result": {"type": "agent_prompt"}}))
+elif argv[:2] == ["pane", "report-metadata"]:
+    print(json.dumps({"id": "cli", "result": {"type": "ok"}}))
+else:
+    fail("unknown_command")
+'''
+
+FAKE_ORCA = '''
+import json, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+state = json.loads((here / "orca-state.json").read_text())
+argv = sys.argv[1:]
+with open(here / "orca-calls.jsonl", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+def fail(code):
+    print(json.dumps({"ok": False, "error": {"code": code, "message": code}}))
+    sys.exit(1)
+step = argv[1] if argv[:1] == ["terminal"] else None
+if state.get(step + "_error" if step else "x"):
+    fail(state[step + "_error"])
+if step == "wait":
+    print(json.dumps({"ok": True, "result": {"satisfied": state.get("idle", True)}}))
+elif step == "send":
+    print(json.dumps({"ok": True, "result": {"accepted": True, "requestId": "req-1", "stages": state["stages"],
+                                             "warnings": []}}))
+else:
+    fail("unknown_command")
+'''
+
+
+def agent(pane, status="idle", session=None, kind="claude"):
+    return {"pane_id": pane, "agent": kind, "agent_status": status, "terminal_id": f"term_{pane}",
+            "agent_session": {"agent": kind, "kind": "id", "source": f"herdr:{kind}", "value": session}
+            if session else None}
+
+
+class HostCase(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+                     "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
+                     "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID"):
+            os.environ.pop(name, None)
+        parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
+        parent.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name).resolve()
+        self.herdr = self.executable("herdr", FAKE_HERDR)
+        self.orca = self.executable("orca", FAKE_ORCA)
+        self.config = Config(str(self.path / "db"), "test", "/missing/view", "/missing/bridge", "/missing/sock",
+                             herdr=self.herdr, orca=self.orca)
+
+    def executable(self, name, source):
+        path = self.path / name
+        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        path.chmod(0o700)
+        return str(path)
+
+    def state(self, name, **values):
+        (self.path / f"{name}-state.json").write_text(json.dumps(values), encoding="utf-8")
+
+    def calls(self, name):
+        path = self.path / f"{name}-calls.jsonl"
+        lines = path.read_text().splitlines() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return [json.loads(line) for line in lines]
+
+
+class HerdrTests(HostCase):
+    def sessions(self, agents, prompt_error=None):
+        self.state("herdr", sessions=[{"name": name, "running": True, "default": name == "main"} for name in agents]
+                   + [{"name": "stopped", "running": False}], agents=agents, prompt_error=prompt_error)
+
+    def test_locate_matches_the_agent_session_id_in_every_running_session(self):
+        host = HerdrHost(self.config)
+        self.sessions({"main": [agent("w1:p1", session="other")],
+                       "side": [agent("w2:p3", "working", SESSION.upper())]})
+        self.assertEqual(host.locate(NATIVE), {"host": "herdr", "session": "side", "pane_id": "w2:p3",
+                                               "agent_status": "working"})
+        self.assertEqual(self.calls("herdr"), [["session", "list", "--json"], ["--session", "main", "api", "snapshot"],
+                                               ["--session", "side", "api", "snapshot"]])
+        # A recorded session is searched first.
+        host.locate(NATIVE, {"session": "side", "pane_id": "w9:p9"})
+        self.assertEqual(self.calls("herdr")[1], ["--session", "side", "api", "snapshot"])
+        self.assertIsNone(host.locate(Native("claude", "absent")))
+
+    def test_a_recorded_pane_is_only_a_hint(self):
+        host = HerdrHost(self.config)
+        self.sessions({"main": [agent("w1:p1", session="other"), agent("w1:p2"), agent("w1:p3", kind="codex")]})
+        # Herdr reports no session ID for w1:p2, and its agent kind fits the harness.
+        self.assertEqual(host.locate(NATIVE, {"pane_id": "w1:p2", "session": "main"})["pane_id"], "w1:p2")
+        # A pane that shows another session, an agent of another harness or a missing pane is ignored.
+        for pane in ("w1:p1", "w1:p3", "w1:p9"):
+            self.assertIsNone(host.locate(NATIVE, {"pane_id": pane, "session": "main"}), pane)
+        self.assertIsNone(host.locate(NATIVE, {"pane_id": "w1:p2", "session": "elsewhere"}))
+        # An unusable CLI locates nothing.
+        self.assertIsNone(HerdrHost(Config("db", "h", "v", "b", "s", herdr=str(self.path / "absent"))).locate(NATIVE))
+
+    def test_wake_types_only_into_an_idle_agent_and_maps_herdr_errors(self):
+        host = HerdrHost(self.config)
+        self.sessions({"main": []})
+        where = {"session": "main", "pane_id": "w1:p2", "agent_status": "idle"}
+        self.assertEqual(host.wake(NATIVE, "notice", where), {"session": "main", "pane_id": "w1:p2",
+                                                              "status": "queued"})
+        self.assertEqual(self.calls("herdr"), [["--session", "main", "agent", "prompt", "w1:p2", "notice", "--wait",
+                                                "--until", "working", "--timeout", "8000"]])
+        self.assertEqual(host.wake(NATIVE, "notice", {**where, "agent_status": "done"})["status"], "queued")
+        self.calls("herdr")
+        for state in ("working", "unknown", "blocked", None):
+            self.assertEqual(host.wake(NATIVE, "notice", {**where, "agent_status": state})["status"], "busy")
+        self.assertIn("dialog", host.wake(NATIVE, "notice", {**where, "agent_status": "blocked"})["reason"])
+        self.assertEqual(self.calls("herdr"), [])
+        for code, status in (("agent_blocked", "busy"), ("agent_prompt_stalled", "unknown"), ("timeout", "unknown"),
+                             ("agent_not_ready", "failed")):
+            self.sessions({"main": []}, prompt_error=code)
+            self.assertEqual(host.wake(NATIVE, "notice", where)["status"], status, code)
+
+    def test_annotate_reports_tokens_and_clears_empty_ones(self):
+        host = HerdrHost(self.config)
+        self.sessions({"main": [agent("w1:p2", session=SESSION)]})
+        host.annotate(NATIVE, {"dns": "room/lead", "unread": 2, "parent": None})
+        self.assertEqual(self.calls("herdr")[-1], ["--session", "main", "pane", "report-metadata", "w1:p2",
+                                                   "--source", "session-dns", "--token", "dns=room/lead",
+                                                   "--token", "unread=2", "--clear-token", "parent"])
+        host.annotate(NATIVE, {"dns": "room/lead", "unread": 0, "parent": "room/boss"})
+        self.assertEqual(self.calls("herdr")[-1][-4:], ["--clear-token", "unread", "--token", "parent=room/boss"])
+        host.annotate(Native("claude", "absent"), {"dns": "x"})
+        self.assertNotIn("report-metadata", sum(self.calls("herdr"), []))
+
+    def test_service_routes_a_task_through_herdr_and_defers_while_busy(self):
+        lead = Service(self.config, self_ref="agy:lead")
+        self.addCleanup(lead.close)
+        lead.adapters["agy"] = MagicMock(supports_send=True)
+        lead.group_create("room", [self.path])
+        lead.join("room/lead")
+        lead.join("room/claude", str(NATIVE))
+        self.sessions({"main": [agent("w1:p2", "working", SESSION)]})
+        with patch.object(Service, "_start_waker", return_value={"status": "started"}) as waker:
+            busy = lead.send("claude", "review this")
+        waker.assert_called_once_with(NATIVE)
+        self.assertEqual((busy["form"], busy["delivery_status"], busy["notice"]["deferred"]), ("wake", "stored", True))
+        self.assertEqual(busy["notice"]["busy"], [{"host": "herdr", "reason": "The agent is working."}])
+        self.sessions({"main": [agent("w1:p2", "idle", SESSION)]})
+        self.calls("herdr")
+        result = lead.wake_later(str(NATIVE), timeout=5, interval=0.01)
+        self.assertEqual((result["status"], result["route"]), ("notified", "host:herdr"))
+        prompt = next(argv for argv in self.calls("herdr") if "prompt" in argv)
+        self.assertEqual(prompt[5], "[session-dns] 1 new message(s) from room/lead. "
+                                    "Run `session-dns check` to read and handle them.")
+        self.assertEqual(lead.dispatches()["dispatches"][0]["delivery_status"], "queued")
+        # A session no host can reach keeps the rule: a task needs a route.
+        self.sessions({"main": []})
+        with self.assertRaises(Error) as ctx:
+            lead.send("claude", "unreachable")
+        self.assertEqual(ctx.exception.code, "unsupported_send")
+
+
+class OrcaTests(HostCase):
+    def test_locate_needs_the_recorded_terminal_handle(self):
+        host = OrcaHost(self.config)
+        self.assertIsNone(host.locate(NATIVE))
+        self.assertIsNone(host.locate(NATIVE, {"pane_key": "tab:1"}))
+        self.assertEqual(host.locate(NATIVE, {"terminal_handle": "term_1", "pane_key": "tab:1"}),
+                         {"host": "orca", "terminal": "term_1", "pane_key": "tab:1"})
+        self.assertIsNone(OrcaHost(Config("db", "h", "v", "b", "s")).locate(NATIVE, {"terminal_handle": "term_1"}))
+        self.assertEqual(self.calls("orca"), [])
+
+    def test_wake_waits_for_idle_sends_once_and_maps_receipts(self):
+        host = OrcaHost(self.config)
+        where = {"terminal": "term_1"}
+        self.state("orca", stages=["input_accepted", "turn_started"])
+        self.assertEqual(host.wake(NATIVE, "notice", where),
+                         {"terminal": "term_1", "status": "queued", "request_id": "req-1"})
+        self.assertEqual(self.calls("orca"), [
+            ["terminal", "wait", "--terminal", "term_1", "--for", "tui-idle", "--timeout-ms", "3000", "--json"],
+            ["terminal", "send", "--terminal", "term_1", "--text", "notice", "--enter", "--wait-submit", "10",
+             "--json"]])
+        self.state("orca", stages=["input_accepted"])
+        self.assertEqual(host.wake(NATIVE, "notice", where)["status"], "unknown")
+        self.assertEqual(len(self.calls("orca")), 2)
+        self.state("orca", idle=False, stages=[])
+        self.assertEqual(host.wake(NATIVE, "notice", where)["status"], "busy")
+        self.assertEqual([argv[1] for argv in self.calls("orca")], ["wait"])
+        for step, code, status in (("send", "agent_prompt_blocked", "busy"), ("send", "terminal_handle_stale", "failed"),
+                                   ("send", "terminal_not_writable", "failed"), ("wait", "terminal_handle_stale", "failed"),
+                                   ("wait", "timeout", "busy")):
+            self.state("orca", stages=[], **{f"{step}_error": code})
+            result = host.wake(NATIVE, "notice", where)
+            self.assertEqual(result["status"], status, (step, code))
+            if status == "failed":
+                self.assertEqual(result["code"], code)
+        self.calls("orca")
+        host.annotate(NATIVE, {"dns": "x"})
+        self.assertEqual(self.calls("orca"), [])
+
+
+class DefaultHostTests(HostCase):
+    def test_default_hosts_are_the_front_ends_that_are_installed(self):
+        self.assertEqual([h.name for h in hosts.enabled(self.config)], ["herdr", "orca"])
+        self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", orca="/bin/orca"))], ["orca"])
+        self.assertEqual(hosts.enabled(Config("db", "h", "v", "b", "s", hosts="", herdr="/bin/herdr")), [])
+        self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", hosts="orca"))], ["orca"])
+        with patch.dict(os.environ, {"SESSION_DNS_HERDR": self.herdr, "SESSION_DNS_ORCA": "", "PATH": str(self.path),
+                                     "SESSION_DNS_HOSTS": "herdr,orca"}):
+            config = Config.from_env()
+        self.assertEqual((config.herdr, config.orca, config.hosts), (self.herdr, self.orca, "herdr,orca"))
+
+    def test_locations_come_from_documented_variables(self):
+        self.assertEqual(hosts.locations({"HERDR_PANE_ID": "w1:p1", "HERDR_WORKSPACE_ID": "w1", "OTHER": "x"}),
+                         {"herdr": {"pane_id": "w1:p1", "workspace_id": "w1"}})
+        self.assertEqual(hosts.locations({"HERDR_WORKSPACE_ID": "w1", "ORCA_WORKTREE_ID": "wt"}), {})
+        self.assertEqual(hosts.locations({"ORCA_PANE_KEY": "tab:1"}), {"orca": {"pane_key": "tab:1"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

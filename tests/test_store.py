@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -116,6 +116,8 @@ class StoreTests(unittest.TestCase):
         self.assertLessEqual({"kind", "form", "body", "reply_to", "read_at", "wake_count", "woken_at",
                               "from_harness", "from_native_id"}, columns)
         self.assertIn("spawned_by", {row["name"] for row in store.db.execute("PRAGMA table_info(members)")})
+        self.assertEqual([row["name"] for row in store.db.execute("PRAGMA table_info(locations)")],
+                         ["host", "harness", "native_id", "frontend", "data", "updated_at"])
 
     def test_v2_registry_reads_as_is_and_upgrades_on_first_write(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -149,7 +151,15 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(reader.dispatches()["dispatches"][0]["dispatch_id"], "old")
         with closing(Service(config, self_ref="agy:caller", readonly=True)) as reader:
             self.assertEqual(reader.inbox(sent=True)["messages"][0]["to"], "room/worker")
+        # A front-end location in the environment is not recorded by a read-only command.
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "thread", "HERDR_PANE_ID": "w1:p1"}), \
+                closing(Service(config, readonly=True)) as reader:
+            reader.view = MagicMock()
+            reader.view.info.side_effect = Error("missing", "unavailable")
+            self.assertIsNone(reader.tree()["roots"][1]["shown"])
         self.assertEqual(self.open(readonly=True).db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertIsNone(self.open(readonly=True).db.execute(
+            "SELECT name FROM sqlite_master WHERE name='locations'").fetchone())
 
         with closing(Service(config, self_ref="agy:caller")) as writer:
             bridge = MagicMock(supports_send=True)
@@ -164,6 +174,7 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(writer.store.db.execute("PRAGMA foreign_key_check").fetchall(), [])
             bridge.send.return_value = {"status": "queued"}
             self.assertEqual(writer.send("worker", "new task")["body"], "new task")
+            self.assertEqual(writer.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 0)
 
     def test_readonly_missing_registry_does_not_create_parent(self):
         self.path = self.path.parent / "missing" / self.path.name

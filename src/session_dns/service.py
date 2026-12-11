@@ -1,6 +1,7 @@
 """Host-scoped session directory. Public methods return JSON-serializable records."""
 import dataclasses
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -31,10 +32,15 @@ _KINDS = _SEND_KINDS + ("reply", "done", "failed", "settled")
 _FORMS = ("auto", "inline", "wake")
 _INLINE_LIMIT = 4000
 _SUPERVISE_TIMEOUT = 86400.0
+# A deferred notice waits for a busy target this long, checking every few seconds.
+_WAKE_TIMEOUT = 6 * 3600.0
+_WAKE_INTERVAL = 5.0
 _UNREAD = "host=? AND target_harness=? AND target_native_id=? AND form='wake' AND read_at IS NULL"
 # The detached supervisor imports this package from the same source tree as its parent.
 _SUPERVISOR = ("import sys; sys.path.insert(0, sys.argv[1]); "
                "from session_dns.service import _supervise_main; sys.exit(_supervise_main())")
+_WAKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
+          "from session_dns.service import _wake_main; sys.exit(_wake_main())")
 _USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|$)", re.DOTALL)
 _WRAPPER_BLOCK = re.compile(
     r"<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>.*?(?:</(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>|$)",
@@ -68,6 +74,12 @@ def _clean_snippet(value):
 
 def _target(member):
     return f"{member['harness']}:{member['native_id']}"
+
+
+def _shown(frontend, where):
+    """A front-end name plus the pane or terminal that shows a session."""
+    place = where.get("pane_id") or where.get("terminal") or where.get("terminal_handle")
+    return f"{frontend} {place}" if place else frontend
 
 
 def _page(budget, offset, snapshot):
@@ -142,6 +154,7 @@ class Service:
     def store(self):
         if self._store is None:
             self._store = Store(self.config.db, self.config.host, readonly=self.readonly)
+            self._remember_location()
         return self._store
 
     def close(self):
@@ -782,42 +795,88 @@ class Service:
             raise Error("missing_self", f"{action} needs a caller identity. Run it in a session or pass --self.")
         return caller
 
+    def _recorded(self, native, frontend):
+        """The location a front-end last reported for this session, or None."""
+        if self.store.version < 3:
+            return None
+        row = self.store.db.execute(
+            "SELECT data FROM locations WHERE host=? AND harness=? AND native_id=? AND frontend=?",
+            (self.config.host, native.harness, native.native_id, frontend)).fetchone()
+        return json.loads(row["data"]) if row else None
+
+    def _remember_location(self):
+        """Record where front-ends show the caller, from its own environment. Best effort."""
+        if self.readonly or self.self_ref is not None or self._store.version < 3:
+            # An explicit --self may name another session than the terminal this command runs in.
+            return
+        try:
+            caller = self._caller()
+            found = hosts.locations(os.environ) if caller else {}
+            if not found:
+                return
+            db = self._store.db
+            for frontend, values in found.items():
+                data = json.dumps(values, sort_keys=True)
+                key = (self.config.host, caller.harness, caller.native_id, frontend)
+                row = db.execute("SELECT data FROM locations WHERE host=? AND harness=? AND native_id=? "
+                                 "AND frontend=?", key).fetchone()
+                if row and row["data"] == data:
+                    continue
+                with self._store.write():
+                    db.execute(f"INSERT INTO locations(host,harness,native_id,frontend,data) VALUES(?,?,?,?,?) "
+                               f"ON CONFLICT(host,harness,native_id,frontend) DO UPDATE SET "
+                               f"data=excluded.data,updated_at=({NOW})", (*key, data))
+        except (Error, sqlite3.Error, OSError):
+            pass
+
     def _route(self, adapter, native):
-        """The first route that can show a notice: the native queue, then a host that locates the session."""
+        """Routes that can show a notice: the native queue, else every host that locates the session."""
         if adapter.supports_send:
             return "adapter", None
+        found = []
         for host in self.hosts:
             try:
-                if host.locate(native):
-                    return f"host:{host.name}", host
+                where = host.locate(native, recorded=self._recorded(native, host.name))
             except Exception:  # A host is best effort; an unusable one is skipped.
                 continue
-        return None, None
+            if where:
+                found.append((host, where))
+        return ("host", found) if found else (None, None)
 
     def _hand_off(self, route, adapter, native, text, routing_fd):
-        """Deliver text by route. Returns (delivery_status, receipt, error or None)."""
-        name, host = route
-        if host is None:
+        """Deliver text by route. Returns (delivery_status, receipt, error or None).
+
+        When every host that located the session is busy, nothing is typed and the status is stored with
+        receipt["deferred"] set.
+        """
+        kind, found = route
+        if kind == "adapter":
             try:
                 receipt = adapter.send(native.native_id, text, routing_fd=routing_fd)
             except Error as exc:
                 receipt = exc.details.get("receipt") or {}
                 status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
-                return status, receipt, exc
-            return receipt["status"], receipt, None
-        try:
-            result = host.wake(native, text) or {}
-        except Exception as exc:
-            return "failed", {}, Error("wake_failed", f"{name} could not wake the session: {exc}")
-        status = result.get("status")
-        if status in ("queued", "completed"):
-            return status, result, None
-        if status == "busy":
-            # The notice was not shown. The mail waits for check, and the next message tries again.
-            return "stored", result, None
-        if status == "unknown":
-            return "unknown", result, Error("wake_unconfirmed", f"{name} could not confirm the notice.")
-        return "failed", result, Error("wake_failed", str(result.get("reason") or f"{name} could not wake the session."))
+                return status, {**receipt, "route": "adapter"}, exc
+            return receipt["status"], {**receipt, "route": "adapter"}, None
+        busy = []
+        for host, where in found:
+            name = f"host:{host.name}"
+            try:
+                result = host.wake(native, text, where) or {}
+            except Exception as exc:
+                return "failed", {"route": name}, Error("wake_failed", f"{name} could not wake the session: {exc}")
+            receipt = {**result, "route": name}
+            status = result.get("status")
+            reason = str(result.get("reason") or f"{name} could not wake the session.")
+            if status in ("queued", "completed"):
+                return status, receipt, None
+            if status == "busy":
+                busy.append({"host": host.name, "reason": result.get("reason")})
+                continue
+            if status == "unknown":
+                return "unknown", receipt, Error("wake_unconfirmed", f"{name} could not confirm the notice. {reason}")
+            return "failed", receipt, Error("wake_failed", reason)
+        return "stored", {"route": None, "deferred": True, "busy": busy}, None
 
     def _annotate(self, *natives):
         """Tell enabled hosts the display tokens of these sessions. Best effort."""
@@ -835,11 +894,12 @@ class Service:
                     tokens = {"dns": f"{member['group_name']}/{member['alias']}" if member else None,
                               "unread": self._unread(native.harness, native.native_id),
                               "parent": f"{parent['name']}/{parent['alias']}" if parent else None}
+                    recorded = {host.name: self._recorded(native, host.name) for host in self.hosts}
             except (Error, sqlite3.Error):
                 continue
             for host in self.hosts:
                 try:
-                    host.annotate(native, tokens)
+                    host.annotate(native, tokens, recorded=recorded[host.name])
                 except Exception:
                     pass
 
@@ -881,7 +941,11 @@ class Service:
     def _send(self, ref, text, idempotency_key, cross_group, expected, **options):
         with self.store.routing() as routing_fd:
             saved = self._deliver(ref, text, idempotency_key, cross_group, expected, routing_fd, **options)
-        self._annotate(Native(saved["target_harness"], saved["target_native_id"]))
+        target = Native(saved["target_harness"], saved["target_native_id"])
+        notice = saved.get("notice") or {}
+        if notice.get("deferred"):
+            notice["waker"] = self._start_waker(target)
+        self._annotate(target)
         return saved
 
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
@@ -891,33 +955,40 @@ class Service:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
         if form not in _FORMS:
             raise Error("invalid_form", f"--form must be one of {', '.join(_FORMS)}.")
+        if kind == "note":
+            # A note never notifies or starts a turn. It waits for the next check.
+            if form == "inline":
+                raise Error("invalid_form", "A note is always stored for the next check. Drop --form inline.")
+            form = "wake"
         key = str(uuid.uuid4()) if idempotency_key is None else _require_text(idempotency_key, "Idempotency key")
-        route = (None, None)
+        # Hosts run front-end commands, so they are asked before the write transaction.
+        # The routing lock keeps the binding resolved here until delivery ends.
+        with self.store.snapshot():
+            target = Native(*_target(self.resolve(ref)).split(":", 1))
+        adapter = self.adapters[target.harness]
+        route = (None, None) if kind == "note" or form == "inline" else self._route(adapter, target)
         coalesced = False
         with self.store.write() as db:
             # origin sends on behalf of another session, as the supervisor does for the session that settled.
             caller = origin or self._caller()
             sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
             member = self.resolve(ref)
+            if (member["harness"], member["native_id"]) != (target.harness, target.native_id):
+                raise Error("routing_busy", "The target binding changed during delivery. Retry the send.")
             if expected is not None and member["id"] != expected:
                 raise Error("unregistered_target", "Sending requires an active registration for this target.")
             if member["id"] is not None:
                 self._cross_guard(sender, member["group_id"], cross_group)
-            adapter = self.adapters[member["harness"]]
-            target = Native(member["harness"], member["native_id"])
             unread = self._unread(target.harness, target.native_id)
             if form == "auto":
                 if adapter.supports_send and len(text) <= _INLINE_LIMIT and not unread:
                     form = "inline"
                 else:
                     form = "wake"
-                    route = self._route(adapter, target)
                     # A task needs a session that can be woken now. Other kinds may wait for check.
                     if route[0] is None and kind == "task":
                         raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for "
                                     "routing. Use --form wake to leave the message for session-dns check.")
-            elif form == "wake":
-                route = self._route(adapter, target)
             if form == "inline" and not adapter.supports_send:
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
             target_key = member["id"] if member["id"] is not None else _target(member)
@@ -955,6 +1026,8 @@ class Service:
                 if kind != "task":
                     answer = f" Answer with `{_reply_command(dispatch_id)}`." if caller else ""
                     payload = f"[session-dns] {kind} from {label} (message {dispatch_id}).{answer}\n\n{text}"
+            elif kind == "note":
+                payload = None
             else:
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
                                   (self.config.host, target.harness, target.native_id)).fetchall()
@@ -962,7 +1035,11 @@ class Service:
             if not delivering:
                 saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if not delivering:
-            return {**saved, "notice": {"route": route[0], "text": payload, "coalesced": coalesced}}
+            name = f"host:{route[1][0][0].name}" if route[0] == "host" else route[0]
+            notice = {"route": name, "text": payload, "coalesced": coalesced}
+            if kind == "note":
+                notice["quiet"] = True
+            return {**saved, "notice": notice}
         status, receipt, failure = self._hand_off(("adapter", None) if form == "inline" else route,
                                                   adapter, target, payload, routing_fd)
         with self.store.write() as db:
@@ -975,7 +1052,9 @@ class Service:
                            (dispatch_id,))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if form == "wake":
-            saved["notice"] = {"route": route[0], "text": payload, "coalesced": False}
+            saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
+            if receipt.get("deferred"):
+                saved["notice"].update(deferred=True, busy=receipt.get("busy"))
         if failure:
             raise Error(failure.code, failure.message, dispatch=saved) from failure
         return saved
@@ -994,7 +1073,7 @@ class Service:
                 text = _notice(len(rows), self._senders(rows))
             adapter = self.adapters[target.harness]
             route = self._route(adapter, target)
-            result = {"target": str(target), "unread": len(rows), "route": route[0], "notice": text}
+            result = {"target": str(target), "unread": len(rows), "route": None, "notice": text}
             if route[0] is None:
                 return {**result, "delivery_status": "stored"}
             status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
@@ -1002,8 +1081,10 @@ class Service:
                 with self.store.write() as db:
                     db.executemany(f"UPDATE dispatches SET wake_count=wake_count+1,woken_at=({NOW}) "
                                    "WHERE dispatch_id=?", [(row["dispatch_id"],) for row in rows])
-        result.update(delivery_status=status, queue_id=receipt.get("queue_id"),
+        result.update(route=receipt.get("route"), delivery_status=status, queue_id=receipt.get("queue_id"),
                       client_user_message_id=receipt.get("clientUserMessageId"))
+        if receipt.get("deferred"):
+            result.update(deferred=True, busy=receipt.get("busy"), waker=self._start_waker(target))
         if failure:
             raise Error(failure.code, failure.message, nudge=result) from failure
         self._annotate(target)
@@ -1113,6 +1194,7 @@ class Service:
                 nodes[m["id"]] = {"ref": f"{m['group_name']}/{m['alias']}", "native": _target(m),
                                   "role": m["role"], "status_note": m["status_note"],
                                   "unread": self._unread(m["harness"], m["native_id"]),
+                                  "shown": self._shown(Native(m["harness"], m["native_id"])),
                                   "last_dispatch": last["delivery_status"] if last else None, "children": []}
         roots = []
         for m in members:
@@ -1130,7 +1212,27 @@ class Service:
                     except Error as exc:
                         probe = {"state": "unknown", "reason": exc.message}
                 nodes[m["id"]]["state"] = probe.get("state", "unknown")
+                native = Native(m["harness"], m["native_id"])
+                found = []
+                for host in self.hosts:
+                    try:
+                        where = host.locate(native, recorded=self._recorded(native, host.name))
+                    except Exception:
+                        where = None
+                    if where:
+                        found.append(_shown(host.name, where))
+                if found:
+                    nodes[m["id"]]["shown"] = ", ".join(found)
         return {"roots": roots}
+
+    def _shown(self, native):
+        """Where front-ends last reported showing this session, as text, or None."""
+        if self.store.version < 3:
+            return None
+        rows = self.store.db.execute(
+            "SELECT frontend, data FROM locations WHERE host=? AND harness=? AND native_id=? ORDER BY frontend",
+            (self.config.host, native.harness, native.native_id)).fetchall()
+        return ", ".join(_shown(row["frontend"], json.loads(row["data"])) for row in rows) or None
 
     def supervise(self, dispatch_id, timeout=_SUPERVISE_TIMEOUT, interval=5.0, start_grace=_WAIT_DISPATCH_START_GRACE):
         """Wait until a dispatch's target settles. Tell the sender unless the target already reported."""
@@ -1192,19 +1294,126 @@ class Service:
         job = {"config": dataclasses.asdict(self.config), "self": str(caller) if caller else None,
                "dispatch_id": dispatch_id, "timeout": _SUPERVISE_TIMEOUT}
         record = {"dispatch_id": dispatch_id, "log": str(log_path)}
+        return {**record, **self._detach(_SUPERVISOR, job, log_path, "the supervisor")}
+
+    def _wake_lock_path(self, target):
+        digest = hashlib.sha256(f"{self.config.host}:{target}".encode()).hexdigest()[:16]
+        return f"{self.config.db}.wake-{digest}.lock"
+
+    def _pending_notice(self, target):
+        """Unread mail of target that still waits for its first notice, and all unread wake mail."""
+        rows = self.store.db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
+                                     (self.config.host, target.harness, target.native_id)).fetchall()
+        return [row for row in rows if row["kind"] != "note" and not row["wake_count"]], rows
+
+    def wake_later(self, target, timeout=_WAKE_TIMEOUT, interval=_WAKE_INTERVAL):
+        """Deliver one notice to a busy target once a host can show it.
+
+        Only one waker runs per target. It ends when a notice was delivered, when no unread mail waits for a
+        notice, when the timeout passes, or when a host fails.
+        """
+        target = identity.native(str(target))
+        path = self._wake_lock_path(target)
+        while True:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return {"target": str(target), "status": "duplicate"}
+            try:
+                if os.fstat(fd).st_ino == os.stat(path).st_ino:
+                    break
+            except FileNotFoundError:
+                pass
+            # Another waker removed this file after we opened it. Lock the current one instead.
+            os.close(fd)
         try:
-            watch.mkdir(mode=0o700, parents=True, exist_ok=True)
+            return self._wake_later(target, timeout, interval)
+        finally:
+            os.unlink(path)
+            os.close(fd)
+
+    def _wake_later(self, target, timeout, interval):
+        deadline = time.monotonic() + timeout
+        adapter = self.adapters[target.harness]
+        attempts = 0
+        if not adapter.supports_send and not self.hosts:
+            return {"target": str(target), "status": "unroutable", "attempts": attempts}
+        while True:
+            if not self.store.path.exists():
+                return {"target": str(target), "status": "registry_gone", "attempts": attempts}
+            with self.store.snapshot():
+                waiting, rows = self._pending_notice(target)
+            if not waiting:
+                return {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
+            route = self._route(adapter, target)
+            if route[0] is not None:
+                attempts += 1
+                with self.store.routing() as routing_fd:
+                    with self.store.snapshot():
+                        waiting, rows = self._pending_notice(target)
+                    if not waiting:
+                        return {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
+                    text = _notice(len(rows), self._senders(rows))
+                    status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
+                    if status != "stored":
+                        with self.store.write() as db:
+                            woken = status in ("queued", "completed")
+                            # Recorded as an immediate notice is: on the mail it announces for the first time.
+                            db.executemany(
+                                f"UPDATE dispatches SET delivery_status=?,queue_id=?,client_user_message_id=?,"
+                                f"error=?,wake_count=wake_count+?,woken_at=CASE WHEN ? THEN ({NOW}) "
+                                f"ELSE woken_at END,updated_at=({NOW}) WHERE dispatch_id=?",
+                                [(status, receipt.get("queue_id"), receipt.get("clientUserMessageId"),
+                                  failure.message if failure else None, int(woken), int(woken), row["dispatch_id"])
+                                 for row in waiting])
+                if status != "stored":
+                    self._annotate(target)
+                    result = {"target": str(target), "status": "notified" if not failure else status,
+                              "route": receipt.get("route"), "notice": text, "attempts": attempts,
+                              "dispatches": [row["dispatch_id"] for row in waiting]}
+                    if failure:
+                        result["error"] = {"code": failure.code, "message": failure.message}
+                    return result
+            if time.monotonic() + interval > deadline:
+                return {"target": str(target), "status": "timed_out", "attempts": attempts}
+            time.sleep(interval)
+
+    def _start_waker(self, target):
+        """Start one detached waker for target unless one is running. Logs under watch/."""
+        path = self._wake_lock_path(target)
+        log_path = Path(self.config.db).parent / "watch" / f"wake-{Path(path).name.split('.wake-')[1][:16]}.log"
+        record = {"target": str(target), "log": str(log_path)}
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return {**record, "status": "running"}
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return {**record, "error": f"Could not start the waker: {exc}"}
+        job = {"config": dataclasses.asdict(self.config), "target": str(target)}
+        return {**record, **(self._detach(_WAKER, job, log_path, "the waker") or {"status": "started"})}
+
+    def _detach(self, bootstrap, job, log_path, what):
+        """Run bootstrap in a new session that outlives the CLI. Returns {"error": ...} on failure, else {}."""
+        try:
+            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 # A new session survives the CLI. The routing lock was released before this point,
                 # and close_fds keeps every other descriptor out of the child.
                 runner = subprocess.Popen(
-                    [sys.executable, "-I", "-B", "-c", _SUPERVISOR, str(Path(__file__).resolve().parents[1])],
-                    stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=watch, start_new_session=True,
+                    [sys.executable, "-I", "-B", "-c", bootstrap, str(Path(__file__).resolve().parents[1])],
+                    stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=log_path.parent, start_new_session=True,
                 )
             finally:
                 os.close(log)
-            # The runner reads the job, forks the supervisor and exits.
+            # The runner reads the job, forks the worker and exits.
             try:
                 runner.communicate(json.dumps(job).encode("utf-8"), timeout=10)
             except subprocess.TimeoutExpired:
@@ -1212,8 +1421,8 @@ class Service:
                 runner.wait()
                 raise
         except (OSError, subprocess.SubprocessError) as exc:
-            return {**record, "error": f"Could not start the supervisor: {exc}"}
-        return record
+            return {"error": f"Could not start {what}: {exc}"}
+        return {}
 
     def spawn_cancel(self, ref, token):
         name, alias = identity.qualified(ref)
@@ -1306,15 +1515,37 @@ class Service:
 def _supervise_main():
     """Entry point of the detached supervisor process started by Service._start_supervisor."""
     job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    if os.fork():
-        os._exit(0)
-    devnull = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(devnull, 0)
+    _detached()
     print(json.dumps({"event": "started", "dispatch_id": job["dispatch_id"], "pid": os.getpid()}), flush=True)
     # Wait on a read-only registry, so the supervisor creates no files until it has something to send.
     service = Service(Config(**job["config"]), self_ref=job["self"], readonly=True)
     try:
         result = service.supervise(job["dispatch_id"], timeout=job["timeout"])
+    except Error as exc:
+        result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
+    finally:
+        service.close()
+    print(json.dumps({"event": "finished", **result}, ensure_ascii=False, default=str), flush=True)
+    return 0
+
+
+def _detached():
+    """Common start of a detached worker: fork away from the runner and detach stdin."""
+    if os.fork():
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+
+
+def _wake_main():
+    """Entry point of the detached waker started by Service._start_waker."""
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    _detached()
+    print(json.dumps({"event": "started", "target": job["target"], "pid": os.getpid()}), flush=True)
+    # The waker acts for no session. An explicit self keeps the inherited environment from naming one.
+    service = Service(Config(**job["config"]), self_ref=job["target"])
+    try:
+        result = service.wake_later(job["target"])
     except Error as exc:
         result = {"status": "error", "error": {"code": exc.code, "message": exc.message, **exc.details}}
     finally:

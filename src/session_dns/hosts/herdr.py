@@ -1,0 +1,107 @@
+"""Herdr: a terminal multiplexer that recognizes coding agents in its panes. Uses only the herdr CLI."""
+
+from . import Host, error_code, run_json
+
+_TIMEOUT = 5
+# Herdr's own wait after the text is written, in milliseconds. The process gets a few seconds more.
+_PROMPT_TIMEOUT_MS = 8000
+# Herdr agent kinds of the harnesses session-dns knows. DSH has no Herdr kind.
+_KINDS = {"codex": "codex", "claude": "claude", "agy": "agy", "kimi": "kimi"}
+
+
+class HerdrHost(Host):
+    name = "herdr"
+    # HERDR_SESSION is not in the Herdr skill, but Herdr 0.9.5 sets it to the session name in every pane.
+    ENV = {"pane_id": "HERDR_PANE_ID", "workspace_id": "HERDR_WORKSPACE_ID", "tab_id": "HERDR_TAB_ID",
+           "session": "HERDR_SESSION"}
+    REQUIRED = ("pane_id",)
+
+    @classmethod
+    def available(cls, config):
+        return bool(config.herdr)
+
+    def _herdr(self, *args, session=None, timeout=_TIMEOUT):
+        executable = self.config.herdr if self.config is not None else None
+        if not executable:
+            return 127, None, None
+        prefix = [executable, "--session", session] if session else [executable]
+        try:
+            return run_json([*prefix, *args], timeout)
+        except OSError:
+            return 127, None, None
+
+    def _sessions(self, recorded):
+        status, listing, _ = self._herdr("session", "list", "--json")
+        sessions = (listing or {}).get("sessions") if status == 0 and isinstance(listing, dict) else None
+        names = [item["name"] for item in sessions or []
+                 if isinstance(item, dict) and item.get("running") and isinstance(item.get("name"), str)]
+        hinted = (recorded or {}).get("session")
+        return sorted(names, key=lambda name: name != hinted)
+
+    def _agents(self, session):
+        status, snapshot, _ = self._herdr("api", "snapshot", session=session)
+        try:
+            agents = snapshot["result"]["snapshot"]["agents"] if status == 0 else []
+        except (KeyError, TypeError):
+            return []
+        return [agent for agent in agents if isinstance(agent, dict)] if isinstance(agents, list) else []
+
+    def locate(self, native, recorded=None):
+        recorded = recorded or {}
+        hint = recorded.get("pane_id")
+        target = native.native_id.lower()
+        for session in self._sessions(recorded):
+            found = None
+            for agent in self._agents(session):
+                identity = agent.get("agent_session")
+                identified = isinstance(identity, dict) and identity.get("kind") == "id"
+                if identified and str(identity.get("value", "")).lower() == target:
+                    found = agent
+                    break
+                # A recorded pane counts only while it still hosts an agent of this harness without
+                # another session's ID.
+                if (hint and agent.get("pane_id") == hint and recorded.get("session", session) == session
+                        and not identified and agent.get("agent") == _KINDS.get(native.harness)):
+                    found = agent
+            if found:
+                return {"host": self.name, "session": session, "pane_id": found.get("pane_id"),
+                        "agent_status": found.get("agent_status")}
+        return None
+
+    def wake(self, native, text, where):
+        state = where.get("agent_status")
+        result = {"session": where.get("session"), "pane_id": where.get("pane_id")}
+        if state == "blocked":
+            return {**result, "status": "busy", "reason": "The agent is waiting at an approval or question dialog."}
+        if state not in ("idle", "done"):
+            return {**result, "status": "busy", "reason": f"The agent is {state or 'in an unknown state'}."}
+        status, output, errors = self._herdr(
+            "agent", "prompt", where["pane_id"], text, "--wait", "--until", "working",
+            "--timeout", str(_PROMPT_TIMEOUT_MS), session=where.get("session"), timeout=_PROMPT_TIMEOUT_MS / 1000 + 4)
+        if status == 0:
+            return {**result, "status": "queued"}
+        if status is None:
+            return {**result, "status": "unknown", "reason": "herdr agent prompt did not return in time."}
+        code = error_code(errors, output)
+        if code == "agent_blocked":
+            return {**result, "status": "busy", "reason": "The agent is waiting at an approval or question dialog."}
+        if code in ("agent_prompt_stalled", "timeout"):
+            # The text was written; whether a turn started is not known.
+            return {**result, "status": "unknown", "code": code, "reason": f"herdr reported {code}."}
+        return {**result, "status": "failed", "code": code, "reason": f"herdr agent prompt failed ({code or status})."}
+
+    def annotate(self, native, tokens, recorded=None):
+        try:
+            where = self.locate(native, recorded)
+            if not where or not where.get("pane_id"):
+                return
+            args = ["pane", "report-metadata", where["pane_id"], "--source", "session-dns"]
+            for name in ("dns", "unread", "parent"):
+                value = tokens.get(name)
+                if value in (None, "", 0):
+                    args += ["--clear-token", name]
+                else:
+                    args += ["--token", f"{name}={value}"]
+            self._herdr(*args, session=where.get("session"))
+        except Exception:  # Display metadata is best effort.
+            pass

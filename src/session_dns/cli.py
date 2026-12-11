@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from .config import Config, discovery_timeout
@@ -203,6 +204,8 @@ def _build_parser():
     tree = command(commands, "tree", "Show active members by who spawned them", "tree")
     tree.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="subtree root or group")
     tree.add_argument("--live", action="store_true", help="probe the harness for live state")
+    tree.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS",
+                      help="redraw every SECONDS (default: 3) until interrupted")
 
     wait = command(commands, "wait", "Wait until one or more sessions finish running", "wait")
     wait.add_argument("refs", nargs="+", metavar="REF|@GROUP", help="session or @group references to wait on")
@@ -238,6 +241,8 @@ def _prepare_arguments(parser, args):
             parser.error("--timeout must be a positive finite number")
         if not math.isfinite(args.interval) or args.interval <= 0:
             parser.error("--interval must be a positive finite number")
+    if args.operation == "tree" and args.watch is not None and (not math.isfinite(args.watch) or args.watch <= 0):
+        parser.error("--watch must be a positive finite number of seconds")
     if args.operation == "spawn" and args.wait and args.prompt is None and args.task_file is None:
         parser.error("spawn --wait requires --prompt or --task-file")
 
@@ -512,6 +517,11 @@ def _receipt(result):
     notice = result.get("notice") or {}
     if notice.get("coalesced"):
         parts.append("notice already delivered")
+    elif notice.get("quiet"):
+        parts.append("quiet note, no notice")
+    elif notice.get("deferred"):
+        waker = notice.get("waker") or {}
+        parts.append("target busy, notice deferred" + (f" (log {waker['log']})" if waker.get("log") else ""))
     elif result.get("form") == "wake":
         parts.append(f"notice via {notice.get('route')}" if notice.get("route") else "no notice route")
     for key in ("queue_id", "turn_id", "client_user_message_id", "idempotency_key", "error"):
@@ -565,6 +575,8 @@ def _inbox_result(result):
 
 def _nudge_result(result):
     route = f"via {result['route']}" if result.get("route") else "no notice route"
+    if result.get("deferred"):
+        route = "target busy, notice deferred"
     return f"{result['target']} | {result['delivery_status']} | {route} | unread {result['unread']}"
 
 
@@ -581,6 +593,8 @@ def _tree_result(result):
         parts = [node["ref"], node["native"], node.get("role"), node.get("status_note")]
         if node.get("unread"):
             parts.append(f"unread {node['unread']}")
+        if node.get("shown"):
+            parts.append(f"shown {node['shown']}")
         if node.get("last_dispatch"):
             parts.append(f"last {node['last_dispatch']}")
         if node.get("state"):
@@ -591,7 +605,43 @@ def _tree_result(result):
 
     for root in result["roots"]:
         walk(root, 0)
-    return "\n".join(lines) or "No active members"
+    if not lines:
+        return "No active members"
+    lines.append("History of a node: session-dns read <ref> --last N")
+    return "\n".join(lines)
+
+
+def _watch_tree(config, self_ref, arguments, interval, json_output):
+    """Redraw the tree until interrupted. Each frame reads a fresh snapshot of the registry."""
+    from .service import Service
+
+    clear = sys.stdout.isatty() and not json_output
+    try:
+        while True:
+            try:
+                service = Service(config, self_ref=self_ref, readonly=True)
+                try:
+                    result = service.tree(**arguments)
+                finally:
+                    service.close()
+                body = _json(result) if json_output else _tree_result(result)
+            except Error as error:
+                body = _json({"error": {"code": error.code, "message": error.message}}) if json_output else \
+                    f"error: {error.code}: {error.message}"
+            except (OSError, sqlite3.Error) as error:
+                body = _json({"error": {"code": "registry_error", "message": str(error)}}) if json_output else \
+                    f"error: registry_error: {error}"
+            if json_output:
+                print(body, flush=True)
+            else:
+                stamp = datetime.now().strftime("%H:%M:%S")
+                # Clear and redraw in place on a terminal. Piped output gets one frame after another.
+                frame = f"session-dns tree, every {interval:g}s, updated {stamp}. Ctrl-C stops.\n\n{body}"
+                sys.stdout.write(("\x1b[H\x1b[2J" + frame + "\n") if clear else (frame + "\n\n"))
+                sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
 
 
 def _wait_result(result):
@@ -699,6 +749,14 @@ def main(argv=None):
     self_ref = arguments.pop("self_ref", None)
     for key in ("command", "group_command", "json"):
         arguments.pop(key, None)
+    watch = arguments.pop("watch", None)
+    if watch is not None:
+        try:
+            config = Config.from_env(db=db, host=host)
+        except Error as error:
+            _print_error(error.code, error.message, error.details, json_output)
+            return 1
+        return _watch_tree(config, self_ref, arguments, watch, json_output)
 
     try:
         config = Config.from_env(db=db, host=host)

@@ -132,7 +132,20 @@ _V3_COLUMNS = (
 )
 _V3_INDEX = ("CREATE INDEX IF NOT EXISTS dispatches_mailbox "
              "ON dispatches (host, target_harness, target_native_id, form, read_at)")
-_V3 = tuple(f"ALTER TABLE {table} ADD COLUMN {column} {kind}" for table, column, kind in _V3_COLUMNS) + (_V3_INDEX,)
+# Where a front-end (Herdr, Orca) shows a session, as its own environment reported it.
+_V3_LOCATIONS = f"""
+    CREATE TABLE IF NOT EXISTS locations (
+        host TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        frontend TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT ({NOW}),
+        PRIMARY KEY (host, harness, native_id, frontend)
+    )
+"""
+_V3 = (tuple(f"ALTER TABLE {table} ADD COLUMN {column} {kind}" for table, column, kind in _V3_COLUMNS)
+       + (_V3_INDEX, _V3_LOCATIONS))
 SCHEMA = _V2 + _V3
 
 ACTIVE_MEMBER = """
@@ -299,6 +312,7 @@ class Store:
                     if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
                 db.execute(_V3_INDEX)
+                db.execute(_V3_LOCATIONS)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
