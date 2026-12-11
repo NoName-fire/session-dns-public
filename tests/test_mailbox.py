@@ -309,7 +309,7 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual((message["kind"], message["from"]), ("settled", "a/worker"))
         # A second supervisor for the same dispatch does not repeat the message.
         self.bridge.probe.side_effect = None
-        self.bridge.probe.return_value = {"state": "offline"}
+        self.bridge.probe.return_value = {"state": "live:idle"}
         repeat = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
         self.assertEqual((repeat["status"], repeat["settled"]["dispatch_id"]), ("duplicate", settled["dispatch_id"]))
 
@@ -340,6 +340,22 @@ class MailboxTests(unittest.TestCase):
         anonymous.adapters["codex"] = self.bridge
         fifth = anonymous.send("codex:worker", "anonymous")
         self.assertEqual(self.lead.supervise(fifth["dispatch_id"])["status"], "no_sender")
+
+    def test_offline_ends_a_turn_only_after_the_target_was_seen_live(self):
+        self.lead.view = MagicMock()
+        self.lead.view.info.return_value = {"path": None, "last_time": None}
+        # A terminal UI can host a thread its app server reports as not loaded: offline from the start proves nothing.
+        dispatch = self.lead.send("worker", "work")
+        self.bridge.probe.side_effect = None
+        self.bridge.probe.return_value = {"state": "offline", "reason": "not loaded"}
+        result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "offline_unobserved"))
+        # Seen running, then offline: the turn ended, as before.
+        states = iter([{"state": "live:running"}, {"state": "offline"}])
+        self.bridge.probe.side_effect = lambda _: next(states)
+        result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["state"]), ("settled", "offline"))
+        self.assertEqual(result["settled"]["body"], f"a/worker stopped (offline) after message {dispatch['dispatch_id']}.")
 
     def test_hosts_wake_unreachable_sessions_and_receive_annotations(self):
         self.lead.hosts = [FakeHost(located={CLAUDE})]

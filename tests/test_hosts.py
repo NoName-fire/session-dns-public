@@ -375,6 +375,17 @@ class FrontEndSupervisorTests(HostCase):
         self.assertEqual((result["state"], self.settled()[-1]["body"]),
                          ("timeout", f"room/claude is still running (timeout) after message {third}."))
 
+    def test_a_front_end_decides_while_the_harness_reports_offline(self):
+        dispatch = self.dispatch()
+        supervisor = self.supervisor(["working", "idle", "idle"])
+        supervisor.adapters["claude"] = MagicMock(supports_probe=True)
+        supervisor.adapters["claude"].probe.return_value = {"state": "offline", "reason": "not loaded"}
+        result = supervisor.supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["state"], result["observed"], self.clock[0]),
+                         ("settled", "idle", "herdr", 10.0))
+        self.assertEqual(self.settled()[-1]["body"],
+                         f"room/claude stopped (idle, observed in herdr) after message {dispatch}.")
+
     def test_a_session_no_front_end_shows_stays_unobserved(self):
         dispatch = self.dispatch()
         result = self.supervisor([None]).supervise(dispatch, interval=5)

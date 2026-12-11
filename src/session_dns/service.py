@@ -37,6 +37,60 @@ _SUPERVISE_TIMEOUT = 86400.0
 # been seen working, only once this many seconds passed since delivery (a turn too short to catch).
 _HOST_IDLE_POLLS = 2
 _HOST_IDLE_GRACE = 20.0
+_LIVE = ("live:running", "live:idle", "live:loaded")
+
+
+def _backoff(elapsed, interval):
+    """Seconds between pulls for a remote dispatch whose target cannot be observed, by its age."""
+    return interval if elapsed < 300 else 60.0 if elapsed < 3600 else 300.0
+
+
+class _Watch:
+    """What one watcher has seen of one target, and whether that target's turn has ended.
+
+    An observation is {"adapter": the harness's state or None, "host": a front-end name or None,
+    "host_state": what that front-end shows}. The harness decides while it reports a live state. offline only
+    proves an end if this watch saw the target live before: a terminal UI may host a thread its app server
+    does not load. Otherwise the front-end decides; with neither, the target is unobservable.
+    """
+
+    def __init__(self, started, grace, rounds):
+        self.started, self.grace, self.rounds = started, grace, rounds
+        self.live = self.working = self.blocked = False
+        self.idle = self.settled = 0
+
+    def see(self, seen, now):
+        """Return ("idle"|"loaded"|"offline"|"gone", host or None) for an end, "unobservable", or None."""
+        adapter, host, state = seen.get("adapter"), seen.get("host"), seen.get("host_state")
+        if adapter in _LIVE:
+            self.live = True
+        if adapter == "live:running" or state == "working":
+            self.working, self.idle, self.settled = True, 0, 0
+            return None
+        if adapter in ("live:idle", "live:loaded"):
+            self.idle = 0
+            if self.working or now - self.started >= self.grace:
+                self.settled += 1
+                if self.settled >= self.rounds:
+                    return adapter.removeprefix("live:"), None
+            return None
+        if state == "gone":
+            return "gone", host
+        if state == "blocked":
+            self.idle = self.settled = 0
+            return None
+        if state == "idle":
+            self.settled = 0
+            self.idle += 1
+            if self.idle >= _HOST_IDLE_POLLS and (self.working or now - self.started >= _HOST_IDLE_GRACE):
+                return "idle", host
+            return None
+        self.idle = 0
+        if adapter == "offline" and self.live:
+            self.settled += 1
+            return ("offline", None) if self.settled >= self.rounds else None
+        self.settled = 0
+        return "unobservable"
 # A deferred notice waits for a busy target this long, checking every few seconds.
 _WAKE_TIMEOUT = 6 * 3600.0
 _WAKE_INTERVAL = 5.0
@@ -225,8 +279,8 @@ class Service:
         self.remember = True
         # A detached helper never creates or upgrades the registry; see _helper.
         self.helper = False
-        # The clock of the supervisor's front-end polls; tests replace both.
-        self.clock, self.sleep = time.monotonic, time.sleep
+        # The clock of the supervisor's and the follower's polls, and the follower's back-off; tests replace them.
+        self.clock, self.sleep, self.backoff = time.monotonic, time.sleep, _backoff
 
     @property
     def store(self):
@@ -1623,25 +1677,17 @@ class Service:
         result = {"dispatch_id": dispatch_id, "target": str(target)}
         if sender is None:
             return {**result, "status": "no_sender"}
-        adapter = self.adapters.get(target.harness)
-        shown = None
-        if adapter is not None and not getattr(adapter, "supports_probe", False) and self.hosts:
-            # The harness cannot report its state, but a front-end may show the session.
-            shown = self._observe(target, timeout, interval)
-        if shown:
-            state, shown = shown
-            card = {}
+        try:
+            state, shown = self._observe(target, timeout, interval, start_grace)
+        except Error as exc:
+            # A state that could not be observed is not reported as a stop.
+            return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
+        card = {}
+        if not shown:
+            with self.store.snapshot():
+                member = self._wait_targets([str(target)])[0]
+            card = self._enrich(member, False, self._reader())
         else:
-            try:
-                waited = self.wait([str(target)], timeout=timeout, interval=interval, start_grace=start_grace)
-            except Error as exc:
-                if exc.code not in ("wait_probe_failed", "unsupported_wait"):
-                    raise
-                # A state that could not be observed is not reported as a stop.
-                return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
-            card = waited["members"][0]
-            state = "timeout" if waited["timed_out"] else str(card.get("state", "unknown")).removeprefix("live:")
-        if shown:
             result["observed"] = shown.name
         writer = self
         if self.readonly:
@@ -1649,6 +1695,7 @@ class Service:
             writer.adapters, writer.view, writer.hosts = self.adapters, self.view, self.hosts
             writer.helper = self.helper
         try:
+            # Read after the ending observation: a reply is often the last thing a turn does.
             with writer.store.snapshot():
                 # The target reported, or answered this very message.
                 reported = writer.store.db.execute(
@@ -1684,50 +1731,66 @@ class Service:
             if writer is not self:
                 writer.close()
 
-    def _observe(self, target, timeout, interval):
-        """Follow a target through the front-end hosts until its turn ends.
+    def _observation(self, target, recorded):
+        """What the harness and, unless it reports a live state, the front-ends show of target now."""
+        seen = {"adapter": None, "host": None, "host_state": None}
+        adapter = self.adapters.get(target.harness)
+        if adapter is not None and getattr(adapter, "supports_probe", False):
+            try:
+                probe = adapter.probe(target.native_id)
+            except Error as exc:
+                probe = {"state": "unknown", "reason": exc.message}
+            seen["adapter"], seen["reason"] = probe.get("state", "unknown"), probe.get("reason")
+        if seen["adapter"] not in _LIVE:
+            for host in self.hosts:
+                try:
+                    state = host.state(target, recorded.get(host.name))
+                except Exception:  # A host is best effort.
+                    state = None
+                if state:
+                    seen.update(host=host.name, host_state=state, window=host.WINDOW)
+                    break
+        return seen
 
-        Returns (state, host) with state idle, gone or timeout, or None when no host shows the target.
-        Idle on _HOST_IDLE_POLLS polls in a row ends the turn once the target was seen working, or once
-        _HOST_IDLE_GRACE seconds passed. blocked (a dialog) is not an end.
-        """
+    def _observe(self, target, timeout, interval, start_grace):
+        """Follow a target until its turn ends. Returns (state, host or None) with state idle, loaded, offline,
+        gone or timeout. Raises an Error when the target cannot be observed."""
         started = self.clock()
         deadline = started + timeout
-        seen = working = blocked = False
-        idle = 0
-        host = None
+        watch = _Watch(started, start_grace, 1)
+        unknown = 0
+        shown = False
         while True:
             # Every poll reads the registry, so a helper stops at once when it was rolled back.
             with self.store.snapshot():
                 recorded = {h.name: self._recorded(target, h.name) for h in self.hosts}
-            state = None
-            for candidate in self.hosts:
-                try:
-                    state = candidate.state(target, recorded.get(candidate.name))
-                except Exception:  # A host is best effort.
-                    state = None
-                if state:
-                    host = candidate
-                    break
-            if state is None and not seen:
-                return None
-            seen = True
-            if state == "gone":
-                return "gone", host
-            if state == "working":
-                working, idle = True, 0
-            elif state == "blocked":
-                idle = 0
-                if not blocked:
-                    blocked = True
-                    self._log({"event": "blocked", "target": str(target), "host": host.name})
-            elif state == "idle":
-                idle += 1
-                if idle >= _HOST_IDLE_POLLS and (working or self.clock() - started >= _HOST_IDLE_GRACE):
-                    return "idle", host
-            if self.clock() + interval > deadline:
+            seen = self._observation(target, recorded)
+            now = self.clock()
+            verdict = watch.see(seen, now)
+            host = next((h for h in self.hosts if h.name == seen["host"]), None)
+            shown = shown or host is not None or seen["adapter"] not in (None, "unknown")
+            if isinstance(verdict, tuple):
+                return verdict[0], host if verdict[1] else None
+            if seen["host_state"] == "blocked" and not watch.blocked:
+                watch.blocked = True
+                self._log({"event": "blocked", "target": str(target), "host": seen["host"]})
+            if verdict == "unobservable":
+                if seen["adapter"] is None and not shown:
+                    raise Error("unsupported_wait", f"{target.harness} does not support live state probing, and "
+                                                    "no front-end shows the session.")
+                if seen["adapter"] == "unknown":
+                    unknown += 1
+                    if unknown >= _WAIT_MAX_UNKNOWN_STREAK:
+                        raise Error("wait_probe_failed", f"Live probe for {target} returned unknown {unknown} "
+                                                         f"consecutive times: {seen.get('reason') or 'unknown error'}")
+                elif seen["adapter"] == "offline" and now - started >= start_grace:
+                    raise Error("offline_unobserved", f"{target.harness} reports {target} offline, it was not seen "
+                                                      "live, and no front-end shows it.")
+            else:
+                unknown = 0
+            if now >= deadline:
                 return "timeout", host
-            self.sleep(interval)
+            self.sleep(min(interval, max(0.0, deadline - now)))
 
     def _log(self, event):
         """One line in a detached helper's log; nothing in other processes."""
@@ -1924,18 +1987,19 @@ class Service:
         """Mail stored here for sessions on another host, which that host fetches. ack marks rows fetched;
         probe adds the live state of local sessions so one call can serve the fetching side's supervisor."""
         _require_text(for_host, "Host")
-        states = {}
+        states, observed = {}, {}
         for ref in probe or []:
             native = identity.native(ref)
-            adapter = self.adapters.get(native.harness)
-            state = "unknown"
-            if adapter is not None and adapter.supports_probe:
-                try:
-                    state = adapter.probe(native.native_id).get("state", "unknown")
-                except Error:
-                    pass
-            states[str(native)] = state
-        result = {"host": self.config.host, "messages": [], "states": states, "acked": 0}
+            with self.store.snapshot():
+                recorded = {h.name: self._recorded(native, h.name) for h in self.hosts}
+            seen = self._observation(native, recorded)
+            seen.pop("reason", None)
+            observed[str(native)] = {**seen, "on": self.config.host}
+            # states keeps the older answer: one state word, the front-end's mapped onto the harness's words.
+            states[str(native)] = {"working": "live:running", "blocked": "live:running", "idle": "live:idle",
+                                   "gone": "offline"}.get(seen["host_state"], seen["adapter"] or "unknown")
+        # The probe runs before the outbox is read, so a reply written before a stop is in this answer.
+        result = {"host": self.config.host, "messages": [], "states": states, "observed": observed, "acked": 0}
         if self.store.version < 4:
             return result
         with (self.store.write() if ack else self.store.snapshot()) as db:
@@ -1991,7 +2055,7 @@ class Service:
                            (document["host"], self.config.host, machine["name"]))
             machine = {**machine, "remote_host": document["host"]}
         result = {"machine": machine["name"], "imported": [], "duplicates": 0, "ack": [], "errors": [],
-                  "states": document.get("states") or {}}
+                  "states": document.get("states") or {}, "observed": document.get("observed") or {}}
         for message in document.get("messages") or []:
             try:
                 saved = self._import(machine, remote_host, message)
@@ -2057,7 +2121,7 @@ class Service:
             (self.config.host, machine)).fetchall()
 
     def _follow(self, machine, timeout, interval, max_failures):
-        failures, rounds, pending, seen = 0, 0, [], set()
+        failures, rounds, pending, watches = 0, 0, [], {}
         ended = []
         while True:
             with self.store.snapshot():
@@ -2081,30 +2145,76 @@ class Service:
                         ended.append(self._settle_remote(row, open_row, "unreachable", exc.message, failures))
                     return {"machine": machine, "status": "unreachable", "rounds": rounds, "ended": ended,
                             "error": {"code": exc.code, "message": exc.message}}
-                time.sleep(interval)
+                self.sleep(interval)
                 continue
             failures, pending = 0, pulled["ack"]
             with self.store.snapshot():
                 rows = self._open_remote(machine)
+            now = self.clock()
+            waits = []
             for open_row in rows:
-                state = pulled["states"].get(f"{open_row['target_harness']}:{open_row['target_native_id']}", "unknown")
-                if open_row["age"] > timeout:
-                    ended.append(self._settle_remote(row, open_row, "timeout"))
-                elif state in _SETTLED_WAIT_STATES:
-                    # Two rounds in a row, so a task still waiting to start is not taken for a stop.
-                    if open_row["dispatch_id"] in seen:
-                        ended.append(self._settle_remote(row, open_row, state.removeprefix("live:")))
-                    seen.add(open_row["dispatch_id"])
+                if self._answered(open_row):
+                    ended.append(self._close_remote(open_row, "answered"))
+                    continue
+                ref = f"{open_row['target_harness']}:{open_row['target_native_id']}"
+                # An older build answers with states only.
+                seen = pulled["observed"].get(ref) or {"adapter": pulled["states"].get(ref, "unknown")}
+                watch = watches.setdefault(open_row["dispatch_id"], _Watch(now - open_row["age"], 0.0, 2))
+                verdict = watch.see(seen, now)
+                if now - watch.started > timeout:
+                    verdict = ("unobserved", None) if verdict == "unobservable" else ("timeout", None)
+                if not isinstance(verdict, tuple):
+                    waits.append(self.backoff(now - watch.started, interval) if verdict == "unobservable"
+                                 else interval)
+                    continue
+                state = verdict[0]
+                # A reply is often the last thing a turn does: fetch once more before telling the sender.
+                try:
+                    again = self._pull(row, ack=pending)
+                except Error:
+                    waits.append(interval)
+                    continue
+                pending = again["ack"]
+                if self._answered(open_row):
+                    ended.append(self._close_remote(open_row, "answered"))
+                elif state == "unobserved":
+                    self._log({"event": "unobserved", "dispatch_id": open_row["dispatch_id"], "target": ref})
+                    ended.append(self._close_remote(open_row, "unobserved"))
                 else:
-                    seen.discard(open_row["dispatch_id"])
-            time.sleep(interval)
+                    ended.append(self._settle_remote(row, open_row, state, where=seen if verdict[1] else None))
+            if waits:
+                # Every dispatch still followed waits; with none left the next round returns.
+                self.sleep(min(waits))
 
-    def _settle_remote(self, machine, row, state, reason=None, attempts=None):
-        """Tell the sender of a remote dispatch that its target stopped, timed out or cannot be reached."""
+    def _answered(self, row):
+        """Whether the target of a dispatch has reported to its sender since, or answered it."""
+        with self.store.snapshot():
+            return self.store.db.execute(
+                "SELECT 1 FROM dispatches WHERE host=? AND (kind IN ('done','failed') "
+                "OR (reply_to=? AND kind!='settled')) AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
+                "AND from_harness=? AND from_native_id=? AND target_harness=? AND target_native_id=?",
+                (self.config.host, row["dispatch_id"], row["dispatch_id"], row["target_harness"],
+                 row["target_native_id"], row["from_harness"], row["from_native_id"])).fetchone() is not None
+
+    def _close_remote(self, row, state):
+        """End following a remote dispatch without telling its sender."""
+        with self.store.write() as db:
+            db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE dispatch_id=?", (row["dispatch_id"],))
+        return {"dispatch_id": row["dispatch_id"], "state": state, "settled": None}
+
+    def _settle_remote(self, machine, row, state, reason=None, attempts=None, where=None):
+        """Tell the sender of a remote dispatch that its target stopped, timed out or cannot be reached.
+        where is the observation when a front-end on that machine showed the end."""
         label = f"{machine['name']}:{row['target_ref']}"
         if state == "unreachable":
             body = f"{machine['name']} could not be reached {attempts} times in a row while following message " \
                    f"{row['dispatch_id']} to {label}. Last error: {reason}"
+        elif where and state == "gone":
+            body = f"{label} is gone: its {where['host']} {where.get('window') or 'window'} on {machine['name']} " \
+                   f"closed after message {row['dispatch_id']}."
+        elif where:
+            body = f"{label} stopped ({state}, observed in {where['host']} on {machine['name']}) after message " \
+                   f"{row['dispatch_id']}."
         else:
             action = "is still running" if state == "timeout" else "stopped"
             body = f"{label} {action} ({state}) after message {row['dispatch_id']}."

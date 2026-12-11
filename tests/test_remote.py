@@ -18,7 +18,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from session_dns import remote
 from session_dns.config import Config
 from session_dns.models import Error
-from session_dns.service import Service, _helper
+from session_dns.service import Service, _backoff, _helper
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_hosts import FAKE_HERDR, agent  # noqa: E402
 
 CLI = [sys.executable, str(ROOT / "bin/session-dns")]
 IDENTITY = ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
@@ -410,6 +413,110 @@ class FollowTests(RemoteCase):
         self.assertEqual([event["event"] for event in events], ["started", "registry_changed"])
         self.assertEqual(events[-1]["version"], 2)
         self.assertEqual(self.registry(), (2, before))
+
+    def herdr_on_beta(self):
+        self.beta_env.update(SESSION_DNS_HOSTS="herdr", SESSION_DNS_HERDR=self.executable("herdr", FAKE_HERDR))
+        self.machines({})
+
+    def shows(self, status):
+        """What the other machine's Herdr shows of the worker: an agent status, or no pane."""
+        agents = [agent("w1:p1", status, "session-worker", kind="codex")] if status else []
+        (self.path / "herdr-state.json").write_text(json.dumps({"sessions": [{"name": "main", "running": True}],
+                                                                "agents": {"main": agents}}))
+
+    def dsh(self, state):
+        (self.path / "dsh-state").write_text(state)
+
+    def clocked(self, on_sleep=None):
+        """Run the follower on a clock that moves only when it sleeps."""
+        clock, sleeps = [0.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+            if on_sleep:
+                on_sleep(len(sleeps))
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), sleep
+        return sleeps
+
+    def settled_rows(self):
+        return self.lead.store.db.execute("SELECT * FROM dispatches WHERE kind='settled'").fetchall()
+
+    def test_a_front_end_there_decides_while_the_harness_reports_offline(self):
+        self.herdr_on_beta()
+        self.dsh("offline")
+        self.shows("working")
+        sent = self.send("long task")
+        seen = self.beta("outbox", "--for-host", "alpha-host", "--probe", "dsh:session-worker")
+        self.assertEqual(seen["observed"]["dsh:session-worker"], {"adapter": "offline", "host": "herdr",
+                                                                  "host_state": "working", "window": "pane",
+                                                                  "on": "beta-host"})
+        self.assertEqual(seen["states"]["dsh:session-worker"], "live:running")
+        self.clocked(lambda n: self.shows("idle"))
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual([e["state"] for e in result["ended"]], ["idle"])
+        settled, = self.settled_rows()
+        self.assertEqual(settled["body"], f"beta:room/worker stopped (idle, observed in herdr on beta) after message "
+                                          f"{sent['dispatch_id']}.")
+
+    def test_an_unobservable_target_is_followed_until_it_answers(self):
+        self.dsh("offline")
+        sent = self.send("long task")
+        message = self.beta("inbox", identity="session-worker")["messages"][0]
+
+        def later(n):
+            if n == 3:
+                self.beta("reply", message["id"], "late answer", identity="session-worker")
+        sleeps = self.clocked(later)
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual((result["status"], [e["state"] for e in result["ended"]]), ("done", ["answered"]))
+        self.assertEqual(sleeps, [15, 15, 15])
+        self.assertEqual(self.settled_rows(), [])
+        reply, = self.lead.check()["messages"]
+        self.assertEqual((reply["kind"], reply["body"], reply["reply_to"]), ("reply", "late answer", sent["dispatch_id"]))
+
+    def test_a_reply_fetched_just_before_the_end_means_no_settled_mail(self):
+        self.dsh("live:idle")
+        sent = self.send("quick task")
+        message = self.beta("inbox", identity="session-worker")["messages"][0]
+        pull, calls = Service._pull, []
+
+        def racing(service, *args, **kwargs):
+            calls.append(kwargs.get("probe"))
+            if len(calls) == 3:
+                # The target replies as its turn ends, after the round that saw it stop.
+                self.beta("reply", message["id"], "done", identity="session-worker")
+            return pull(service, *args, **kwargs)
+        self.clocked()
+        with patch.object(Service, "_pull", racing):
+            result = self.lead.follow("beta", interval=15)
+        self.assertEqual([e["state"] for e in result["ended"]], ["answered"])
+        self.assertIsNone(calls[2])  # The extra fetch before telling the sender reads only the outbox.
+        self.assertEqual(self.settled_rows(), [])
+        self.assertEqual(self.lead.check()["messages"][0]["reply_to"], sent["dispatch_id"])
+
+    def test_offline_after_running_still_ends_the_turn(self):
+        self.dsh("live:running")
+        sent = self.send("task")
+        self.clocked(lambda n: self.dsh("offline"))
+        result = self.lead.follow("beta", interval=15)
+        self.assertEqual([e["state"] for e in result["ended"]], ["offline"])
+        self.assertEqual(self.settled_rows()[0]["body"],
+                         f"beta:room/worker stopped (offline) after message {sent['dispatch_id']}.")
+
+    def test_an_unobservable_target_backs_off_and_closes_quietly_at_the_limit(self):
+        self.assertEqual([_backoff(t, 15) for t in (0, 299, 300, 3599, 3600, 90000)], [15, 15, 60, 60, 300, 300])
+        sent = self.send("task")
+        ref = "dsh:session-worker"
+        unobservable = {"machine": "beta", "imported": [], "duplicates": 0, "ack": [], "errors": [],
+                        "states": {ref: "unknown"}, "observed": {ref: {"adapter": "unknown", "host": None}}}
+        sleeps = self.clocked()
+        with patch.object(Service, "_pull", return_value=unobservable):
+            result = self.lead.follow("beta", timeout=4000, interval=15)
+        self.assertEqual(sleeps, [15] * 20 + [60] * 55 + [300] * 2)
+        self.assertEqual((result["status"], result["ended"]),
+                         ("done", [{"dispatch_id": sent["dispatch_id"], "state": "unobserved", "settled": None}]))
+        self.assertEqual(self.settled_rows(), [])
 
     def test_detached_follower_starts_and_ends_without_open_dispatches(self):
         self.lead.send("beta:room/worker", "no follow", notify=False)
