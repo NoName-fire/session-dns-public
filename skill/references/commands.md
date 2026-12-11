@@ -148,13 +148,17 @@ session-dns report --failed '缺少数据库权限' --to proj-x/lead
 session-dns tree
 session-dns tree @proj-x --live
 session-dns tree proj-x/backend
+session-dns tree --watch          # 每 3 秒重绘，Ctrl-C 结束；可加 --live 或 --watch 10
+
+# 只告知近况、不需要对方处理：便条不提示，对方下次 check 时读到
+session-dns send proj-x/backend --kind note '主干已合并，可以 rebase'
 
 # 目标停下却未汇报时，给自己留一封 settled 信件（spawn 在有身份时默认开启，--no-notify 关闭）
 session-dns send proj-x/backend --task-file task.md --notify
 session-dns spawn proj-x/qa --role 测试 --task-file qa.md --no-notify
 ```
 
-`check` 的每条信件包含 `id`、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，`task` 报 `unsupported_send`，`note`、`question` 留信。
+`check` 的每条信件包含 `id`、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，若 Herdr 或 Orca 能定位它就经前端送达提示；否则 `task` 报 `unsupported_send`，`question` 留信。`note` 总是留信且不提示，`--kind note --form inline` 报 `invalid_form`。前端都回答忙时回执为 `stored`，`notice.deferred` 为真，`notice.waker` 给出后台唤醒进程的日志路径。`tree` 的节点带 `shown`（如 `herdr w1:p2`），文本输出末行给出 `session-dns read <ref> --last N`。
 
 Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题，AGY 只把它写进建会话的首条消息。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 
@@ -167,4 +171,5 @@ Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色�
   - `SESSION_DNS_DB`：覆盖默认注册库路径（默认 `~/.local/share/session-dns/registry.sqlite3`）。
   - `SESSION_DNS_HOST`：覆盖主机名。
   - `SESSION_DNS_SESSION_VIEW` / `SESSION_DNS_CODEX_BRIDGE` / `SESSION_DNS_CODEX_SOCKET` / `SESSION_DNS_DSH_BRIDGE` / `SESSION_DNS_DSH_SOCKET` / `SESSION_DNS_AGY`：覆盖依赖命令或本机 bridge Unix socket 路径。
-  - `SESSION_DNS_HOSTS`：逗号分隔的宿主名，空值停用。本版本尚未内置宿主，默认为空。
+  - `SESSION_DNS_HOSTS`：逗号分隔的宿主名（`herdr`、`orca`），空值停用；未设置时启用已安装的前端。
+  - `SESSION_DNS_HERDR` / `SESSION_DNS_ORCA`：前端可执行文件，未设置时从 PATH 查找。

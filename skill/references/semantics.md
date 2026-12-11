@@ -36,7 +36,9 @@
 - **`spawn` 崩溃恢复**：`spawn` 先写入别名预留，再建外部线程，确认 `threadId` 后登记成员并释放预留，最后才派发首条任务。若在建线程后意外中断，残留预留会出现在 `group show <room>` 中；核对原生线程实际状态后，用 `spawn-cancel <room>/<alias> --token <token>` 释放预留，再用 `join` 认领已建线程或重新 `spawn`。
 - **等待语义（`wait` / `spawn --wait` / `send --wait`）**：发消息后先落盘入队回执并释放路由锁，再按目标会话状态轮询。短暂启动宽限期用来容纳刚入队到开始执行的延迟。`wait @<room>` 自动跳过自己，`--all` 等全部目标稳定（`live:idle` / `offline` / `live:loaded`），`--any` 在第一个目标稳定时返回。超时退出码为 `1`，连续 3 次探测为 `unknown` 会报 `wait_probe_failed`。等待结果反映会话状态，具体消息的结果可按回执用 `read` 检查。
 
-- **投递形式与信箱**：每条消息连同正文、kind 和发件人身份写入账本，归属发送时解析出的原生身份。`inline` 把全文排进队列，`check` 不返回它；`wake` 只排一行提示，正文留在信箱等 `check` 读取。提示的路由依次为目标的原生队列、能定位会话的宿主，都没有时为 `stored`。回执的 `delivery_status` 描述提示的投递。提示送达后未读期间，新信件不再提示（`--rewake` 除外），`nudge` 可补发。`check` 读取后写入 `read_at`，`--peek` 不写。改别名或换房间的会话保留信箱；`--replace` 顶替别名后，新会话读不到旧会话的信件。
+- **投递形式与信箱**：每条消息连同正文、kind 和发件人身份写入账本，归属发送时解析出的原生身份。`inline` 把全文排进队列，`check` 不返回它；`wake` 只排一行提示，正文留在信箱等 `check` 读取。提示的路由依次为目标的原生队列、能定位会话的宿主（Herdr、Orca），都没有时为 `stored`。回执的 `delivery_status` 描述提示的投递。提示送达后未读期间，新信件不再提示（`--rewake` 除外），`nudge` 可补发。`check` 读取后写入 `read_at`，`--peek` 不写。改别名或换房间的会话保留信箱；`--replace` 顶替别名后，新会话读不到旧会话的信件。
+- **安静的便条**：`note` 从不提示、从不开启回合，总是以 `form=wake`、`stored` 入库，`wake_count` 为 0，计入 `unread`，下次 `check` 时读到。只是告知近况、不需要对方行动时用 `note`。`question`、`task` 和系统信件照常提示。
+- **前端宿主**：Herdr 按 agent 会话 ID 在运行中的 Herdr 会话里找到窗格，Orca 只用会话自己记录的 `ORCA_TERMINAL_HANDLE`。提示只在 agent 空闲时键入；agent 正在工作、状态未知或停在确认对话框时不键入，Herdr 报 `agent_prompt_stalled` 或 Orca 只确认收到输入时结果为 `unknown`，不会自动重发。所有宿主都忙时信件为 `stored`，每个目标最多一个后台唤醒进程每 5 秒重试，送达一次提示、没有待提示信件或满 6 小时后退出，日志在 `watch/`。带调用者身份的写命令会记录前端注入的位置变量，`tree` 以 `shown` 显示。
 - **完工通知**：`report --done|--failed` 写签到并给拉起者（或 `--to`）发 `done`/`failed` 消息。开启 `--notify` 时，命令返回后由脱离终端的监督进程沿用 `wait` 的探测和启动宽限等待目标稳定，最长 24 小时。目标在此期间没有向发件人汇报时，发件人收到 `settled` 信件，状态为 `idle`、`loaded`、`offline` 或 `timeout`，附末条可见消息。探测持续失败时只写 `watch/` 日志，不发信。`--wait` 已等到目标稳定时不启动监督进程。
 - **不打断回合**：提示和信件同样只在回合边界排队或留待 `check`，session-dns 从不 `steer` 正在运行的回合。
 

@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | groups | id, host, name, scopes, description, created_at, updated_at, archived_at | 同一 host 的活动名称唯一。scopes 为绝对路径 JSON 数组，至少一项 |
 | members | id, group_id, host, alias, harness, native_id, role, model, scopes, status_note, handoff_note, checked_at, created_at, updated_at, archived_at, spawned_by | 活动 (group_id, alias) 和 (host, harness, native_id) 分别唯一。空 scopes 继承房间。spawned_by 为拉起它的成员行 ID，join 登记时为空 |
+| locations | host, harness, native_id, frontend, data, updated_at | 主键为 (host, harness, native_id, frontend)。data 是前端注入的位置变量（JSON），由带调用者身份的写命令尽力更新 |
 | checkins | id, member_id, status_note, handoff_note, created_at | 追加历史，与 members 最新卡片同事务更新。一次未填 handoff 的新签到清空卡片旧交接 |
 | dispatches | dispatch_id, host, idempotency_key, payload_hash, from_member_id, to_member_id, target_harness, target_native_id, delivery_status, queue_id, turn_id, client_user_message_id, error, created_at, updated_at, kind, form, body, reply_to, read_at, wake_count, woken_at, from_harness, from_native_id | 主机内幂等键唯一。发件人和直发目标的成员行可空。账本保存目标原生 ID、请求哈希和回执。v3 起同时是信箱：body 为正文（v3 之前的行为空），kind 为 task、note、question、reply、done、failed 或 settled，form 为 inline 或 wake，from_harness/from_native_id 记录发件人原生身份，未登记的发件人也能收到回复 |
 | spawn_reservations | group_id, alias, token, created_at | 同一房间别名同时只能分配一次。token 标识具体尝试 |
@@ -21,7 +22,7 @@
 
 注册库使用 WAL、外键、5 秒 busy timeout。写事务使用 `BEGIN IMMEDIATE`。身份和范围的组合读取在同一个短读快照内完成。状态卡先取成员快照，随后再查外部进程。只读发现使用 SQLite 只读连接；库缺失时使用内存中的空 schema。有活动 WAL 时读取已提交帧，已 checkpoint 的库可以在内存中取快照。目录上的短时 flock 协调 Store 实例开关库，避免探测时新建 sidecar。发现非空 WAL 缺少 SHM 时要求先通过正常读写连接恢复。
 
-打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。v2 升到 v3 在同一个写事务内用 `ALTER TABLE ... ADD COLUMN` 增加信箱字段、`members.spawned_by` 和信箱索引，已有列不重复添加，旧行取默认值 `task`、`inline`。只读命令仍可直接读取 v1 和 v2，读取前按 `user_version` 判断可用字段，未读数按 0 计。
+打开 v1 库进行写操作时，在一个事务内重建 `dispatches`。升级保留旧列、行顺序、成员外键和原有幂等摘要，并通过成员表回填历史回执的原生 ID。v2 升到 v3 在同一个写事务内用 `ALTER TABLE ... ADD COLUMN` 增加信箱字段、`members.spawned_by` 和信箱索引，并创建 `locations` 表，已有列和表不重复添加，旧行取默认值 `task`、`inline`。只读命令仍可直接读取 v1 和 v2，读取前按 `user_version` 判断可用字段，未读数按 0 计。
 
 投递从解析目标到记录 bridge 回执持有注册库旁 `.routing-lock` 文件的共享 flock。多个发送可并行，签到与发现可继续。加入、退房和归档需要排他锁，遇到正在投递或修改绑定时返回 `routing_busy`。spawn 的登记阶段等待排他锁。bridge 子进程继承投递锁的文件描述符，CLI 提前退出时，仍在运行的 bridge 继续保护当前绑定。最后一个持有者关闭描述符才释放锁。锁文件保留在原位置，运行中删除它会破坏互斥。该设计适用于受信任用户的单机本地文件系统及通过 Service 发起的更改。
 
@@ -42,7 +43,7 @@
 | failed | bridge 报告明确失败 |
 | unknown | 超时、未确认写入或回执无法校验，须对账 |
 
-投递有两种形式。`inline` 把全文交给适配器排队。`wake` 先在同一事务内存入正文，再只投递一行 ASCII 提示，路由按顺序取第一个存在的：目标适配器支持排队时用原生队列；否则询问已启用的宿主能否定位该会话；都没有时状态记为 `stored`。`auto` 在适配器支持排队、正文不超过 4000 字符且目标没有未读 `wake` 信件时取 `inline`，其余取 `wake`。没有任何路由时，`task` 仍报 `unsupported_send`，其他 kind 留信。`inline` 的非 `task` 消息在正文前加一行来源和回复命令。目标已有提示送达（`wake_count > 0`）且未读的信件时，新信件只入库，除非传 `--rewake`。`nudge` 为全部未读信件补发一条提示，送达后各行 `wake_count` 加一。`delivery_status` 描述提示的投递，宿主返回 `busy` 时记为 `stored`。
+投递有两种形式。`inline` 把全文交给适配器排队。`wake` 先在同一事务内存入正文，再只投递一行 ASCII 提示，路由按顺序取第一个存在的：目标适配器支持排队时用原生队列；否则询问已启用的宿主能否定位该会话；都没有时状态记为 `stored`。`auto` 在适配器支持排队、正文不超过 4000 字符且目标没有未读 `wake` 信件时取 `inline`，其余取 `wake`。没有任何路由时，`task` 仍报 `unsupported_send`，其他 kind 留信。`note` 不选路由：总是以 `form=wake`、`stored` 入库，不发提示，`wake_count` 保持 0，`--form inline` 报 `invalid_form`；它计入 `unread`，下一条会发提示的信件的提示把它一并算入。`inline` 的非 `task` 消息在正文前加一行来源和回复命令。目标已有提示送达（`wake_count > 0`）且未读的信件时，新信件只入库，除非传 `--rewake`。`nudge` 为全部未读信件补发一条提示，送达后各行 `wake_count` 加一。`delivery_status` 描述提示的投递。宿主按启用顺序逐个尝试：某个宿主送达、失败或无法确认时即停止；所有能定位目标的宿主都返回 `busy` 时记为 `stored`，回执的 `notice` 带 `deferred` 和各宿主的原因，并启动延迟唤醒进程（见“宿主”）。宿主在写事务之外、路由锁之内调用，写事务内再核对目标绑定未变。
 
 信件归属发送时固定的 `(host, target_harness, target_native_id)`。`check` 用与 `whoami` 相同的调用者身份读取未读的 `wake` 信件，并在同一事务内写入 `read_at`。别名被顶替后，新会话的原生 ID 不同，读不到旧信件；改别名或换房间的会话保留信箱。`reply` 只允许原收件人回复，目标取原信件的发件人原生身份，v3 之前的行退回发件成员行。
 
@@ -52,7 +53,7 @@
 
 ## 派生关系与完工通知
 
-`spawn` 在调用者是活动成员时把其成员行 ID 写入新成员的 `spawned_by`，首条任务照常记录发件人身份。`tree` 按 `spawned_by` 组成活动成员的森林，父成员不在所选范围或已退房的成员作为根；节点包含别名、原生引用、角色、近况、未读数和最后一次投递状态，`--live` 另查实时状态。
+`spawn` 在调用者是活动成员时把其成员行 ID 写入新成员的 `spawned_by`，首条任务照常记录发件人身份。`tree` 按 `spawned_by` 组成活动成员的森林，父成员不在所选范围或已退房的成员作为根；节点包含别名、原生引用、角色、近况、未读数、`shown`（记录的前端位置）和最后一次投递状态，`--live` 另查实时状态并用宿主的实时定位替换 `shown`。命令行的 `tree --watch [SECONDS]` 每轮以只读连接重新读取，在终端上用 ANSI 清屏重绘，输出到管道时逐帧追加，`--json` 时每帧一行，Ctrl-C 以退出码 0 结束。
 
 `report --done|--failed` 为调用者写一条签到，并向 `spawned_by` 指向的会话发送 `done` 或 `failed` 消息。拉起者已退房时按其原生身份投递。`--to` 可改投其他目标，既无拉起者又无 `--to` 时报 `no_parent`。
 
@@ -60,7 +61,15 @@
 
 ## 宿主
 
-`hosts.Host` 定义 `locate(native)`、`wake(native, text)` 和 `annotate(native, tokens)`。`hosts.enabled(config)` 按 `SESSION_DNS_HOSTS` 的顺序返回实例，空值停用，未知名称报 `unknown_host`。本版本只有接口和接线，没有真实宿主，默认列表为空。`send`、`check`、`join`、`leave`、`report` 之后，服务尽力调用 `annotate`，传入 `dns`（别名引用）、`unread` 和 `parent`（拉起者别名），宿主异常不影响命令结果。 [宿主接口](../src/session_dns/hosts/__init__.py)
+`hosts.Host` 定义 `locate(native, recorded)`、`wake(native, text, where)` 和 `annotate(native, tokens, recorded)`。`recorded` 是该会话在 `locations` 表中的记录，`where` 是 `locate` 的返回值。`wake` 返回 `queued`、`busy`（未键入任何内容）、`unknown` 或 `failed`。`hosts.enabled(config)` 在 `SESSION_DNS_HOSTS` 未设置时返回找到可执行文件的 `herdr`、`orca`，设置时按其顺序返回，空值停用，未知名称报 `unknown_host`。`send`、`check`、`join`、`leave`、`report` 之后，服务尽力调用 `annotate`，传入 `dns`（别名引用）、`unread` 和 `parent`（拉起者别名），宿主异常不影响命令结果。 [宿主接口](../src/session_dns/hosts/__init__.py)
+
+位置记录：`Service` 第一次打开可写注册库时，如果调用者身份来自环境（未传 `--self`），就把各前端的环境变量写入 `locations`，值未变时不写。只读命令、v3 之前的注册库和没有调用者身份的命令不写。Herdr 文档列出 `HERDR_PANE_ID`、`HERDR_WORKSPACE_ID`、`HERDR_TAB_ID`；`HERDR_SESSION` 未写进文档，但 Herdr 0.9.5 在每个窗格中设置为会话名，只用来优先查找该会话。
+
+Herdr 宿主只调用官方 CLI，每次调用都有超时。`locate` 读取 `herdr session list --json`，对每个运行中的会话执行 `herdr --session NAME api snapshot`，在 `result.snapshot.agents` 中找 `agent_session.kind == "id"` 且值与原生 ID 相同（不区分大小写）的 agent。记录的窗格只是线索：它必须仍在同一会话、没有报告其他会话 ID，且 agent 种类与 harness 相符。`wake` 只对 `idle` 或 `done` 的 agent 执行 `herdr --session NAME agent prompt PANE TEXT --wait --until working --timeout 8000`；`working`、`unknown` 和 `blocked` 直接返回 `busy`。错误 `agent_blocked` 映射为 `busy`，`agent_prompt_stalled` 和 `timeout`（文本已写入）映射为 `unknown`，其他为 `failed`。`annotate` 用 `pane report-metadata PANE --source session-dns` 写入 `--token`，空值和 `unread` 为 0 时用 `--clear-token`。 [Herdr 宿主](../src/session_dns/hosts/herdr.py)
+
+Orca 宿主只依据记录的 `ORCA_TERMINAL_HANDLE`。`wake` 先执行 `orca terminal wait --terminal H --for tui-idle --timeout-ms 3000 --json`，未在时限内空闲为 `busy`；再执行一次 `orca terminal send --terminal H --text TEXT --enter --wait-submit 10 --json`。回执阶段含 `turn_started` 为 `queued`，只有 `input_accepted` 为 `unknown`；错误 `agent_prompt_blocked` 为 `busy`，`terminal_handle_stale`、`terminal_not_writable` 为带错误码的 `failed`。宿主从不自行重发。`annotate` 不做任何事。 [Orca 宿主](../src/session_dns/hosts/orca.py)
+
+延迟唤醒：`Service.wake_later(target)` 在注册库旁的 `<db>.wake-<hash>.lock` 上取非阻塞 flock，保证每个目标只有一个唤醒者。它每 5 秒检查一次，等待期间不持有路由锁；只有找到路由时才取共享路由锁，重新读取未读信件并投递一条汇总提示。送达后，所有首次被提示的未读信件（`note` 除外）按即时提示的方式更新 `delivery_status`、`wake_count` 和 `woken_at`；`unknown` 或 `failed` 同样记录后退出。没有待提示的信件、超过 6 小时、注册库文件已不存在或目标既无队列又无宿主时退出。`_start_waker` 用与监督进程相同的启动器在新会话中运行它，锁已被占用时直接返回 `running`，日志写入 `watch/wake-<hash>.log`。
 
 ## 状态、能力与本机协议
 
