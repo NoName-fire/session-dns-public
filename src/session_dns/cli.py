@@ -154,12 +154,16 @@ def _build_parser():
                                      "its outline, or any range", "read")
     read.epilog = ("Start with --outline, then read --first N or --from INDEX. A truncated page ends with a Next: "
                    "line that runs as printed, also after `session-dns on MACHINE --`; MACHINE:REF reads a session "
-                   "on another machine. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
+                   "on another machine. A Claude Code session is read across its compactions; each one is a row whose "
+                   "text is the summary, so --compactions gives a short overview. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
                    "session-view.")
     read.add_argument("ref", help="session to read; MACHINE:REF reads on another machine")
     position = read.add_argument_group("what to read (one of)")
     position.add_argument("--outline", action="store_true",
                           help="one line per message: index, time, role, length and a preview")
+    position.add_argument("--compactions", action="store_true",
+                          help="the outline's compaction rows only, each with its summary's length and preview "
+                               "(Claude Code sessions; --from INDEX reads a summary)")
     position.add_argument("--last", type=int, metavar="N", help="the last N messages (default: 5)")
     position.add_argument("--first", type=int, metavar="N", help="the first N messages")
     position.add_argument("--from", dest="start", type=int, metavar="INDEX",
@@ -289,7 +293,7 @@ def _prepare_arguments(parser, args):
             parser.error(f"--pages must be between 1 and {MAX_PAGES}")
         try:
             selection(args.outline, args.first, args.start, args.count, args.last, args.cursor, args.offset,
-                      args.snapshot)
+                      args.snapshot, args.compactions)
         except Error as exc:
             parser.error(exc.message)
     if args.operation in ("read", "search"):
@@ -565,7 +569,7 @@ def _read_result(result):
             if len(pages) > 1:
                 parts.append(f"--- page {number} ---")
             if "outline" in page:
-                parts.append("\n".join(outline_line(row) for row in page["outline"]) or "No messages")
+                parts.append("\n".join(outline_line(row) for row in page["outline"]) or "No rows to list")
             else:
                 parts.append(_transcript({"messages": page["messages"]}, "messages"))
         ref = result.get("ref")

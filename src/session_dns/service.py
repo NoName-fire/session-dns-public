@@ -649,11 +649,11 @@ class Service:
         return pages, warnings
 
     def read(self, ref, last=None, budget=None, offset=None, snapshot=None, outline=False, first=None, start=None,
-             count=None, cursor=None, pages=1):
+             count=None, cursor=None, pages=1, compactions=False):
         """Pages of a session's main dialogue: the last messages (default), the outline, the first messages or
         a range from an outline index. A truncated answer carries next_command, a session-dns read command
         for the following page; MACHINE:REF reads on that machine and keeps the prefix in it."""
-        sel = reading.selection(outline, first, start, count, last, cursor, offset, snapshot)
+        sel = reading.selection(outline, first, start, count, last, cursor, offset, snapshot, compactions)
         reading.check_paging(budget, pages)
         with self.store.snapshot():
             destination = self._destination(ref) if ":" in ref else None

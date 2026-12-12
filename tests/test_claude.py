@@ -70,6 +70,59 @@ def write_dialogue(projects, session, texts, project="-offline-dialogue"):
     return path
 
 
+def write_compacted(projects, session, project="-offline-compacted", earlier=True):
+    """Write a conversation compacted twice, as Claude Code writes it: each compaction is a boundary row
+    without a parent whose logicalParentUuid names the end of the chain before it, then a summary row.
+    The first boundary names its logical parent, the second names one that is not in the file. After the
+    first boundary the harness re-attaches a message verbatim. Without earlier, the file starts at a
+    boundary whose history is elsewhere."""
+    directory = projects / project
+    directory.mkdir(parents=True, exist_ok=True)
+    rows, tip, clock = [], None, iter(range(60))
+    ids = {}
+
+    def record(name, kind, content, *, parent="tip", stamp=None, **extra):
+        nonlocal tip
+        uid = str(uuid4())
+        message = {"role": kind, "content": content if kind == "user" else [{"type": "text", "text": content}]}
+        if kind == "assistant":
+            message["id"] = f"msg-{name}"
+        rows.append({"type": kind, "sessionId": session, "uuid": uid, "parentUuid": tip if parent == "tip" else parent,
+                     "timestamp": stamp or f"2026-11-24T06:{next(clock):02d}:00.000Z", "cwd": "/offline/example",
+                     "message": message, **extra})
+        ids[name] = (uid, rows[-1]["timestamp"])
+        tip = uid
+
+    def boundary(name, logical, summary):
+        nonlocal tip
+        uid = str(uuid4())
+        rows.append({"type": "system", "subtype": "compact_boundary", "sessionId": session, "uuid": uid,
+                     "parentUuid": None, "logicalParentUuid": logical, "content": "Conversation compacted",
+                     "timestamp": f"2026-11-24T06:{next(clock):02d}:00.000Z", "isMeta": False})
+        tip = uid
+        record(name, "user", "This session is being continued from a previous conversation that ran out of "
+               "context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n"
+               + summary, isCompactSummary=True, isVisibleInTranscriptOnly=True)
+
+    if earlier:
+        record("u0", "user", "first request: build the reader")
+        record("a1", "assistant", "first answer")
+        record("u2", "user", "second request: add paging")
+        record("a3", "assistant", "paging added")
+        boundary("s1", ids["a3"][0], "1. Built the reader <system-reminder>canary-reminder</system-reminder>and "
+                 "added paging.")
+        record("u2-again", "user", "second request: add paging", stamp=ids["u2"][1])
+        record("a4", "assistant", "after the first compaction")
+        boundary("s2", str(uuid4()), "2. Paging works; compactions next.")
+    else:
+        boundary("s2", str(uuid4()), "2. Continued from elsewhere.")
+    record("u5", "user", "latest request: read compactions")
+    record("a6", "assistant", "latest answer")
+    path = directory / (session + ".jsonl")
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
 class ClaudeHistoryTests(unittest.TestCase):
     def setUp(self):
         parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
@@ -132,6 +185,55 @@ class ClaudeHistoryTests(unittest.TestCase):
             stream.write("\n")
         self.assertRegex(self.error("snapshot_changed", claude.page, "read", self.session,
                                     snapshot=info["snapshot_sha256"]).message, "changed")
+
+    def test_history_crosses_compactions_and_shows_their_summaries(self):
+        from session_dns import reading
+        session = str(uuid4())
+        write_compacted(self.projects, session)
+        info, messages = claude.history(session)
+        self.assertEqual([(m["kind"], m["role"], m["text"][:14]) for m in messages], [
+            ("message", "user", "first request:"), ("message", "assistant", "first answer"),
+            ("message", "user", "second request"), ("message", "assistant", "paging added"),
+            ("compaction", "summary", "This session i"), ("message", "assistant", "after the firs"),
+            ("compaction", "summary", "This session i"), ("message", "user", "latest request"),
+            ("message", "assistant", "latest answer")])
+        # The re-attached message is listed once; an injected block in a summary is removed, not the summary.
+        self.assertEqual(sum(m["text"] == "second request: add paging" for m in messages), 1)
+        self.assertNotIn("canary", json.dumps(messages))
+        self.assertTrue(messages[4]["text"].endswith("1. Built the reader and added paging."))
+
+        def read(**options):
+            return reading.read(None, f"claude:{session}", reading.selection(**options))
+
+        outline = read(outline=True)
+        self.assertEqual([row["index"] for row in outline["outline"]], list(range(9)))
+        self.assertEqual(reading.outline_line(outline["outline"][4]),
+                         f"   4  2026-11-24T06:04:00Z  [compaction]  {len(messages[4]['text']):>6} chars  "
+                         "1. Built the reader and added paging.")
+        compactions = read(compactions=True)
+        self.assertEqual([(row["index"], row["preview"]) for row in compactions["outline"]],
+                         [(4, "1. Built the reader and added paging."), (6, "2. Paging works; compactions next.")])
+        self.assertEqual([row["index"] for row in read(compactions=True, start=5)["outline"]], [6])
+        # --from on a compaction row reads its summary; --first 1 is the true first message; --last is the end.
+        summary = read(start=4, count=1)
+        self.assertEqual([(m["role"], m["text"]) for m in summary["messages"]], [("summary", messages[4]["text"])])
+        self.assertEqual(read(first=1)["messages"][0]["text"], "first request: build the reader")
+        self.assertEqual([m["text"] for m in read(last=2)["messages"]], ["latest request: read compactions",
+                                                                         "latest answer"])
+        # search covers the whole history, summaries included.
+        self.assertEqual([m["role"] for m in claude.page("search", session, "paging")["matches"]],
+                         ["user", "assistant", "summary", "summary"])
+
+        # A boundary whose earlier history is not in the file says so in its own row.
+        alone = str(uuid4())
+        write_compacted(self.projects, alone, project="-offline-alone", earlier=False)
+        _, rows = claude.history(alone)
+        self.assertEqual([(m["kind"], m["text"][:20]) for m in rows], [
+            ("gap", "[earlier history not"), ("compaction", "This session is bein"),
+            ("message", "latest request: read"), ("message", "latest answer")])
+        self.assertIn("[earlier history not in this transcript]",
+                      reading.outline_line(reading.read(None, f"claude:{alone}",
+                                                        reading.selection(outline=True))["outline"][0]))
 
     def test_identity_collisions_and_symlinks(self):
         other = self.projects / "-other"

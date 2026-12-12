@@ -573,11 +573,13 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
                                (("--outline", "--last", "2"), "--outline lists every message"),
                                (("--count", "2"), "--count goes with --from"),
                                (("--cursor", "sv_x", "--from", "1"), "--cursor continues a page by itself"),
-                               (("--pages", "21"), "--pages must be between 1 and 20")):
+                               (("--pages", "21"), "--pages must be between 1 and 20"),
+                               (("--compactions", "--last", "2"), "--outline lists every message")):
             with self.subTest(options=options):
                 error = self.result("read", "claude", *options, expected=2)["error"]
                 self.assertEqual(error["code"], "usage_error")
                 self.assertIn(words, error["message"])
+        self.assertIn("No rows to list", self.cli("read", "claude", "--compactions").stdout)
         refused = self.result("read", "claude", "--cursor", "sv_text_1_0", expected=1)["error"]
         self.assertIn("A Claude Code page continues with --from", refused["message"])
 
@@ -628,6 +630,9 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
         self.assertEqual(recent["ref"], long)
         self.assertEqual(self.result("read", long, "--offset", "10", expected=1)["error"]["code"],
                          "invalid_argument")
+        # Only the Claude Code reader lists compactions alone; session-view marks them in the outline.
+        refused = self.result("read", long, "--compactions", expected=1)["error"]
+        self.assertIn("--outline marks each compaction", refused["message"])
 
     def test_claude_code_room_member_history_and_paging(self):
         session = "50000000-0000-4000-8000-000000000005"

@@ -23,8 +23,10 @@ _ROW = re.compile(r"^line=\S+ \S+ \S+(?: chars=\d+)? \| ", re.DOTALL)
 
 
 def selection(outline=False, first=None, start=None, count=None, last=None, cursor=None, offset=None,
-              snapshot=None):
-    """Check the position options together and return them in one normalized form."""
+              snapshot=None, compactions=False):
+    """Check the position options together and return them in one normalized form. compactions lists only
+    the compaction rows of the outline, so it implies outline."""
+    outline = outline or compactions
     for value, label in ((first, "--first"), (count, "--count"), (last, "--last")):
         # After a cursor, --count 0 finishes the message the page stopped in and no more.
         least = 0 if label == "--count" and cursor is not None else 1
@@ -54,8 +56,10 @@ def selection(outline=False, first=None, start=None, count=None, last=None, curs
         start, count = 0, first
     if not outline and cursor is None and start is None and last is None:
         last = DEFAULT_LAST
+    if compactions and cursor is not None:
+        raise Error("invalid_argument", "--compactions lists Claude Code compactions; continue it with --from.")
     return {"outline": bool(outline), "start": start, "count": count, "last": last, "cursor": cursor,
-            "offset": offset, "snapshot": snapshot}
+            "offset": offset, "snapshot": snapshot, "compactions": bool(compactions)}
 
 
 def check_paging(budget, pages):
@@ -69,6 +73,8 @@ def check_paging(budget, pages):
 def arguments(sel, budget=None, pages=1):
     """The command-line options that ask for this selection, as typed after the reference."""
     args = ["--outline"] if sel["outline"] else []
+    if sel.get("compactions"):
+        args.append("--compactions")
     if sel["cursor"] is not None:
         args += ["--cursor", sel["cursor"]]
     if sel["start"] is not None:
@@ -92,6 +98,11 @@ def command(action, ref, args):
     return shlex.join(["session-dns", action, ref, *args])
 
 
+# Claude Code opens every compaction summary with the same sentences; a preview starts after them.
+_SUMMARY_LEAD = re.compile(r"^\s*This session is being continued from a previous conversation[^\n]*\s*"
+                           r"(?:Summary:\s*)?")
+
+
 def preview(text):
     flat = " ".join(str(text or "").split())
     return flat if len(flat) <= PREVIEW else flat[:PREVIEW - 1] + "…"
@@ -113,8 +124,14 @@ def stamp(value):
 
 
 def outline_line(row):
+    if row.get("kind") == "gap":
+        return f"{row['index']:>4}  {stamp(row.get('timestamp')):<20}  [earlier history not in this transcript]"
     if row.get("kind") == "compaction":
-        return f"{row['index']:>4}  {stamp(row.get('timestamp')):<20}  [compaction]"
+        # A Claude Code compaction carries its summary; session-view reports only the location.
+        line = f"{row['index']:>4}  {stamp(row.get('timestamp')):<20}  [compaction]"
+        if isinstance(row.get("chars"), int) and row.get("preview"):
+            line += f"  {row['chars']:>6} chars  {row['preview']}"
+        return line
     chars = f"{row['chars']} chars" if isinstance(row.get("chars"), int) else ""
     return (f"{row['index']:>4}  {stamp(row.get('timestamp')):<20}  {row.get('role', ''):<9}  {chars:>12}  "
             f"{row.get('preview', '')}")
@@ -146,26 +163,31 @@ def _claude(session, sel, budget, pages):
     size = ["--budget-chars", str(budget)] if budget is not None else []
     result = {**info, "pages": []}
     if sel["outline"]:
-        rows = [{"index": i, "timestamp": m["timestamp"], "role": m["role"], "kind": "message",
-                 "chars": len(m["text"]), "preview": preview(m["text"])} for i, m in enumerate(messages)]
-        position = sel["start"] or 0
-        if position and position >= total:
-            raise _missing(position, total)
+        rows = [{"index": i, "timestamp": m["timestamp"], "role": m["role"], "kind": m.get("kind", "message"),
+                 "chars": len(m["text"]),
+                 "preview": preview(_SUMMARY_LEAD.sub("", m["text"]) if m.get("kind") == "compaction" else m["text"])}
+                for i, m in enumerate(messages)]
+        if sel["start"] and sel["start"] >= total:
+            raise _missing(sel["start"], total)
+        listed = [row for row in rows if row["index"] >= (sel["start"] or 0)
+                  and (not sel["compactions"] or row["kind"] == "compaction")]
+        position = 0
         for _ in range(pages):
             used, page = 0, []
-            while position < total:
-                width = len(outline_line(rows[position])) + 1
+            while position < len(listed):
+                width = len(outline_line(listed[position])) + 1
                 if page and used + width > budget_chars:
                     break
-                page.append(rows[position])
+                page.append(listed[position])
                 used += width
                 position += 1
-            result["pages"].append({"outline": page, "truncated": position < total})
-            if position >= total:
+            result["pages"].append({"outline": page, "truncated": position < len(listed)})
+            if position >= len(listed):
                 break
         result["outline"] = [row for page in result["pages"] for row in page["outline"]]
-        if position < total:
-            result.update(truncated=True, next=["--outline", "--from", str(position), *pin, *size])
+        if position < len(listed):
+            which = ["--outline", "--compactions"] if sel["compactions"] else ["--outline"]
+            result.update(truncated=True, next=[*which, "--from", str(listed[position]["index"]), *pin, *size])
         else:
             result.update(truncated=False, end="history")
         return result
@@ -217,6 +239,9 @@ def _claude(session, sel, budget, pages):
 
 
 def _viewed(view, target, sel, budget, pages, scope):
+    if sel.get("compactions"):
+        raise Error("invalid_argument", "--compactions lists Claude Code sessions only. For other sessions "
+                    "--outline marks each compaction with a [compaction] row.")
     if sel["offset"] is not None or sel["snapshot"] is not None:
         raise Error("invalid_argument", "--offset and --snapshot continue Claude Code pages only; a Next: line of "
                     "this session uses --cursor.")

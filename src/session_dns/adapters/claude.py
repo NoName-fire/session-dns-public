@@ -31,6 +31,13 @@ _PRIVATE_MARKUP = re.compile(
     r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", re.IGNORECASE)
 
 
+# A compaction summary is one long text that can quote injected blocks. Remove whole blocks; anything
+# private left after that (an unclosed tag, a key) ends the summary there.
+_PRIVATE_BLOCK = re.compile(
+    r"<(system-reminder|local-command-[\w-]+|command-(?:name|message|args)|task-notification|teammate-message|"
+    r"tool_result|thinking|secret|private_key)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+
+
 class ClaudeAdapter(HarnessAdapter):
     harness = "claude"
 
@@ -102,6 +109,21 @@ def _visible(row, kind):
     if kind not in ("user", "assistant") or any(row.get(key) for key in (
             "isMeta", "isCompactSummary", "isApiErrorMessage", "toolUseResult", "sourceToolAssistantUUID")):
         return ""
+    return _text(row, kind)
+
+
+def _summary(row):
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        content = "\n".join(block.get("text") for block in content
+                            if isinstance(block, dict) and block.get("type") == "text" and _field(block.get("text")))
+    text = _PRIVATE_BLOCK.sub("", _field(content))
+    leak = _PRIVATE_MARKUP.search(text)
+    return (text[:leak.start()] if leak else text).strip()
+
+
+def _text(row, kind):
     message = row.get("message")
     if not isinstance(message, dict) or message.get("role") != kind:
         return ""
@@ -168,8 +190,13 @@ def history(session):
                 response_id = _field(response.get("id")) if isinstance(response, dict) else ""
                 eligible = kind in ("user", "assistant") and not row.get("isMeta")
                 parent = _field(row.get("parentUuid")).lower()
+                # A compaction starts a new chain at a boundary row whose logical parent ends the one before;
+                # the summary that follows it is shown as the compaction itself.
+                logical = (_field(row.get("logicalParentUuid")).lower() or None
+                           if kind == "system" and row.get("subtype") == "compact_boundary" else False)
+                summary = _summary(row) if kind == "user" and row.get("isCompactSummary") else None
                 nodes[uid] = (parent, line, kind, _field(row.get("timestamp")), _visible(row, kind),
-                              _field(row.get("cwd")), response_id, eligible)
+                              _field(row.get("cwd")), response_id, eligible, logical, summary)
                 parents.add(parent)
         end = os.fstat(fd)
         if (start.st_size, start.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
@@ -179,37 +206,72 @@ def history(session):
     # As in the native SDK, choose the latest conversation leaf by file order,
     # following parentUuid through bookkeeping entries. A rewind can leave old
     # sibling branches in the same JSONL file.
-    tip = None
-    visited = set()
-    for leaf in nodes.keys() - parents:
-        while leaf in nodes and leaf not in visited:
-            visited.add(leaf)
-            if nodes[leaf][-1]:
-                if tip is None or nodes[leaf][1] > nodes[tip][1]:
-                    tip = leaf
-                break
-            leaf = nodes[leaf][0]
-    chain = []
-    seen = set()
+    def latest(limit=None, used=()):
+        """The latest eligible leaf, of rows before line limit when given."""
+        if limit is None:
+            leaves, below = nodes.keys() - parents, nodes
+        else:
+            below = {uid: node for uid, node in nodes.items() if node[1] < limit and uid not in used}
+            leaves = below.keys() - {node[0] for node in below.values()}
+        tip, visited = None, set()
+        for leaf in leaves:
+            while leaf in below and leaf not in visited:
+                visited.add(leaf)
+                if below[leaf][7]:
+                    if tip is None or below[leaf][1] > below[tip][1]:
+                        tip = leaf
+                    break
+                leaf = below[leaf][0]
+        return tip
+
+    # Walk back from the tip. At a compaction boundary continue with the chain before it: its logical
+    # parent, or else the latest leaf written before the boundary. Segments are collected newest first.
+    segments, used, boundaries = [], set(), set()
+    tip = latest()
     while tip in nodes:
-        if tip in seen:
-            raise Error("invalid_snapshot", "Claude transcript contains a parent cycle.")
-        seen.add(tip)
-        parent, line, role, stamp, body, directory, response, _eligible = nodes[tip]
-        if directory and not cwd:
-            cwd = directory
-        if body:
-            chain.append((line, role, stamp, body, response))
-        tip = parent
+        chain, seen, summary, root = [], set(), None, None
+        while tip in nodes and tip not in used:
+            if tip in seen:
+                raise Error("invalid_snapshot", "Claude transcript contains a parent cycle.")
+            seen.add(tip)
+            node = nodes[tip]
+            if node[5] and not cwd:
+                cwd = node[5]
+            if node[9] is not None:
+                summary = node[9]
+            elif node[4]:
+                chain.append((node[1], node[2], node[3], node[4], node[6], "message"))
+            root = tip
+            tip = node[0]
+        used |= seen
+        boundary = nodes[root] if root is not None else None
+        if boundary is None or boundary[8] is False or root in boundaries:
+            segments.append(chain)
+            break
+        boundaries.add(root)
+        chain.append((boundary[1], "summary", boundary[3], summary or "", "", "compaction"))
+        segments.append(chain)
+        logical = boundary[8]
+        tip = logical if logical in nodes and logical not in used else latest(boundary[1], used)
+        if tip is None:
+            segments.append([(boundary[1], "event", None, "[earlier history not in this transcript]", "", "gap")])
+            break
     messages = []
     chunks = set()
-    for line, role, stamp, body, response in reversed(chain):
+    shown = set()
+    for line, role, stamp, body, response, kind in (entry for chain in reversed(segments) for entry in reversed(chain)):
         if role == "assistant" and response:
             key = (response, body)
             if key in chunks:
                 continue
             chunks.add(key)
-        messages.append({"role": role, "text": body, "line": line, "timestamp": stamp or None})
+        if kind == "message":
+            # A message the harness kept verbatim across a compaction is listed once.
+            key = (role, stamp, body)
+            if key in shown:
+                continue
+            shown.add(key)
+        messages.append({"role": role, "text": body, "line": line, "timestamp": stamp or None, "kind": kind})
     info = {"harness": "claude", "session": session, "path": str(path), "cwd": cwd, "title": title,
             "snapshot_sha256": snapshot.hexdigest(), "message_count": len(messages),
             "last_time": messages[-1]["timestamp"] if messages else None}
