@@ -110,7 +110,7 @@ session-dns check-scope --text "帮我改一下 waystone 的配置" --json
 ```sh
 # 在房间内拉起新 Codex、DSH 或 AGY 会话并自动登记（默认 --harness codex，附带房间身份前言，可用 --no-preamble 关闭；加 --wait 等待本轮结束）
 session-dns spawn proj-x/backend --cwd /path/to/proj-x --role 后端实现 \
-  --model gpt-6.2-astra --effort high --task-file task.md
+  --model gpt-6.3-astra --effort high --task-file task.md
 session-dns spawn proj-x/qa --harness dsh --cwd /path/to/proj-x --role 测试与审查 \
   --name "项目 X 验收" --task-file qa-task.md --wait --timeout 1800
 

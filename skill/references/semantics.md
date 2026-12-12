@@ -60,7 +60,7 @@ Codex 的 `--model` 与 `--effort` 用于 `spawn`，省略时继承本机 Codex 
 | --- | --- | --- |
 | `gpt-6.1-terra` | 截图、界面操作、轻量代码 | `xhigh`、`max` |
 | `gpt-6.2-sol` | 常规调查、整理和可验证的实现 | `high`、`xhigh` |
-| `gpt-6.2-astra` | 复杂实现、根因追查和冲突证据判断 | `high`、`xhigh` |
+| `gpt-6.3-astra` | 复杂实现、根因追查和冲突证据判断 | `high`、`xhigh` |
 
 Codex 投递使用本机受管 App Server。默认 socket 尚未就绪时会自动启动。受管 daemon 比 Codex CLI 旧且 bridge 调用明确失败时，`session-dns` 确认没有回合在运行后更新 daemon（`codex app-server daemon update --from-cli --yes`）并重试一次。错误信息以 `It was not repaired automatically because …` 结尾时说明未能自动修复：可能有回合在运行、更新失败、更新后仍然失败，或原调用结果未确认，后一种情况要先按回执核对再决定是否重发。显式设置 `SESSION_DNS_CODEX_SOCKET` 时不做自动更新。由桥创建的持久会话即使已卸载，续发时也会在受管 App Server 上恢复。Mac 上其它来源的未加载持久会话走 Desktop 队列，由持有会话的客户端消费。它可能先显示 `offline` 并结束状态等待。出现审批或待处理标记时，在目标客户端核对。
 

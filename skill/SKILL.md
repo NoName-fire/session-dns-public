@@ -23,7 +23,7 @@ description: 跨 harness 协作入口：向本机其他 Codex / DSH 会话发消
    - 其他机器：`session-dns machine add <名称> --ssh <ssh 目的地>` 登记后，用 `session-dns send <名称>:<room>/<alias> --task-file <文件>` 派活，回信由后台跟进或 `session-dns sync` 取回，`session-dns on <名称> -- tree` 只读查看。对方会话用 `report --to <你的主机名>:<harness>:<ID>` 或 `reply` 回复你。
    - 保持房间精简：一次性排查或独立审查验收完工后，用 `session-dns leave <room>/<alias>` 退房；临时专题房间结束后用 `session-dns group archive <room>` 归档（均只移出活跃名单，不删底层对话日志）。
 
-Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.2-astra` 适合复杂实现和根因追查。
+Codex 创建时省略 `--model`、`--effort` 就沿用本机配置。显式选择时，`gpt-6.1-terra` 适合看图、界面操作和轻量任务，`gpt-6.2-sol` 适合常规实现与调查，`gpt-6.3-astra` 适合复杂实现和根因追查。
 
 使用默认 socket 时，bridge 可自动启动受管 daemon；daemon 比 Codex CLI 旧而导致 bridge 调用失败时，`session-dns` 会在没有回合运行时更新 daemon 并重试一次，无法自动修复时错误信息会给出原因和手动命令。设置了 `SESSION_DNS_CODEX_SOCKET` 时，创建 Codex 会话或投递前要确认该 socket 上的 App Server 已在监听。启用 Desktop 队列的部署中，未加载的 Desktop 会话由 Desktop 消费队列。DSH 需要本机 Desktop 或 Web 宿主的插件在线。Codex、DSH 和 AGY 支持新建和投递。AGY 经本机 `agy` CLI 建会话和续接回合，会话正被另一个 agy 进程打开时投递返回 `target_busy`。Kimi 可登记和查阅历史。Claude Code 会话（`claude:<UUID>`）可登记进房、签到和查阅主对话文本，不能排队接收全文、被 `spawn` 创建或被 `wait` 等待。会话显示在 Herdr 或 Orca 前端里时，session-dns 可以在 agent 空闲时向终端键入一行信件提示；经 Claude Code 自己的收件 socket 送达（未公开接口）默认关闭，须在 `SESSION_DNS_HOSTS` 写明 `claude-inbox`，且接收会话的设置接受来自其他会话的消息；对方忙时信件先存着，后台唤醒进程等它空闲再提示一次。`SESSION_DNS_HOSTS=` 停用前端宿主。超时或确认状态不明时，先用 `dispatches` 和 `read` 核对。
 

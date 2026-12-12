@@ -262,9 +262,11 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(runner.call_args.kwargs["input"], "--json\n例")
 
         runner.return_value = output({"status": "created", "threadId": THREAD_ID})
-        self.assertEqual(self.adapter.spawn("/repo", "model", "high")["threadId"], THREAD_ID)
+        self.assertEqual(self.adapter.spawn("/repo", "gpt-6.3-astra", "high")["threadId"], THREAD_ID)
         argv = runner.call_args.args[0]
-        self.assertEqual(argv[:6], ["fake-bridge", "new", "--cwd", "/repo", "--model=model", "--effort=high"])
+        self.assertEqual(argv[:6], [
+            "fake-bridge", "new", "--cwd", "/repo", "--model=gpt-6.3-astra", "--effort=high",
+        ])
         self.assertNotIn("input", runner.call_args.kwargs)
         self.assertEqual(runner.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
