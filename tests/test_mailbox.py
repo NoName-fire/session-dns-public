@@ -677,6 +677,170 @@ class MailboxTests(unittest.TestCase):
             "SELECT wake_count FROM dispatches WHERE target_native_id=? ORDER BY rowid",
             (CLAUDE.split(":", 1)[1],))], [True, True])
 
+    def marking(self):
+        """Give the fake Codex adapter an unread marker. Returns the started read markers' targets."""
+        self.bridge.supports_mark_read = True
+        self.bridge.mark_read.return_value = {"status": "marked", "turns": 1}
+        started = []
+
+        def detach(service, bootstrap, job, log_path, what):
+            self.assertIn("_mark_main", bootstrap)
+            self.assertEqual((what, log_path.parent.name), ("the read marker", "watch"))
+            started.append(job["target"])
+            return {"status": "started"}
+        detached = patch.object(Service, "_detach", autospec=True, side_effect=detach)
+        detached.start()
+        self.addCleanup(detached.stop)
+        return started
+
+    def test_wait_marks_a_turn_read_only_after_a_normal_end(self):
+        started = self.marking()
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        with patch("session_dns.service._WAIT_DISPATCH_START_GRACE", 0.0):
+            sent = self.lead.send("worker", "quick", wait=True, interval=0.01)
+        member, = sent["wait"]["members"]
+        self.assertEqual(member["read"], {"status": "marked", "turns": 1})
+        # The client message IDs of what session-dns delivered there tell its turns from the owner's.
+        self.bridge.mark_read.assert_called_once_with("worker", {"m"})
+        # The wait saw the end and marked it: no read marker is started.
+        self.assertEqual(started, [])
+        # A timeout, a blocked turn or an end not seen live is never marked.
+        for state in ("live:running", "live:blocked", "offline"):
+            self.bridge.probe.return_value = {"state": state}
+            waited = self.lead.wait(["worker"], timeout=0.05, interval=0.01)
+            self.assertNotIn("read", waited["members"][0])
+        self.assertEqual(self.bridge.mark_read.call_count, 1)
+        # A harness without an unread marker adds nothing.
+        self.bridge.supports_mark_read = False
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.assertNotIn("read", self.lead.wait(["worker"], interval=0.01)["members"][0])
+        # A failing marker is reported as kept, never raised.
+        self.bridge.supports_mark_read = True
+        self.bridge.mark_read.side_effect = RuntimeError("socket closed")
+        self.assertEqual(self.lead.wait(["worker"], interval=0.01)["members"][0]["read"],
+                         {"status": "kept", "reason": "Could not mark read: socket closed"})
+
+    def test_supervise_marks_read_after_an_idle_end_before_telling_the_sender(self):
+        self.marking()
+        self.idle_view(self.lead)
+        with patch.object(Service, "_start_supervisor"):
+            dispatch = self.lead.send("worker", "work", notify=True)
+        states = iter([{"state": "live:running"}, {"state": "live:idle"}])
+        self.bridge.probe.side_effect = lambda _: next(states)
+        order = []
+        self.bridge.mark_read.side_effect = lambda *_: order.append("read") or {"status": "marked", "turns": 1}
+        self.lead_bridge.send.side_effect = lambda *_, **__: order.append("told") or {
+            "status": "queued", "queue_id": "q2", "clientUserMessageId": "m2"}
+        result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["read"]), ("settled", {"status": "marked", "turns": 1}))
+        self.assertEqual(order, ["read", "told"])
+        # Not on a timeout, and not while blocked.
+        self.bridge.probe.side_effect = None
+        for state in ("live:running", "live:blocked"):
+            self.bridge.probe.return_value = {"state": state}
+            with patch.object(Service, "_start_supervisor"):
+                again = self.lead.send("worker", "more", notify=True)
+            result = self.lead.supervise(again["dispatch_id"], timeout=0.05, interval=0.01, start_grace=0)
+            self.assertEqual(result["state"], "timeout")
+            self.assertNotIn("read", result)
+        self.assertEqual(self.bridge.mark_read.call_count, 1)
+
+    def test_a_read_marker_follows_mail_nobody_else_watches(self):
+        started = self.marking()
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        receipt = self.lead.send("worker", "plain")
+        self.assertEqual(receipt["mark_read"]["status"], "started")
+        self.assertEqual(started, ["codex:worker"])
+        with patch.object(Service, "_start_supervisor"):
+            spawned = self.lead.spawn("a/child", prompt="build it", notify=False)
+        self.assertEqual(spawned["dispatch"]["mark_read"]["status"], "started")
+        self.assertEqual(started[-1], "codex:child")
+        # A report and a reply start one for the session they reach.
+        child = self.open("codex:child")
+        child.report("built", to="worker")
+        self.assertEqual(started[-1], "codex:worker")
+        message, = [m for m in self.worker.inbox()["messages"] if m["kind"] == "done"]
+        self.worker.reply(message["id"], "thanks")
+        self.assertEqual(started[-1], "codex:child")
+        count = len(started)
+        # None for a note, a duplicate, a wait that saw the end, or a send a supervisor watches.
+        self.lead.send("worker", "fyi", kind="note")
+        self.lead.send("worker", "plain", idempotency_key="k")
+        self.lead.send("worker", "plain", idempotency_key="k")
+        self.assertEqual(len(started), count + 1)
+        with patch("session_dns.service._WAIT_DISPATCH_START_GRACE", 0.0):
+            self.lead.send("worker", "quick", wait=True, interval=0.01)
+            self.bridge.spawn.return_value = {"status": "created", "threadId": "waited"}
+            self.lead.spawn("a/waited", prompt="go", wait=True, interval=0.01, notify=False)
+        with patch.object(Service, "_start_supervisor", return_value={"status": "started"}):
+            watched = self.lead.send("worker", "notify", notify=True)
+            self.bridge.spawn.return_value = {"status": "created", "threadId": "watched"}
+            self.lead.spawn("a/watched", prompt="go")
+        self.assertNotIn("mark_read", watched)
+        self.assertEqual(len(started), count + 1)
+        # A wait that timed out leaves the turn to a read marker.
+        self.worker.check()
+        self.bridge.probe.return_value = {"state": "live:running"}
+        self.lead.send("worker", "slow", wait=True, timeout=0.05, interval=0.01)
+        self.assertEqual(len(started), count + 2)
+        # SESSION_DNS_MARK_READ=0 turns it all off.
+        import dataclasses
+        quiet = self.open("agy:lead")
+        quiet.config = dataclasses.replace(self.config, mark_read=False)
+        self.assertNotIn("mark_read", quiet.send("worker", "off"))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.assertNotIn("read", quiet.wait(["worker"], interval=0.01)["members"][0])
+        self.assertEqual(quiet.mark_read(["worker"])["targets"][0]["status"], "kept")
+        self.assertEqual(len(started), count + 2)
+
+    def test_the_waker_and_nudge_start_a_read_marker_after_a_notice(self):
+        started = self.marking()
+        self.bridge.send.side_effect = Error("bridge_failed", "thread worker already has an active writer")
+        with patch.object(Service, "_start_waker", return_value={"status": "started"}):
+            stored = self.lead.send("worker", "later", form="wake")
+        self.assertEqual((stored["delivery_status"], started), ("stored", []))
+        self.bridge.send.side_effect = None
+        result = self.lead.wake_later("codex:worker", interval=0.01)
+        self.assertEqual((result["status"], result["mark_read"]["status"]), ("notified", "started"))
+        self.assertEqual(started, ["codex:worker"])
+        self.assertEqual(self.lead.nudge("worker")["mark_read"]["status"], "started")
+        self.assertEqual(started, ["codex:worker"] * 2)
+
+    def test_one_read_marker_per_target_watches_until_deliveries_stop(self):
+        self.marking()
+        marker = self.anonymous(readonly=True)
+        marker.adapters["codex"] = self.bridge
+        marker.helper = True
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        # The first end finds the thread active again, the second a delivery made meanwhile.
+        results = iter([{"status": "kept", "reason": "active"}, {"status": "marked", "turns": 1},
+                        {"status": "marked", "turns": 2}])
+
+        def mark(native_id, ours):
+            result = next(results)
+            if result.get("turns") == 1:
+                self.lead.send("worker", "meanwhile")
+            return result
+        self.bridge.mark_read.side_effect = mark
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            result = marker.mark_when_done("codex:worker", timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual((result["status"], result["rounds"], result["read"]),
+                         ("marked", 3, {"status": "marked", "turns": 2}))
+        self.assertEqual([json.loads(line)["status"] for line in log.getvalue().splitlines()],
+                         ["kept", "marked", "marked"])
+        self.assertFalse(Path(marker._mark_lock_path(Native("codex", "worker"))).exists())
+        # A running marker is enough: a second one ends at once, and a sender does not start another.
+        import fcntl
+        lock = os.open(marker._mark_lock_path(Native("codex", "worker")), os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertEqual(marker.mark_when_done("codex:worker", interval=0.01)["status"], "duplicate")
+        self.assertEqual(self.lead.send("worker", "busy")["mark_read"]["status"], "running")
+        # A turn that never ends in time, or ends in a closed window, is not marked.
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        self.bridge.probe.return_value = {"state": "live:running"}
+        self.assertEqual(marker.mark_when_done("codex:worker", timeout=0.05, interval=0.01)["status"], "timeout")
+
     def test_a_watcher_starts_whenever_the_end_was_not_seen(self):
         self.idle_view(self.lead)
         # Delivery ends unconfirmed: the message may have arrived, so the supervisor starts all the same.

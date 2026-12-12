@@ -47,6 +47,9 @@ class Config:
     orca: Optional[str] = None
     # The ssh executable that reaches other machines (SESSION_DNS_SSH).
     ssh: Optional[str] = None
+    # Whether a turn session-dns started is marked read in its harness once it ends (SESSION_DNS_MARK_READ=0
+    # turns it off).
+    mark_read: bool = True
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -71,4 +74,5 @@ class Config:
             env.get("SESSION_DNS_HERDR") or shutil.which("herdr"),
             env.get("SESSION_DNS_ORCA") or shutil.which("orca"),
             env.get("SESSION_DNS_SSH") or shutil.which("ssh"),
+            (env.get("SESSION_DNS_MARK_READ") or "").strip() != "0",
         )

@@ -39,6 +39,8 @@ _SUPERVISE_TIMEOUT = 86400.0
 _HOST_IDLE_POLLS = 2
 _HOST_IDLE_GRACE = 20.0
 _LIVE = ("live:running", "live:idle", "live:loaded", "live:blocked")
+# Ends of a turn after which its unread marker may be cleared: not a timeout, a closed window or a blocked turn.
+_READ_ENDS = ("idle", "loaded", "offline")
 
 
 def _saw_end(waited):
@@ -160,6 +162,8 @@ _WAKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
           "from session_dns.service import _wake_main; sys.exit(_wake_main())")
 _FOLLOWER = ("import sys; sys.path.insert(0, sys.argv[1]); "
              "from session_dns.service import _follow_main; sys.exit(_follow_main())")
+_MARKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
+           "from session_dns.service import _mark_main; sys.exit(_mark_main())")
 # What this build understands, as `version` reports it. Another machine needs the remote features.
 FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox")
 _REMOTE_FEATURES = ("remote-send", "outbox")
@@ -797,11 +801,12 @@ class Service:
                 state["reason"] += " " + probe["reason"]
         return {**member, **state, "last_active": meta.get("last_active"), "snippet": meta.get("snippet")}
 
-    def _wait_targets(self, refs):
+    def _wait_targets(self, refs, command="wait"):
         if isinstance(refs, str):
             refs = [refs]
+        purpose = "to wait on" if command == "wait" else f"for {command}"
         if not refs:
-            raise Error("no_wait_targets", "Provide at least one session or @group reference to wait on.")
+            raise Error("no_wait_targets", f"Provide at least one session or @group reference {purpose}.")
         caller = self._self()
         targets = []
         seen = set()
@@ -817,14 +822,14 @@ class Service:
                         seen.add(key)
                         targets.append(member)
             else:
-                self._refuse_remote(ref, None, command="wait")
+                self._refuse_remote(ref, None, command=command)
                 member = self._resolve(ref)
                 key = (member["harness"], member["native_id"])
                 if key not in seen:
                     seen.add(key)
                     targets.append(member)
         if not targets:
-            raise Error("no_wait_targets", "No target sessions to wait on.")
+            raise Error("no_wait_targets", f"No target sessions {purpose}.")
         return targets
 
     @staticmethod
@@ -883,6 +888,8 @@ class Service:
                 if isinstance(verdict, tuple):
                     entry["end"] = {"state": verdict[0], "observed": verdict[1]} if verdict[1] else None
                     settled_keys.add(key)
+                    if verdict[0] in _READ_ENDS:
+                        entry["read"] = self._settle_read(native)
                     continue
                 if verdict != "unobservable":
                     entry["unknown"] = 0
@@ -948,6 +955,8 @@ class Service:
                          "reason": "Seen through the front-end." if end["observed"]
                          else "Not seen live in this wait.", "observed": end["observed"]}
             card = self._enrich(member, True, reader, probe=probe)
+            if entry.get("read"):
+                card["read"] = entry["read"]
             enriched.append(card)
             label = self._wait_ref_label(member)
             if key in settled_keys:
@@ -963,6 +972,60 @@ class Service:
             "pending": pending,
             "members": enriched,
         }
+
+    def _marks_read(self, target):
+        """Whether a turn of target that session-dns started is marked read once it ends."""
+        adapter = self.adapters.get(target.harness)
+        # `is True`: only an adapter that declares the capability, not any object that answers every attribute.
+        return bool(self.config.mark_read) and getattr(adapter, "supports_mark_read", False) is True
+
+    @contextmanager
+    def _ledger(self):
+        """The registry as it is now. A read-only store keeps one snapshot for its life, so a read-only helper
+        that must see mail delivered after it started opens the registry again for each look."""
+        if not self.readonly:
+            with self.store.snapshot():
+                yield self.store.db
+            return
+        store = Store(self.config.db, self.config.host, readonly=True, upgrade=not self.helper)
+        try:
+            with store.snapshot():
+                yield store.db
+        finally:
+            store.close()
+
+    def _settle_read(self, target):
+        """Clear the harness's unread marker of target when session-dns started every unread turn, or None
+        when the harness has none or marking is off. Best effort: a failure is reported as kept."""
+        if not self._marks_read(target):
+            return None
+        try:
+            with self._ledger() as db:
+                ours = {row[0] for row in db.execute(
+                    "SELECT client_user_message_id FROM dispatches WHERE host=? AND target_harness=? "
+                    "AND target_native_id=? AND client_user_message_id IS NOT NULL",
+                    (self.config.host, target.harness, target.native_id))}
+            return self.adapters[target.harness].mark_read(target.native_id, ours)
+        except Exception as exc:  # noqa: BLE001 - marking read never fails what it follows.
+            return {"status": "kept", "reason": f"Could not mark read: {exc}"}
+
+    def mark_read(self, refs):
+        """Mark sessions read in their harness when session-dns started every unread turn."""
+        with self.store.snapshot():
+            targets = self._wait_targets(refs, command="mark-read")
+        results = []
+        for member in targets:
+            target = Native(member["harness"], member["native_id"])
+            adapter = self.adapters.get(target.harness)
+            if not self.config.mark_read:
+                read = {"status": "kept", "reason": "SESSION_DNS_MARK_READ=0 turns marking read off."}
+            elif self._marks_read(target):
+                read = self._settle_read(target)
+            else:
+                read = adapter.mark_read(target.native_id, set()) if adapter else {
+                    "status": "unsupported", "reason": f"{target.harness} keeps no unread marker."}
+            results.append({"target": self._wait_ref_label(member), "native": str(target), **read})
+        return {"targets": results}
 
     def status(self, ref=None, live=False):
         reader = self._reader()
@@ -1305,7 +1368,8 @@ class Service:
         if notify:
             self._require_caller("send --notify")
         try:
-            saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake)
+            saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake,
+                               mark=False)
         except Error as exc:
             raise self._watching(exc, notify) from exc
         if wait:
@@ -1315,6 +1379,9 @@ class Service:
             )
         if notify and not saved.get("deduplicated") and not (wait and _saw_end(saved["wait"])):
             saved["watch"] = self._start_supervisor(saved["dispatch_id"])
+        elif not (wait and _saw_end(saved["wait"])):
+            # The supervisor, or a wait that saw the end, marks the turn read itself.
+            self._mark_after(saved)
         return saved
 
     def _watching(self, exc, notify):
@@ -1350,7 +1417,8 @@ class Service:
                           reply_to=reply_to, origin=origin, origin_host=from_host, from_label=from_label,
                           remote_dispatch_id=from_dispatch)
 
-    def _send(self, ref, text, idempotency_key, cross_group, expected, **options):
+    def _send(self, ref, text, idempotency_key, cross_group, expected, mark=True, **options):
+        """Deliver on this machine, or hand to another. mark=False when the caller watches the turn itself."""
         with self.store.snapshot():
             away = self._destination(ref)
         if away is not None:
@@ -1362,7 +1430,24 @@ class Service:
         if notice.get("deferred"):
             notice["waker"] = self._start_waker(target)
         self._annotate(target)
+        if mark:
+            self._mark_after(saved)
         return saved
+
+    def _mark_after(self, saved):
+        """Start the read marker after a delivery that may have started a turn in a harness with an unread marker.
+
+        Not for a note, a duplicate, mail only stored, a notice a delivered one already covers, or a notice the
+        waker delivers later: the waker starts the marker once it has.
+        """
+        notice = saved.get("notice") or {}
+        if (saved.get("deduplicated") or saved.get("kind") == "note" or saved.get("form") not in ("inline", "wake")
+                or saved.get("delivery_status") not in ("queued", "completed")
+                or notice.get("coalesced") or notice.get("deferred")):
+            return
+        started = self._start_marker(Native(saved["target_harness"], saved["target_native_id"]))
+        if started:
+            saved["mark_read"] = started
 
     # Other machines
 
@@ -1724,6 +1809,10 @@ class Service:
             if status in ("queued", "completed"):
                 with self.store.write() as db:
                     db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
+        if status in ("queued", "completed") and not receipt.get("deferred"):
+            started = self._start_marker(target)
+            if started:
+                result["mark_read"] = started
         result.update(route=receipt.get("route"), delivery_status=status, queue_id=receipt.get("queue_id"),
                       client_user_message_id=receipt.get("clientUserMessageId"))
         if receipt.get("refused"):
@@ -1809,7 +1898,8 @@ class Service:
                                         reply_to=row["dispatch_id"], remote_reply_to=row["remote_dispatch_id"],
                                         follow=notify)
             else:
-                saved = self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"])
+                saved = self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"],
+                                   mark=not notify)
         except Error as exc:
             raise self._watching(exc, notify) from exc
         if notify and saved.get("form") == "remote":
@@ -1987,6 +2077,11 @@ class Service:
                 result["state"] = state
                 if shown:
                     result["observed"] = shown.name
+                if state in _READ_ENDS:
+                    read = self._settle_read(target)
+                    if read:
+                        result["read"] = read
+                        self._log({"event": "read", "target": str(target), **read})
             # The last visible message comes from the session's history, whoever observed the end.
             with self.store.snapshot():
                 member = self._wait_targets([str(target)])[0]
@@ -2184,9 +2279,12 @@ class Service:
                                 db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
                 if status != "stored":
                     self._annotate(target)
+                    marker = self._start_marker(target) if status in ("queued", "completed") else None
                     result = {"target": str(target), "status": "notified" if not failure else status,
                               "route": receipt.get("route"), "notice": text, "attempts": attempts,
                               "dispatches": [row["dispatch_id"] for row in waiting]}
+                    if marker:
+                        result["mark_read"] = marker
                     if failure:
                         result["error"] = {"code": failure.code, "message": failure.message}
                         return result
@@ -2208,6 +2306,67 @@ class Service:
         job = {"config": dataclasses.asdict(self.config), "target": str(target),
                "interval": _helper_interval(_WAKE_INTERVAL)}
         return {**record, **self._detach(_WAKER, job, log_path, "the waker")}
+
+    def _mark_lock_path(self, target):
+        digest = hashlib.sha256(f"{self.config.host}:{target}".encode()).hexdigest()[:16]
+        return f"{self.config.db}.read-{digest}.lock"
+
+    def _start_marker(self, target):
+        """Start one detached read marker for target unless one is running, or None when target's harness has
+        no unread marker or marking is off. Logs under watch/."""
+        if not self._marks_read(target):
+            return None
+        path = self._mark_lock_path(target)
+        log_path = Path(self.config.db).parent / "watch" / f"read-{Path(path).name.split('.read-')[1][:16]}.log"
+        record = {"target": str(target), "log": str(log_path)}
+        if _held(path):
+            # The running marker sees this delivery: it looks at the ledger again before it ends.
+            return {**record, "status": "running"}
+        job = {"config": dataclasses.asdict(self.config), "target": str(target),
+               "interval": _helper_interval(5.0)}
+        return {**record, **self._detach(_MARKER, job, log_path, "the read marker")}
+
+    def _delivered(self, target):
+        """What session-dns has delivered to target so far. It changes with every delivery that may start a turn."""
+        with self._ledger() as db:
+            return tuple(db.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM dispatches WHERE host=? AND target_harness=? "
+                "AND target_native_id=? AND delivery_status IN ('queued','completed')",
+                (self.config.host, target.harness, target.native_id)).fetchone())
+
+    def mark_when_done(self, target, timeout=_SUPERVISE_TIMEOUT, interval=5.0,
+                       start_grace=_WAIT_DISPATCH_START_GRACE):
+        """Watch target until its turn ends, then mark it read in its harness.
+
+        One marker runs per target, not one per delivery: a burst of mail to one session would otherwise start
+        a process per message that all watch the same turns. So the marker keeps watching while deliveries go
+        on. After each end it compares the ledger with what it saw before watching, and watches again when
+        another delivery arrived or the thread went active again. A sender that found the marker running just
+        before it let go is caught by one more look at the ledger after the lock is released.
+        """
+        target = identity.native(str(target))
+        deadline = self.clock() + timeout
+        result = {"target": str(target), "rounds": 0}
+        while True:
+            with _sole(self._mark_lock_path(target)) as sole:
+                if not sole:
+                    return {**result, "status": result.get("status", "duplicate")}
+                while True:
+                    before = self._delivered(target)
+                    try:
+                        state, _ = self._observe(target, max(0.0, deadline - self.clock()), interval, start_grace)
+                    except Error as exc:
+                        return {**result, "status": "unobserved", "error": {"code": exc.code, "message": exc.message}}
+                    if state not in _READ_ENDS:
+                        return {**result, "status": state}
+                    read = self._settle_read(target) or {"status": "unsupported"}
+                    result.update(rounds=result["rounds"] + 1, status=read["status"], read=read)
+                    self._log({"event": "read", "target": str(target), **read})
+                    again = self._delivered(target) != before
+                    if not again and read.get("reason") != "active":
+                        break
+            if self._delivered(target) == before:
+                return result
 
     def _detach(self, bootstrap, job, log_path, what):
         """Run bootstrap in a new session that outlives the CLI. Returns {"status": "started"}, or
@@ -2708,7 +2867,7 @@ class Service:
                           "When a [session-dns] notice line arrives, run session-dns check.\n\n" + prompt)
             try:
                 result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"],
-                                                header=False)
+                                                header=False, mark=False)
             except Error as exc:
                 watched = self._watching(exc, notify)
                 raise Error(exc.code, exc.message, **{**watched.details, "member": member}) from exc
@@ -2719,6 +2878,8 @@ class Service:
             # A settled --wait already told the caller; otherwise a supervisor reports the end later.
             if notify and not result["dispatch"].get("deduplicated") and not (wait and _saw_end(result["wait"])):
                 result["watch"] = self._start_supervisor(result["dispatch"]["dispatch_id"])
+            elif not (wait and _saw_end(result["wait"])):
+                self._mark_after(result["dispatch"])
         return result
 
 
@@ -2774,6 +2935,18 @@ def _wake_main():
     # The waker acts for no session. An explicit self keeps the inherited environment from naming one.
     _helper(Service(Config(**job["config"]), self_ref=job["target"]),
             lambda s: s.wake_later(job["target"], interval=job.get("interval") or _WAKE_INTERVAL))
+    return 0
+
+
+def _mark_main():
+    """Entry point of the detached read marker started by Service._start_marker."""
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    _detached()
+    print(json.dumps({"event": "started", "target": job["target"], "pid": os.getpid()}), flush=True)
+    # The marker acts for no session and sends no mail, so it opens the registry read-only.
+    service = Service(Config(**job["config"]), self_ref=job["target"], readonly=True)
+    service.remember = False
+    _helper(service, lambda s: s.mark_when_done(job["target"], interval=job.get("interval") or 5.0))
     return 0
 
 
