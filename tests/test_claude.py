@@ -275,10 +275,53 @@ class ClaudeHistoryTests(unittest.TestCase):
 
         os.environ["CLAUDE_CONFIG_DIR"] = "relative/home"
         self.error("invalid_path", claude.history, self.session)
+        # A configuration directory reached through a link is followed once, as Claude Code does.
         linked = self.root / "linked-home"
         linked.symlink_to(self.home, target_is_directory=True)
         os.environ["CLAUDE_CONFIG_DIR"] = str(linked)
-        self.error("invalid_path", claude.history, self.session)
+        self.assertEqual(claude.history(self.session)[0]["path"], str(linked / "projects/-offline-example" /
+                                                                    self.path.name))
+
+    def test_a_linked_home_is_followed_and_links_below_it_are_not(self):
+        # The owner keeps Claude Code's data elsewhere and ~/.claude is a link to it.
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        elsewhere = self.root / "volume" / "claude-data"
+        session = str(uuid4())
+        write_dialogue(elsewhere / "projects", session, ["first request", "first answer"])
+        (self.root / "user").mkdir()
+        (self.root / "user/.claude").symlink_to(elsewhere, target_is_directory=True)
+        info, messages = claude.history(session)
+        self.assertEqual(info["path"], str(self.root / "user/.claude/projects/-offline-dialogue" / f"{session}.jsonl"))
+        self.assertEqual([m["text"] for m in messages], ["first request", "first answer"])
+        from session_dns import reading
+        outline = reading.read(None, f"claude:{session}", reading.selection(outline=True))
+        self.assertEqual([row["preview"] for row in outline["outline"]], ["first request", "first answer"])
+
+        # Below the home nothing is followed: a linked transcript is refused, a linked project is not read.
+        hidden = self.root / "hidden"
+        other = str(uuid4())
+        write_dialogue(hidden, other, ["behind a link"], project="-real")
+        (elsewhere / "projects/-linked").symlink_to(hidden / "-real", target_is_directory=True)
+        self.error("session_not_found", claude.history, other)
+        (elsewhere / "projects/-offline-dialogue" / f"{other}.jsonl").symlink_to(hidden / "-real" / f"{other}.jsonl")
+        self.assertRegex(self.error("invalid_path", claude.history, other).message, "symbolic link")
+
+        # A link that leads nowhere is a missing directory, not a crash.
+        (self.root / "user/.claude").unlink()
+        (self.root / "user/.claude").symlink_to(self.root / "unplugged", target_is_directory=True)
+        self.assertRegex(self.error("session_not_found", claude.history, session).message, "does not exist")
+        (self.root / "user/.claude").unlink()
+        (self.root / "user/.claude").symlink_to(self.root / "user/.claude")
+        self.error("invalid_path", claude.history, session)
+
+        # A home that belongs to someone else stays refused, and says why.
+        (self.root / "user/.claude").unlink()
+        (self.root / "user/.claude").symlink_to(elsewhere, target_is_directory=True)
+        with patch("session_dns.adapters.claude._uid", return_value=os.getuid() + 1):
+            self.assertRegex(self.error("invalid_path", claude.history, session).message, "another user")
+        (self.root / "user/.claude").unlink()
+        (self.root / "user/.claude").write_text("not a directory")
+        self.assertRegex(self.error("invalid_path", claude.history, session).message, "not a directory")
 
     def test_session_view_reads_claude_in_process(self):
         view = SessionView(type("Config", (), {"session_view": "/missing/session-view"}))

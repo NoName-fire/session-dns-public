@@ -50,6 +50,42 @@ def _config_home():
     return home
 
 
+def _uid():
+    return os.getuid()
+
+
+def _resolved_home(home):
+    """The configuration directory with its links followed once, as Claude Code follows them, so a home kept
+    on another volume through a link works. Every link on the way and every ancestor of the result belongs to
+    this user or root, and the result is a directory of this user; links below it stay refused by the walk."""
+    try:
+        real = home.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise Error("session_not_found", f"No local main transcript: the Claude configuration directory {home} "
+                    "does not exist.") from exc
+    except (OSError, RuntimeError) as exc:
+        raise Error("invalid_path", f"Cannot resolve the Claude configuration directory {home}.") from exc
+    uid = _uid()
+    try:
+        for path in [*reversed(home.parents), home]:
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) and info.st_uid not in (uid, 0):
+                raise Error("invalid_path", f"The link {path} on the way to the Claude configuration directory "
+                            "belongs to another user.")
+        for path in reversed(real.parents):
+            if os.lstat(path).st_uid not in (uid, 0):
+                raise Error("invalid_path", f"{path}, above the Claude configuration directory, belongs to "
+                            "another user.")
+        info = os.lstat(real)
+    except OSError as exc:
+        raise Error("invalid_path", f"Cannot check the Claude configuration directory {home}.") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise Error("invalid_path", f"The Claude configuration directory {real} is not a directory.")
+    if info.st_uid != uid:
+        raise Error("invalid_path", f"The Claude configuration directory {real} belongs to another user.")
+    return real
+
+
 @contextmanager
 def _descriptor(path, flags, parent=None):
     fd = os.open(path, flags, dir_fd=parent)
@@ -65,10 +101,13 @@ def _transcript(session):
     # and file descriptors without following links; never recurse into subagents.
     filename = session + ".jsonl"
     home = _config_home()
+    # Links in the home itself are followed once; from the resolved path down, nothing is followed, so a
+    # link swapped in after resolution is refused too.
+    real = _resolved_home(home)
     try:
         with ExitStack() as stack:
-            root = stack.enter_context(_descriptor(home.anchor, _DIRECTORY))
-            for component in home.parts[1:]:
+            root = stack.enter_context(_descriptor(real.anchor, _DIRECTORY))
+            for component in real.parts[1:]:
                 root = stack.enter_context(_descriptor(component, _DIRECTORY, root))
             projects = stack.enter_context(_descriptor("projects", _DIRECTORY, root))
             found = None
