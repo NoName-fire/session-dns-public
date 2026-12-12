@@ -79,6 +79,9 @@ session-dns read proj-x/backend --from 40 --count 3
 session-dns read proj-x/backend --from 40 --pages 5
 # 其他机器上的会话
 session-dns read lab:proj-x/backend --outline
+# Claude Code 会话跨压缩读取；只列压缩行（每行带摘要字数和预览），再用 --from 读某份摘要
+session-dns read "claude:$session_id" --compactions
+session-dns read "claude:$session_id" --from 16 --count 1
 
 # 搜索单个成员或整个房间所有活跃成员
 session-dns search proj-x/backend "migration"
@@ -88,7 +91,7 @@ session-dns search @proj-x "migration"
 session-dns read "claude:$session_id" --last 5
 ```
 
-`read` 的位置选项 `--first`、`--from`、`--last` 只能选一个；`--count` 只与 `--from` 合用；`--outline` 可加 `--from` 从某一行列起，不能与 `--first`、`--last`、`--count` 合用；冲突时报用法错误并说明该用哪个。提纲的序号就是 `--from` 接受的序号。session-view 报告的上下文压缩位置在提纲里单独成行（`[compaction]`），它占一个序号；从压缩行读起时从它后面的第一条消息开始。
+`read` 的位置选项 `--first`、`--from`、`--last` 只能选一个；`--count` 只与 `--from` 合用；`--outline` 可加 `--from` 从某一行列起，不能与 `--first`、`--last`、`--count` 合用；冲突时报用法错误并说明该用哪个。提纲的序号就是 `--from` 接受的序号。上下文压缩在提纲里单独成行（`[compaction]`），占一个序号。Claude Code 会话从第一条消息读起，跨过每次压缩（沿压缩边界的 `logicalParentUuid`，文件里没有时接上边界之前最后写入的对话；边界之前没有记录时显示一行 `[earlier history not in this transcript]`），压缩行带摘要的字数和预览，`--from <该序号>` 读出摘要全文（角色为 `summary`），普通的 `--first`、`--from`、`--last` 读取中摘要也出现在原位；压缩后原样保留的消息只列一次；`search` 同样覆盖整个历史。`--compactions`（隐含 `--outline`）只列压缩行，可加 `--from` 从某一序号列起，只适用于 Claude Code 会话；session-view 只报告压缩的位置，从压缩行读起时从它后面的第一条消息开始。
 
 一页默认最多 5000 个字符。页被截断时，文本最后一行是 `Next: session-dns read <引用> …`，JSON 带同样的 `next_command`（另有 `next`，即引用之后的参数），原样运行即得下一页，在 `session-dns on <机器> --` 之后也一样能运行；引用保持调用时写的形式。Claude Code 会话的续页是 `--from <序号> [--offset <字数>] [--count N] --snapshot <SHA256>`，`--snapshot` 与上一页不一致时报 `snapshot_changed`，应从第一页重新读取；`--offset`、`--snapshot` 只适用于 Claude Code。Codex、DSH、Kimi、AGY 会话的续页是 `--cursor <令牌> [--count N]`，令牌来自 session-view。`--pages K` 在一次调用里返回最多 K 个连续页，页之间有 `--- page N ---` 分隔，末尾是最后一页的 `Next:` 行。读到结尾时最后一行说明是历史的结尾（`End of history: nothing follows.`），还是所选范围的结尾及之后从哪里接着读。JSON 保留原有键，另有 `pages`（每页的消息或提纲行）、`truncated`、`end`（`history` 或 `selection`）、`ref`，提纲读取另有 `outline` 行（`index`、`timestamp`、`role`、`kind`、`chars`、`preview`）。`<机器>:<引用>` 在那台机器上读取（经 ssh，与 `on` 相同的只读路径），`Next:` 行保留机器前缀；`search <机器>:<引用> 查询` 同样可用。只看主对话文本；工具调用和子代理请用 `session-view`（Codex、DSH、Kimi、AGY）。
 

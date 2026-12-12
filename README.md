@@ -49,7 +49,7 @@ session-dns read demo/reviewer --last 2
 session-dns dispatches
 ```
 
-要了解另一个会话做了什么，不论它是 Codex、DSH、Kimi、AGY 还是 Claude Code，都用同一套读法：`session-dns read REF --outline` 每条消息一行（序号、时间、角色、字数、预览），`--first 2` 读原始请求，`--from INDEX --count N` 读提纲里的某一段，`--pages K` 一次取多页。页被截断时末行是 `Next: session-dns read …`，原样运行即得下一页；`MACHINE:REF` 读其他机器上的会话，续页命令保留机器前缀。工具调用和子代理请用 `session-view`。
+要了解另一个会话做了什么，不论它是 Codex、DSH、Kimi、AGY 还是 Claude Code，都用同一套读法：`session-dns read REF --outline` 每条消息一行（序号、时间、角色、字数、预览），`--first 2` 读原始请求，`--from INDEX --count N` 读提纲里的某一段，`--pages K` 一次取多页。Claude Code 会话跨过上下文压缩从真正的第一条消息读起，每次压缩是一行，正文是压缩摘要，`--compactions` 只列这些行。页被截断时末行是 `Next: session-dns read …`，原样运行即得下一页；`MACHINE:REF` 读其他机器上的会话，续页命令保留机器前缀。工具调用和子代理请用 `session-view`。
 
 一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>` 和 `agy:<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
 
@@ -111,7 +111,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 发现与登记 | `suggest [QUERY] [--cwd DIR] [--include-subagents] [--timeout SECONDS]`、`join GROUP/ALIAS [self\|HARNESS:ID] [--scope DIR] [--replace] [--move]`、`leave [REF]` |
 | 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
-| 查阅 | `resolve REF`、`read REF [--outline\|--first N\|--from INDEX [--count N]\|--last N] [--pages K] [--budget-chars N]`、`search REF QUERY`、`search @GROUP QUERY`。`REF` 可写成 `MACHINE:REF` 读其他机器上的会话。截断页末行是 `Next: session-dns read …`，原样运行即得下一页 |
+| 查阅 | `resolve REF`、`read REF [--outline\|--compactions\|--first N\|--from INDEX [--count N]\|--last N] [--pages K] [--budget-chars N]`、`search REF QUERY`、`search @GROUP QUERY`。`REF` 可写成 `MACHINE:REF` 读其他机器上的会话。截断页末行是 `Next: session-dns read …`，原样运行即得下一页 |
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
 | 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
