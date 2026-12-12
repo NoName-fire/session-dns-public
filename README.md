@@ -65,7 +65,7 @@ session-dns dispatches
 - **派生关系**：`spawn` 记录由哪个成员拉起，`tree` 按这一关系显示活动成员的树。
 - **完工通知**：子会话用 `report --done '<摘要>'` 或 `--failed` 签到并通知交给它工作的会话：拉起之后有别的会话发来任务或问题时发给最新那条的发件人，否则发给拉起者。有身份的会话发出的 `inline` 任务开头带一行说明发件人、回复命令和汇报命令。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启，`reply` 回答自己拉起的会话的问题或汇报时默认开启：命令返回后由一个脱离终端的监督进程等待目标停下，若目标没有用 `report` 汇报或回复这条消息，就给发件人留一封 `settled` 信件，写明谁停了、观察到的状态、消息是否仍未读和最后一条可见消息（无论由 harness 还是前端判定结束）。harness 不能报告实时状态时（如 Claude Code），监督进程改为通过显示该会话的 Herdr 窗格或 Orca 终端观察。无法观察时只发一封信说明无法观察、不会再有停下通知以及如何自己查看；目标停在审批或问题时发一封提醒后继续观察。投递结果不明时监督进程照样启动；`--wait` 只在真正看到结束时才不再启动监督进程。监督进程的日志在注册库同目录的 `watch/` 下。
 
-- **Codex 未读标记**：Codex Desktop 会给最后几个回合由 session-dns 开启的线程显示未读圆点。这类回合正常结束后，session-dns 通过 Codex App Server 的 `thread/readState/update` 把线程标为已读：`wait` 和监督进程看到结束时自己标记，结果分别写在成员条目和日志的 `read` 字段；没有人等待的投递（不带 `--wait`、`--notify` 的 `send`、`spawn` 的首条提示、`reply`、`report`、唤醒进程稍后送达的提示、其他机器送来的信件）由每个目标一个的后台进程看到回合结束后标记，日志在 `watch/read-*.log`。只有当每个未读回合都已完成、且都由 session-dns 投递的消息开启时才标记，判断依据是账本里记录的消息 ID 或开头的 `[session-dns] `。主人自己开启的回合、失败或被中断的回合、还在运行或停在审批和问题上的回合都保留未读；`--kind note` 和重复投递不开启回合，也不标记。`SESSION_DNS_MARK_READ=0` 关闭全部标记。`mark-read REF [REF ...]` 手动按同样规则标记，接受 `@GROUP`，每个目标一行：`marked`、`read`（本来已读）、`unsupported`（harness 没有未读标记，如 Claude Code、DSH、AGY）或 `kept` 加原因；`kept` 是正常结果，退出码只在参数或查找出错时非零。Codex Desktop 在下次加载线程列表时显示变化。
+- **Codex 未读标记**：session-dns 开启的回合正常结束后，经 Codex App Server 把线程标为已读；主人开启的、失败的、仍在运行或等待回答的回合保持未读。`wait` 和监督进程自己标记，其余投递由每个目标一个的后台进程跟到回合结束再标（日志 `watch/read-*.log`）。`mark-read REF` 手动按同样规则标记，`SESSION_DNS_MARK_READ=0` 全部关闭。细节见 [宿主与模型](skill/references/harnesses.md)。
 
 session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
@@ -123,7 +123,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
 | 其他机器 | `machine add NAME --ssh DEST [--command CMD]`、`machine list`、`machine remove NAME`、`machine check NAME`、`send MACHINE:REF ... [--no-notify]`、`sync [MACHINE ...]`、`on MACHINE -- COMMAND ...`、`version` |
 
-`--json`、`--self`、`--db`、`--host` 可放在命令前后。范围判定成功时四种 verdict 的退出码都是 0，自动化应检查 JSON 的 `verdict`，仅在 `match` 时继续。操作失败返回 1，参数错误返回 2。
+`session-dns --help` 先列出日常的八条命令（`send`、`check`、`reply`、`spawn`、`report`、`wait`、`read`、`whoami`），它们各自的 `--help` 附有例子；`send`、`spawn`、`wait` 的文本输出末行 `Next:` 给出下一步命令。`--json`、`--self`、`--db`、`--host` 可放在命令前后。范围判定成功时四种 verdict 的退出码都是 0，自动化应检查 JSON 的 `verdict`，仅在 `match` 时继续。操作失败返回 1，参数错误返回 2。
 
 `suggest` 的会话发现默认共用 15 秒。即使某次查找失败，仍以退出码 0 返回匹配的房间和已获得的候选。脚本可通过 `discovery_complete`、`warnings` 与 `truncated` 区分完整结果、失败步骤和截断页。
 
@@ -139,7 +139,7 @@ Claude Code 会话用 `claude:<UUID>` 引用，调用者身份来自 `CLAUDE_COD
 
 首次写入会把 v1、v2 或 v3 注册库原地升级到 v4，保留房间、成员和旧回执。v3 给投递账本增加信箱字段，给成员增加派生关系，并新增记录前端位置的 `locations` 表；v4 增加外来发件人、发往其他机器的投递、发件箱字段和 `machines` 表。新版本可以直接只读查询 v1 到 v3，此时缺少的字段按默认值读取，v1 和 v2 的未读数为 0、`check` 为空。旧版 CLI 不支持更新的 schema，回退工具版本前需考虑这点。
 
-把 `skill/` 整个目录作为 `session-dns` Skill 放入 harness 的 Skill 目录，并确保该 harness 可以调用 CLI。创建 Codex 会话时，省略模型和推理档位会继承本机配置。 [SKILL.md](skill/SKILL.md) · [投递与等待语义](skill/references/semantics.md)
+把 `skill/` 整个目录作为 `session-dns` Skill 放入 harness 的 Skill 目录，并确保该 harness 可以调用 CLI。创建 Codex 会话时，省略模型和推理档位会继承本机配置。 [SKILL.md](skill/SKILL.md) 只讲用途和基本流程，细节在 [宿主与模型](skill/references/harnesses.md)、[命令参考](skill/references/commands.md)、[投递语义](skill/references/semantics.md) 和 `--help`。
 
 两个 bridge 各带一份 `ITEM.json`，可将完整目录复制到 Waystone 的 `items/tool/`。用 `scripts/release.py` 从指定 Git 提交打包 Python 运行时，再用 Waystone 薄 item 分发 Skill 和启动器。 [Waystone 分发指南](docs/waystone-distribution.md)
 
