@@ -38,6 +38,7 @@ items/skill/session-dns/
 │   └── session-dns
 └── references/
     ├── commands.md
+    ├── harnesses.md
     └── semantics.md
 ```
 
