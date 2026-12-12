@@ -5,11 +5,15 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
+from test_adapters import (THREAD_ID, FakeReadState, frame, read_frame, read_request, response, turn, unix_server,
+                           websocket_upgrade)
 from test_claude import write_dialogue, write_fixture
 
 
@@ -244,6 +248,118 @@ class CliTests(unittest.TestCase):
         done = self.cli("hook", event, *extra, stdin=stdin)
         self.assertEqual(done.stderr, "")
         return json.loads(done.stdout) if done.stdout else None
+
+    def app_server(self, rpc):
+        """A Codex App Server on a Unix socket that answers one connection from rpc."""
+        def handle(client, stream):
+            websocket_upgrade(client, stream)
+            init = read_request(stream)
+            client.sendall(frame(1, response(init, {})))
+            self.assertEqual(read_request(stream)["method"], "initialized")
+            while True:
+                opcode, data = read_frame(stream)
+                if opcode == 8:
+                    return
+                request = json.loads(data)
+                client.sendall(frame(1, response(request, rpc.request(request["method"], request["params"]))))
+        return unix_server(handle)
+
+    def test_mark_read_reports_each_target_and_fails_only_on_lookup(self):
+        self.create_room_and_join()
+        self.result("join", "room/worker", f"codex:{THREAD_ID}")
+        self.result("join", "room/claude", "claude:0c1d2e3f-4a5b-4c6d-8e7f-901234567890")
+        rpc = FakeReadState([turn(1, text="owner"), turn(2)], {"type": "turn", "turnId": "turn-2"})
+        with self.app_server(rpc) as socket_path:
+            self.env["SESSION_DNS_CODEX_SOCKET"] = socket_path
+            self.assertEqual(self.cli("mark-read", "worker").stdout, "room/worker: marked (1 turn)\n")
+        self.assertEqual(rpc.calls[-1][0], "thread/readState/update")
+        # The room without the caller; a thread already read is left alone, and Claude Code has no marker.
+        with self.app_server(rpc) as socket_path:
+            self.env["SESSION_DNS_CODEX_SOCKET"] = socket_path
+            targets = self.result("mark-read", "@room")["targets"]
+        self.assertEqual([(entry["target"], entry["status"]) for entry in targets],
+                         [("room/claude", "unsupported"), ("room/worker", "read")])
+        # Kept is an outcome, not a failure.
+        rpc = FakeReadState([turn(1, text="owner")], {"type": "turn", "turnId": "turn-1"})
+        with self.app_server(rpc) as socket_path:
+            self.env["SESSION_DNS_CODEX_SOCKET"] = socket_path
+            self.assertEqual(self.cli("mark-read", "worker").stdout,
+                             "room/worker: kept, turn turn-1 was not started by session-dns\n")
+        self.env["SESSION_DNS_CODEX_SOCKET"] = str(self.root / "absent.sock")
+        self.assertEqual(self.result("mark-read", "worker")["targets"][0]["status"], "kept")
+        self.env["SESSION_DNS_MARK_READ"] = "0"
+        self.assertIn("SESSION_DNS_MARK_READ=0", self.cli("mark-read", "worker").stdout)
+        del self.env["SESSION_DNS_MARK_READ"]
+        # A reference that resolves to nothing, or none at all, is an error.
+        self.assertEqual(self.result("mark-read", "nobody", expected=1)["error"]["code"], "alias_not_in_room")
+        self.assertIn("usage: session-dns mark-read", self.cli("mark-read", expected=2).stderr)
+
+    def test_a_detached_read_marker_marks_the_turn_a_send_started(self):
+        self.create_room_and_join()
+        self.result("join", "room/worker", f"codex:{THREAD_ID}")
+        # The bridge reports client message ID message-1: that, not the text, identifies the turn.
+        rpc = FakeReadState([turn(1, text="owner"), turn(2, client="message-1", text="no prefix")],
+                            {"type": "turn", "turnId": "turn-2"})
+        loaded = {"data": [THREAD_ID], "nextCursor": None}
+        lock = threading.Lock()
+
+        def answer(method, params):
+            with lock:
+                if method == "initialize":
+                    return {}
+                return loaded if method == "thread/loaded/list" else rpc.request(method, params)
+        # A short directory: a Unix socket path has a small length limit.
+        socket_path = Path(tempfile.mkdtemp(prefix="app-")) / "s"
+        self.addCleanup(lambda: socket_path.parent.rmdir())
+        self.addCleanup(lambda: socket_path.unlink(missing_ok=True))
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path))
+        listener.listen(8)
+        listener.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    client, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                with client, client.makefile("rb") as stream:
+                    client.settimeout(5)
+                    try:
+                        websocket_upgrade(client, stream)
+                        while True:
+                            opcode, data = read_frame(stream)
+                            if opcode == 8:
+                                break
+                            request = json.loads(data)
+                            if "id" in request:
+                                client.sendall(frame(1, response(request, answer(request["method"],
+                                                                                 request.get("params")))))
+                    except (OSError, EOFError, AssertionError):
+                        pass
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        self.addCleanup(listener.close)
+        self.addCleanup(server.join, 5)
+        self.addCleanup(stop.set)
+        self.env["SESSION_DNS_CODEX_SOCKET"] = str(socket_path)
+
+        receipt = self.result("send", "worker", "--task", "review it")
+        marker = receipt["mark_read"]
+        self.assertEqual((marker["status"], marker["target"]), ("started", f"codex:{THREAD_ID}"))
+        log = Path(marker["log"])
+        self.assertEqual(log.parent, self.registry.parent / "watch")
+        deadline = time.monotonic() + PATIENCE
+        while time.monotonic() < deadline and '"finished"' not in (log.read_text(encoding="utf-8")
+                                                                   if log.exists() else ""):
+            time.sleep(0.1)
+        events = self.read_log(log.relative_to(self.root))
+        self.assertEqual(events[-1]["status"], "marked", events)
+        self.assertEqual(events[-1]["read"], {"status": "marked", "turns": 1})
+        self.assertEqual([event["event"] for event in events], ["started", "read", "finished"])
+        with lock:
+            self.assertIsNone(rpc.first)
 
     def test_claude_code_hooks_tell_a_session_about_new_mail_once(self):
         session = "0c1d2e3f-4a5b-4c6d-8e7f-901234567890"

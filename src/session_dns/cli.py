@@ -15,6 +15,7 @@ from .models import Error
 _READONLY_OPERATIONS = frozenset({
     "group_list", "group_show", "resolve", "check_scope",
     "read", "search", "dispatches", "suggest", "wait", "inbox", "tree", "version", "machine_list", "on",
+    "mark_read",
 })
 _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
@@ -245,6 +246,10 @@ def _build_parser():
     wait.set_defaults(mode="all")
     wait.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
     wait.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
+
+    mark_read = command(commands, "mark-read", "Mark sessions read in their harness when session-dns started "
+                                               "every unread turn", "mark_read")
+    mark_read.add_argument("refs", nargs="+", metavar="REF|@GROUP", help="session or @group references")
 
     dispatches = command(commands, "dispatches", "List dispatch receipts", "dispatches")
     dispatches.add_argument("--limit", type=int, metavar="N", help="maximum number of receipts to show")
@@ -787,7 +792,26 @@ def _wait_result(result):
             cards += f"\n  {ref}: not seen live; a session hosted in a terminal outside Herdr and Orca may still be working"
         elif member.get("observed"):
             cards += f"\n  {ref}: {member.get('state')}, observed in {member['observed']}"
+        if member.get("read"):
+            cards += f"\n  {ref}: {_read_text(member['read'])}"
     return f"{header}\n{cards}" if cards else header
+
+
+def _read_text(read):
+    """A mark-read outcome: marked (n turns), read, unsupported, or kept with its reason."""
+    text = read["status"]
+    if read.get("turns") is not None:
+        text += f" ({read['turns']} turn{'s' if read['turns'] != 1 else ''})"
+    if read.get("reason"):
+        text += f", {read['reason']}"
+    return text
+
+
+def _mark_read_result(result):
+    lines = []
+    for entry in result["targets"]:
+        lines.append(f"{entry['target']}: {_read_text(entry)}")
+    return "\n".join(lines)
 
 
 def _spawn_result(result):
@@ -874,6 +898,7 @@ _FORMATTERS = {
     "report": _report_result,
     "tree": _tree_result,
     "wait": _wait_result,
+    "mark_read": _mark_read_result,
     "dispatches": _dispatches,
     "version": _version_result,
     "machine_add": _machine_line,
