@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from typing import Optional
 
 from ..models import Error
@@ -26,6 +27,8 @@ _PREFIX = "[session-dns] "
 # Turns per page when checking unread turns: full items can be large.
 _TURN_PAGE = 20
 _MARK_TIMEOUT = 30
+# An unfinished turn in a thread another process holds counts as running for this long after it started.
+_ELSEWHERE_TURN_MAX_AGE = 86400
 _LEGACY_NAME_ERRORS = (
     "Unknown option '--name'",
     "Unknown option '--name'.",
@@ -94,10 +97,39 @@ def _probe_thread(rpc, thread_id):
     if kind == "idle":
         return "live:idle", "App Server reports an idle thread."
     if kind == "notLoaded":
+        elsewhere = _at_work_elsewhere(rpc, thread_id)
+        if elsewhere:
+            return "live:running", elsewhere
         return "offline", "App Server knows the thread and reports it is not loaded."
     if loaded:
         return "live:loaded", "App Server lists the thread as loaded."
     return "unknown", "App Server did not report a recognized thread status."
+
+
+def _at_work_elsewhere(rpc, thread_id):
+    """Why a thread this App Server has not loaded is at work in another process, or None.
+
+    The Desktop app or a terminal session runs the turns of a thread it holds, and this App Server only reads
+    them from the saved record. Work shows there as a message waiting in the thread's queue, or as a newest
+    turn without an end time, which this App Server reports as interrupted. A process that died in the middle
+    of a turn leaves the same record, so an unfinished turn counts only while it is recent. An App Server
+    without these methods reports nothing, and the thread reads as not loaded.
+    """
+    try:
+        queued = rpc.request("thread/queue/list", {"threadId": thread_id, "limit": 1})
+        if isinstance(queued, dict) and queued.get("data"):
+            return "A queued message waits for the process that holds the thread."
+        page = rpc.request("thread/turns/list", {
+            "threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})
+    except RpcError:
+        return None
+    turns = page.get("data") if isinstance(page, dict) else None
+    turn = turns[0] if isinstance(turns, list) and turns and isinstance(turns[0], dict) else {}
+    started = turn.get("startedAt")
+    if (turn.get("status") in ("inProgress", "interrupted") and turn.get("completedAt") is None
+            and isinstance(started, (int, float)) and time.time() - started < _ELSEWHERE_TURN_MAX_AGE):
+        return "Another process is running a turn in the thread."
+    return None
 
 
 def _started_by_us(turn, ours):

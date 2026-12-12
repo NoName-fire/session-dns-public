@@ -510,6 +510,45 @@ class CodexProbeTests(unittest.TestCase):
         self.assertEqual(_probe_thread(Rpc({"type": "active", "activeFlags": []}), THREAD_ID)[0], "live:running")
         self.assertEqual(_probe_thread(Rpc({"type": "active"}), THREAD_ID)[0], "live:loaded")
 
+    def test_a_thread_at_work_in_another_process_is_running(self):
+        import time
+        from session_dns.adapters._codex_rpc import RpcError
+        from session_dns.adapters.codex import _probe_thread
+
+        class Rpc:
+            def __init__(self, queued=(), turn=None, refuse=()):
+                self.queued, self.turn, self.refuse, self.methods = list(queued), turn, refuse, []
+
+            def request(self, method, params):
+                self.methods.append(method)
+                if method in self.refuse:
+                    raise RpcError(-32601, "Method not found")
+                if method == "thread/loaded/list":
+                    return {"data": [], "nextCursor": None}
+                if method == "thread/queue/list":
+                    return {"data": self.queued, "nextCursor": None}
+                if method == "thread/turns/list":
+                    assert params["limit"] == 1 and params["itemsView"] == "notLoaded", params
+                    return {"data": [self.turn] if self.turn else [], "nextCursor": None}
+                return {"thread": {"id": THREAD_ID, "status": {"type": "notLoaded"}}}
+
+        def turn(status, started_ago, ended=False):
+            started = int(time.time() - started_ago)
+            return {"id": "t", "status": status, "startedAt": started, "completedAt": started + 1 if ended else None}
+
+        rpc = Rpc(queued=[{"id": "q"}])
+        self.assertEqual(_probe_thread(rpc, THREAD_ID), (
+            "live:running", "A queued message waits for the process that holds the thread."))
+        self.assertNotIn("thread/turns/list", rpc.methods)
+        # This App Server reads a turn another process is running as interrupted, without an end time.
+        for status in ("interrupted", "inProgress"):
+            self.assertEqual(_probe_thread(Rpc(turn=turn(status, 30)), THREAD_ID), (
+                "live:running", "Another process is running a turn in the thread."))
+        for rpc in (Rpc(), Rpc(turn=turn("completed", 30, ended=True)), Rpc(turn=turn("interrupted", 30, ended=True)),
+                    Rpc(turn=turn("interrupted", 2 * 86400)), Rpc(queued=[{"id": "q"}], refuse=("thread/queue/list",)),
+                    Rpc(turn=turn("interrupted", 30), refuse=("thread/turns/list",))):
+            self.assertEqual(_probe_thread(rpc, THREAD_ID)[0], "offline", (rpc.queued, rpc.turn, rpc.refuse))
+
 
 def turn(number, status="completed", client=None, text="[session-dns] task"):
     """A turn as thread/turns/list returns it with full items."""

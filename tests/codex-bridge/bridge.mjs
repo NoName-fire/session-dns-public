@@ -127,6 +127,34 @@ test('Desktop resumes an unloaded bridge-originated thread on the managed daemon
   assert.deepEqual(server.methods, ['thread/loaded/list', 'thread/read', 'thread/resume', 'thread/queue/add']);
 });
 
+test('Desktop queues a bridge-originated thread whose writer another process holds', async () => {
+  const server = peer({
+    'thread/loaded/list': () => ({data: []}),
+    'thread/read': () => ({thread: {id: threadId, ephemeral: false, path: '/sessions/rollout.jsonl',
+      originator: 'waystone-codex-bridge'}}),
+    'thread/resume'() { throw new Error(`thread/resume: thread ${threadId} already has an active writer`); },
+    'thread/queue/add': ack,
+  });
+  const result = await runBridge({...send, desktopQueue: true}, server.connect);
+  assert.equal(result.delivery, 'desktop-queue');
+  assert.equal(result.status, 'queued');
+  assert.equal(result.queue_id, 'queued-entry');
+  assert.equal(result.turnId, undefined);
+  assert.deepEqual(server.methods, ['thread/loaded/list', 'thread/read', 'thread/resume', 'thread/queue/add']);
+});
+
+test('a held writer still fails without the Desktop queue, and other resume errors always fail', async () => {
+  const held = peer({'thread/resume'() { throw new Error('thread/resume: thread already has an active writer'); }});
+  await assert.rejects(runBridge(send, held.connect), /active writer/);
+  assert.deepEqual(held.methods, ['thread/resume']);
+  const broken = peer({
+    'thread/loaded/list': () => ({data: [threadId]}),
+    'thread/resume'() { throw new Error('thread/resume: missing source rollout'); },
+  });
+  await assert.rejects(runBridge({...send, desktopQueue: true}, broken.connect), /missing source rollout/);
+  assert.deepEqual(broken.methods, ['thread/loaded/list', 'thread/resume']);
+});
+
 test('Desktop uses the managed subscription for a loaded thread, with unique IDs for each send', async () => {
   const server = peer({
     'thread/loaded/list': () => ({data: [threadId]}), 'thread/resume': resume, 'thread/queue/add': ack,

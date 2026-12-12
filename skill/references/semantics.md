@@ -4,7 +4,7 @@
 
 - 不加 `--live`：只看 transcript 时间戳。24 小时内有活动为 `recent`，否则或读不到为 `unknown`。
 - 加 `--live`：按宿主探测控制面。探测失败时退回 transcript 证据，并保留失败原因。
-- Codex：经 App Server 只读调用 `thread/loaded/list` 和 `thread/read`，不恢复线程。状态为 `live:running`、`live:blocked`（活动回合带 `activeFlags`，如等待审批或回答）、`live:idle`、`live:loaded`（已加载、状态未知）或 `offline`（`notLoaded`）。
+- Codex：经 App Server 只读调用 `thread/loaded/list` 和 `thread/read`，不恢复线程。状态为 `live:running`、`live:blocked`（活动回合带 `activeFlags`，如等待审批或回答）、`live:idle`、`live:loaded`（已加载、状态未知）或 `offline`（`notLoaded`）。未加载的线程再读它的队列和最新一个回合：队列里有消息在等，或最新回合还没有结束时间（由占着线程的另一个进程在运行，例如 Codex 桌面应用），状态为 `live:running`，所以 `wait` 和回合后的已读标记对这类线程同样有效。
 - AGY：session-dns 投递的回合在运行时为 `live:running`。否则有 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN` 时问本机语言服务器，没有时本机有会话记录为 `live:idle`，否则为 `offline`，此时看不到用户在 agy 里手动开启的回合。
 - DSH：经 `dsh-bridge status` 读运行中的宿主，得到 `live:running`、`live:idle` 或 `offline`。
 - Kimi、Claude Code：没有 live 状态。

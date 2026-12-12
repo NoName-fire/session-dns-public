@@ -16,9 +16,9 @@
 
 ## Codex
 
-核对：2026-12-12，Codex CLI 0.177.3，实测。
+核对：2026-12-13，Codex CLI 0.177.3，实测。
 
-- 宿主。投递走本机受管 App Server，默认 socket 未就绪时自动启动。Mac 上由 Codex 桌面应用持有的未加载会话走桌面应用的队列，由它消费。
+- 宿主。投递走本机受管 App Server，默认 socket 未就绪时自动启动。Mac 上，会话由 Codex 桌面应用创建，或它的写入权被别的进程占着（例如桌面应用打开过 session-dns 创建的会话）时，消息只放进该会话的队列，由占着它的进程执行。这种投递的回执状态为 `queued`，不等回合结束；之后 `wait` 和 `tree` 能看到它在别的进程里运行。
 - 模型。
 
   | 模型 | 适合的工作 | `--effort` |
@@ -26,7 +26,7 @@
   | `gpt-6.3-astra` | 调查、实现、验证、评审和复杂判断，默认选它 | `high` |
   | `gpt-6.1-terra` | 看图、截图、界面操作 | `medium` |
 
-- 未读标记。由 session-dns 开启的回合结束后，session-dns 把线程标为已读。未读范围里有用户自己开启的回合、失败或被中断的回合，或线程还有回合在运行、在等待审批或回答时不动。Codex 桌面应用在下次加载线程列表时显示这个变化。`session-dns mark-read <地址>` 按同样的规则手动标记，例如更早留下的标记；`SESSION_DNS_MARK_READ=0` 关闭所有标记，包括 `mark-read`。
+- 未读标记。由 session-dns 开启的回合结束后，session-dns 把线程标为已读。未读范围里有用户自己开启的回合、失败或被中断的回合，或线程还有回合在运行、在等待审批或回答时不动。Codex 桌面应用在下次加载线程列表时显示这个变化。桌面应用自己占着的会话是例外：它按自己内存里的状态显示蓝点，标记只改了记录，运行中的桌面应用仍显示蓝点。`session-dns mark-read <地址>` 按同样的规则手动标记，例如更早留下的标记；`SESSION_DNS_MARK_READ=0` 关闭所有标记，包括 `mark-read`。
 - 故障。受管 daemon 比 CLI 旧而调用失败时，session-dns 在没有回合运行时更新 daemon 并重试一次。不能自动修复时，错误信息写明原因和手动命令。
 
 ## Claude Code
@@ -43,9 +43,9 @@
 
 ## Antigravity（agy）
 
-核对：2026-12-12，实测；桌面应用的侧栏未核对。
+核对：2026-12-13，实测。
 
-- 宿主。本机的 `agy` CLI，以打印模式在后台运行。同一个会话也会出现在 Antigravity 桌面应用里。会话正被另一个 agy 进程打开时，投递返回 `target_busy`。
+- 宿主。本机的 `agy` CLI，以打印模式在后台运行。CLI 的会话存在 `~/.gemini/antigravity-cli`，Antigravity 桌面应用的会话存在 `~/.gemini/antigravity`，两边互不可见，所以 session-dns 的会话不会出现在桌面应用里。会话正被另一个 agy 进程打开时，投递返回 `target_busy`。
 - 新建。`spawn --harness agy` 先跑完一轮只回复 READY 的建会话消息，最长等 180 秒。`--model` 和 `--effort` 原样传给 agy，并用于该会话之后的每一轮。回合输出在注册库同目录的 `agy/<会话 ID>.log`，结果用 `read` 核对。
 - 模型。`agy models` 列出当前可用的型号。
 
@@ -56,7 +56,7 @@
   | `gemini-4-hydrogen-medium` | 范围明确的执行类子任务，速度和成本优先 |
   | `gemini-4-carbon-high` | 可以接受较慢响应的开放式长任务 |
 
-- 未读标记。后台回合不写入“已看”或“未读”标注，`agy conversations list` 没有未读列。CLI 没有把会话标为已读的参数或子命令。
+- 未读标记。不需要处理。后台回合不写入“已看”或“未读”标注，`agy conversations list` 没有未读列，桌面应用的侧栏里也没有这些会话。
 
 ## DSH 与 Kimi
 

@@ -39,7 +39,15 @@ async function resumeOrSelectQueue(rpc, threadId, desktopQueue) {
       return 'desktop-queue';
     }
   }
-  const {thread} = await rpc.request('thread/resume', {threadId, excludeTurns: true});
+  let thread;
+  try {
+    ({thread} = await rpc.request('thread/resume', {threadId, excludeTurns: true}));
+  } catch (error) {
+    // Another process holds the thread's writer, such as the Desktop app once it has opened a thread this
+    // bridge created. That process takes messages from the thread's queue, so add to the queue without resuming.
+    if (desktopQueue && /already has an active writer/.test(error?.message ?? '')) return 'desktop-queue';
+    throw error;
+  }
   if (thread?.id !== threadId) throw new Error('thread/resume returned a different thread');
   return 'app-server';
 }
