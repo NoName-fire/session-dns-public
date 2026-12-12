@@ -52,6 +52,24 @@ def write_fixture(projects, session, project="-offline-example"):
     return path
 
 
+def write_dialogue(projects, session, texts, project="-offline-dialogue"):
+    """Write a main conversation of visible messages only, user and assistant in turn, one minute apart."""
+    directory = projects / project
+    directory.mkdir(parents=True, exist_ok=True)
+    rows, parent = [], None
+    for number, text in enumerate(texts):
+        role = "user" if number % 2 == 0 else "assistant"
+        uid = str(uuid4())
+        content = text if role == "user" else [{"type": "text", "text": text}]
+        rows.append({"type": role, "sessionId": session, "uuid": uid, "parentUuid": parent,
+                     "timestamp": f"2026-11-24T05:{number:02d}:00.000Z", "cwd": "/offline/example",
+                     "message": {"role": role, "content": content, **({"id": f"msg-{number}"} if number % 2 else {})}})
+        parent = uid
+    path = directory / (session + ".jsonl")
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
 class ClaudeHistoryTests(unittest.TestCase):
     def setUp(self):
         parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")

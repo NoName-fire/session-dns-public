@@ -119,6 +119,27 @@ class SessionView:
     def read(self, ref: str, last: int = 5, scope: Optional[str] = None, **page) -> dict:
         return self._target("read", ref, options=("--last", str(last)), scope=scope, last=last, **page)
 
+    def page(self, ref: str, scope: Optional[str] = None, *, view=None, index=None, line=None, last=None,
+             cursor=None, budget=None) -> dict:
+        """One page of session-view read for ref: a position (index, line or last) or a cursor of an
+        earlier page. The answer must describe ref itself."""
+        options = []
+        for flag, value in (("--view", view), ("--index", index), ("--line", line), ("--last", last),
+                            ("--budget-chars", budget)):
+            if value is not None:
+                options += [flag, str(value)]
+        if cursor is None:
+            return self._target("read", ref, options=tuple(options), scope=scope)
+        target = native(ref)
+        result = self._run("read", options=("--cursor", cursor, *options), scope=scope)
+        if _descriptor_native(result) != target:
+            raise Error("session_view_target_mismatch", f"This cursor belongs to another session than {ref}.",
+                        returned_harness=result.get("harness"), returned_session=result.get("session"))
+        messages = result.get("messages")
+        if not isinstance(messages, list) or not all(map(_valid_message, messages)):
+            raise Error("session_view_invalid_output", "session-view read returned invalid messages.")
+        return result
+
     def search(self, ref: str, query: str, scope: Optional[str] = None, **page) -> dict:
         return self._target("search", ref, query, scope=scope, **page)
 

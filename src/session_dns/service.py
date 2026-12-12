@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import hosts, identity, remote, scope
+from . import hosts, identity, reading, remote, scope
 from .adapters import SessionView, adapters_for
 from .config import Config, discovery_timeout
 from .models import Error, Native
@@ -647,11 +647,19 @@ class Service:
                 find("query", query, None)
         return pages, warnings
 
-    def read(self, ref, last=5, budget=None, offset=None, snapshot=None):
-        if not isinstance(last, int) or last < 1:
-            raise Error("invalid_last", "--last must be positive.")
-        page = _page(budget, offset, snapshot)
-        return self.view.read(_target(self.resolve(ref)), last=last, scope=self._reader(), **page)
+    def read(self, ref, last=None, budget=None, offset=None, snapshot=None, outline=False, first=None, start=None,
+             count=None, cursor=None, pages=1):
+        """Pages of a session's main dialogue: the last messages (default), the outline, the first messages or
+        a range from an outline index. A truncated answer carries next_command, a session-dns read command
+        for the following page."""
+        sel = reading.selection(outline, first, start, count, last, cursor, offset, snapshot)
+        reading.check_paging(budget, pages)
+        member = self.resolve(ref)
+        result = reading.read(self.view, _target(member), sel, budget, pages, scope=self._reader())
+        result["ref"] = ref
+        if result.get("next"):
+            result["next_command"] = reading.command("read", ref, result["next"])
+        return result
 
     def search(self, ref, query, budget=None, offset=None, snapshot=None):
         _require_text(query, "Query")

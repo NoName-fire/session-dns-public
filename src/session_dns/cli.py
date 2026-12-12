@@ -59,7 +59,7 @@ def _build_parser():
         )
 
     def paging(child):
-        continued = child.add_argument_group("continuing a truncated Claude Code page")
+        continued = child.add_argument_group("page size, and continuing a Claude Code page")
         continued.add_argument("--budget-chars", dest="budget", type=int, metavar="N",
                                help="characters per page, 256 to 64000 (default: 5000)")
         continued.add_argument("--offset", type=int, metavar="N", help="characters already shown")
@@ -150,9 +150,23 @@ def _build_parser():
     resolve = command(commands, "resolve", "Resolve a session reference", "resolve")
     resolve.add_argument("ref")
 
-    read = command(commands, "read", "Read recent messages from a session", "read")
-    read.add_argument("ref")
-    read.add_argument("--last", type=int, default=5, metavar="N", help="messages to read (default: 5)")
+    read = command(commands, "read", "Read a session's main dialogue page by page: its last messages, "
+                                     "its outline, or any range", "read")
+    read.epilog = ("Start with --outline, then read --first N or --from INDEX. A truncated page ends with a Next: "
+                   "line that runs as printed, also after `session-dns on MACHINE --`. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
+                   "session-view.")
+    read.add_argument("ref", help="session to read")
+    position = read.add_argument_group("what to read (one of)")
+    position.add_argument("--outline", action="store_true",
+                          help="one line per message: index, time, role, length and a preview")
+    position.add_argument("--last", type=int, metavar="N", help="the last N messages (default: 5)")
+    position.add_argument("--first", type=int, metavar="N", help="the first N messages")
+    position.add_argument("--from", dest="start", type=int, metavar="INDEX",
+                          help="messages from this outline index (with --outline: rows from it)")
+    position.add_argument("--count", type=int, metavar="N", help="with --from: at most N messages")
+    read.add_argument("--pages", type=int, default=1, metavar="K",
+                      help="up to K consecutive pages in one answer, 1 to 20 (default: 1)")
+    read.add_argument("--cursor", metavar="TOKEN", help="continue a page (as printed in a Next: line)")
     paging(read)
 
     search = command(commands, "search", "Search a session or all active members of a group", "search")
@@ -266,8 +280,17 @@ def _build_parser():
 
 
 def _prepare_arguments(parser, args):
-    if args.operation == "read" and args.last < 1:
-        parser.error("--last must be a positive integer")
+    if args.operation == "read":
+        from .reading import MAX_PAGES, selection
+        if args.last is not None and args.last < 1:
+            parser.error("--last must be a positive integer")
+        if not 1 <= args.pages <= MAX_PAGES:
+            parser.error(f"--pages must be between 1 and {MAX_PAGES}")
+        try:
+            selection(args.outline, args.first, args.start, args.count, args.last, args.cursor, args.offset,
+                      args.snapshot)
+        except Error as exc:
+            parser.error(exc.message)
     if args.operation in ("read", "search"):
         if args.budget is not None and not 256 <= args.budget <= 64000:
             parser.error("--budget-chars must be between 256 and 64000")
@@ -525,13 +548,39 @@ def _transcript(result, collection):
     if not lines:
         lines.append(f"No {collection}")
     if result.get("next_command"):
-        lines.append(result["next_command"])
+        lines.append(f"Next: {result['next_command']}")
     return "\n\n".join(lines)
 
 
 def _read_result(result):
-    transcript = _transcript(result, "messages")
+    from .reading import outline_line
+    pages = result.get("pages")
+    if not isinstance(pages, list):
+        # An answer without pages, from an older session-dns on another machine.
+        transcript = _transcript(result, "messages")
+    else:
+        parts = []
+        for number, page in enumerate(pages, 1):
+            if len(pages) > 1:
+                parts.append(f"--- page {number} ---")
+            if "outline" in page:
+                parts.append("\n".join(outline_line(row) for row in page["outline"]) or "No messages")
+            else:
+                parts.append(_transcript({"messages": page["messages"]}, "messages"))
+        ref = result.get("ref")
+        if result.get("next_command"):
+            parts.append(f"Next: {result['next_command']}")
+        elif result.get("end") == "selection" and result.get("more_from") is not None:
+            parts.append(f"End of the requested messages. Later ones: session-dns read {ref} "
+                         f"--from {result['more_from']}")
+        elif result.get("end") == "selection":
+            parts.append(f"End of the requested messages. Later ones are listed by session-dns read {ref} --outline")
+        elif result.get("end") == "history":
+            parts.append("End of history: nothing follows.")
+        transcript = "\n\n".join(parts)
     ref = _native_ref(result)
+    if ref and result.get("machine"):
+        ref = f"{result['machine']}:{ref}"
     return f"{ref}\n\n{transcript}" if ref else transcript
 
 
@@ -666,7 +715,7 @@ def _tree_result(result):
         walk(root, 0)
     if not lines:
         return "No active members"
-    lines.append("History of a node: session-dns read <ref> --last N")
+    lines.append("History of a node: session-dns read <ref> --outline, then --first N or --from INDEX")
     return "\n".join(lines)
 
 

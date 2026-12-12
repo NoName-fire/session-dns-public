@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_claude import write_fixture
+from test_claude import write_dialogue, write_fixture
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -23,12 +23,77 @@ OTHER = "codex:30000000-0000-0000-0000-000000000000"
 
 FAKE_VIEW = '''\
 import json, os, sys
+LONG = "70000000-0000-0000-0000-000000000007"
 from datetime import datetime, timezone
 from pathlib import Path
 
 root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
 with (root / "view-calls.jsonl").open("a", encoding="utf-8") as log:
     print(json.dumps(sys.argv[1:]), file=log)
+argv = sys.argv[1:]
+
+
+def option(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+if argv[0] == "read" and (option("--cursor") or argv[1] == "codex:" + LONG):
+    # A long Codex session as session-view pages it. Outline row 3 is a compaction, so outline and text
+    # indexes differ after it; cursors are "sv_VIEW_POSITION_OFFSET".
+    rows = [{"index": i, "line": 10 + i, "timestamp": 1795497572397 + 60000 * i,
+             "role": "event" if i == 3 else ("user" if i % 2 == 0 else "assistant"),
+             "kind": "compaction" if i == 3 else "message",
+             "text": "" if i == 3 else f"message {i} " + "word " * 60} for i in range(8)]
+    if option("--cursor"):
+        view, position, offset = option("--cursor").split("_")[1:]
+        position, offset = int(position), int(offset)
+    else:
+        view, offset = option("--view") or "text", 0
+    items = rows if view == "outline" else [dict(row, index=n) for n, row in
+                                            enumerate(r for r in rows if r["kind"] == "message")]
+    if not option("--cursor"):
+        if option("--line"):
+            found = [n for n, row in enumerate(items) if str(row["line"]) == option("--line")]
+            if not found:
+                print(json.dumps({"error": "NOT_IN_VIEW", "message": "No message at this source position."}),
+                      file=sys.stderr)
+                sys.exit(1)
+            position = found[0]
+        elif option("--index"):
+            position = int(option("--index"))
+            if position >= len(items):
+                print(json.dumps({"error": "NOT_IN_VIEW", "message": "No message at this index."}),
+                      file=sys.stderr)
+                sys.exit(1)
+        elif option("--last"):
+            position = max(0, len(items) - int(option("--last")))
+        else:
+            position = 0 if view == "outline" else max(0, len(items) - 5)
+    budget, used, page = int(option("--budget-chars") or 5000), 0, []
+    while position < len(items) and used < budget:
+        row = items[position]
+        if view == "outline":
+            text = (f"line={row['line']} 2026-11-24T05:19:32Z [compaction]" if row["kind"] == "compaction" else
+                    f"line={row['line']} 2026-11-24T05:19:32Z {row['role']} chars={len(row['text'])} | "
+                    + row["text"][:90] + "…")
+            page.append({**row, "text": text, "message_chars": len(row["text"]), "continued": False,
+                         "has_more_in_message": False})
+            used += len(text)
+            position += 1
+            continue
+        piece = row["text"][offset:offset + budget - used]
+        page.append({**row, "text": piece, "offset": offset, "continued": offset > 0,
+                     "has_more_in_message": offset + len(piece) < len(row["text"])})
+        used += len(piece)
+        offset += len(piece)
+        if offset >= len(row["text"]):
+            position, offset = position + 1, 0
+    more = position < len(items)
+    cursor = f"sv_{view}_{position}_{offset}" if more else None
+    print(json.dumps({"harness": "codex", "session": LONG, "path": str(root / "long.jsonl"), "view": view,
+                      "messages": page, "has_more": more, "next_cursor": cursor,
+                      "next_command": f"/abs/session-view read --cursor {cursor}" if more else None}))
+    sys.exit(0)
 action, target = sys.argv[1:3]
 if action == "find":
     result = {"candidates": [{
@@ -426,6 +491,144 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
         self.assertEqual([g["name"] for g in self.result("group", "list")["groups"]], ["room"])
         self.assertIn("other [archived]", self.cli("group", "list", "--archived").stdout)
 
+    def next_page(self, text):
+        """The Next: line of a text page, run as printed (without its leading session-dns)."""
+        line, = [line for line in text.splitlines() if line.startswith("Next: ")]
+        words = shlex.split(line[len("Next: "):])
+        self.assertEqual(words[:2], ["session-dns", "read"])
+        return words[1:]
+
+    def test_reading_a_claude_code_session_by_outline_range_and_pages(self):
+        session = "60000000-0000-4000-8000-000000000006"
+        texts = [f"request {n}: " + "alpha beta\ngamma " * 40 if n == 0 else f"turn {n} " + "x" * 300
+                 for n in range(6)]
+        write_dialogue(self.root / ".claude/projects", session, texts)
+        self.create_room_and_join()
+        self.result("join", "room/claude", f"claude:{session}")
+
+        # The outline: index, time, role, length and a one-line preview, then the end.
+        text = self.cli("read", "claude", "--outline").stdout
+        lines = text.split("\n\n")[1].splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[0].startswith("   0  2026-11-24T05:00:00Z  user "))
+        self.assertIn(f"{len(texts[0])} chars  request 0: alpha beta gamma alpha", lines[0])
+        self.assertTrue(lines[0].endswith("…") and len(lines[0].split("chars  ", 1)[1]) == 100)
+        self.assertIn("assistant", lines[1])
+        self.assertTrue(text.rstrip().endswith("End of history: nothing follows."))
+        outline = self.result("read", "claude", "--outline")
+        self.assertEqual([row["index"] for row in outline["outline"]], list(range(6)))
+        self.assertEqual(outline["outline"][1], {"index": 1, "timestamp": "2026-11-24T05:01:00.000Z",
+                                                 "role": "assistant", "kind": "message", "chars": 307,
+                                                 "preview": texts[1][:99] + "…"})
+        # A small page of the outline continues with --outline --from, pinned to the transcript.
+        small = self.cli("read", "claude", "--outline", "--budget-chars", "256").stdout
+        follow = self.next_page(small)
+        self.assertEqual(follow[1:5], ["claude", "--outline", "--from", "1"])
+        self.assertIn("   1  2026-11-24T05:01:00Z", self.cli(*follow).stdout)
+
+        # The first message, a range from an outline index, and the end of a selection.
+        first = self.result("read", "claude", "--first", "1")
+        self.assertEqual([m["text"] for m in first["messages"]], texts[:1])
+        self.assertEqual((first["end"], first["more_from"], first["truncated"]), ("selection", 1, False))
+        self.assertNotIn("next_command", first)
+        self.assertIn("End of the requested messages. Later ones: session-dns read claude --from 1",
+                      self.cli("read", "claude", "--first", "1").stdout)
+        ranged = self.result("read", "claude", "--from", "2", "--count", "2")
+        self.assertEqual([m["text"] for m in ranged["messages"]], texts[2:4])
+        self.assertEqual(self.result("read", "claude", "--from", "4")["end"], "history")
+        self.assertEqual(self.result("read", "claude", "--from", "9", expected=1)["error"]["code"], "invalid_index")
+
+        # Pages: each Next: line reproduces the following page; --pages K returns K of them at once.
+        pages, args = [], ["read", "claude", "--from", "1", "--count", "3", "--budget-chars", "256"]
+        while True:
+            page = self.result(*args)
+            pages.append(page["messages"])
+            if not page["truncated"]:
+                self.assertEqual(page["end"], "selection")
+                break
+            args = shlex.split(page["next_command"])[1:]
+            self.assertEqual(args[:2], ["read", "claude"])
+        self.assertEqual(len(pages), 4)
+        joined = "".join(m["text"] for page in pages for m in page)
+        self.assertEqual(joined, "".join(texts[1:4]))
+        several = self.result("read", "claude", "--from", "1", "--count", "3", "--budget-chars", "256",
+                              "--pages", "3")
+        self.assertEqual([page["messages"] for page in several["pages"]], pages[:3])
+        # The Next: line of several pages is the Next: line of the last of them.
+        third = self.result("read", "claude", "--from", "1", "--count", "3", "--budget-chars", "256", "--pages", "2")
+        self.assertEqual(self.result(*shlex.split(third["next_command"])[1:])["next_command"],
+                         several["next_command"])
+        text = self.cli("read", "claude", "--from", "1", "--count", "3", "--budget-chars", "256", "--pages", "3").stdout
+        self.assertEqual(text.count("--- page "), 3)
+        last = self.cli(*self.next_page(text)).stdout
+        self.assertIn("End of the requested messages. Later ones: session-dns read claude --from 4", last)
+        # The default reads the last five messages, as before; its continuation is a Next: line too.
+        recent = self.cli("read", "claude", "--budget-chars", "256").stdout
+        self.assertIn("Next: session-dns read claude --from 1 --offset ", recent)
+        following = self.result(*self.next_page(recent))["messages"][0]
+        self.assertEqual(following["text"], texts[1][256:256 + len(following["text"])])
+
+        # Option conflicts are usage errors that say what to use instead.
+        for options, words in ((("--first", "1", "--last", "2"), "--first and --last choose different messages"),
+                               (("--outline", "--last", "2"), "--outline lists every message"),
+                               (("--count", "2"), "--count goes with --from"),
+                               (("--cursor", "sv_x", "--from", "1"), "--cursor continues a page by itself"),
+                               (("--pages", "21"), "--pages must be between 1 and 20")):
+            with self.subTest(options=options):
+                error = self.result("read", "claude", *options, expected=2)["error"]
+                self.assertEqual(error["code"], "usage_error")
+                self.assertIn(words, error["message"])
+        refused = self.result("read", "claude", "--cursor", "sv_text_1_0", expected=1)["error"]
+        self.assertIn("A Claude Code page continues with --from", refused["message"])
+
+    def test_reading_a_session_view_session_by_outline_range_and_pages(self):
+        long = "codex:70000000-0000-0000-0000-000000000007"
+        outline = self.result("read", long, "--outline")
+        self.assertEqual([(row["index"], row["kind"]) for row in outline["outline"]][2:5],
+                         [(2, "message"), (3, "compaction"), (4, "message")])
+        self.assertTrue(outline["outline"][4]["preview"].startswith("message 4 word word"))
+        self.assertEqual(outline["outline"][4]["chars"], len("message 4 " + "word " * 60))
+        text = self.cli("read", long, "--outline").stdout
+        self.assertIn("   3  2026-11-24T05:22:32Z  [compaction]", text)
+        self.assertTrue(text.rstrip().endswith("End of history: nothing follows."))
+
+        # --from takes the outline index: after the compaction, the text index differs.
+        ranged = self.result("read", long, "--from", "4", "--count", "2")
+        self.assertEqual([m["text"][:9] for m in ranged["messages"]], ["message 4", "message 5"])
+        self.assertEqual(ranged["end"], "selection")
+        calls = self.read_log("view-calls.jsonl")[-2:]
+        self.assertEqual([call[call.index("--view") + 1] if "--view" in call else None for call in calls],
+                         ["outline", None])
+        self.assertEqual(calls[1][calls[1].index("--line") + 1], "14")
+        self.assertIn("Later ones are listed by session-dns read " + long + " --outline",
+                      self.cli("read", long, "--from", "4", "--count", "2").stdout)
+        self.assertEqual(self.result("read", long, "--from", "8", expected=1)["error"]["code"], "invalid_index")
+
+        # One continuation scheme: a session-dns command with the cursor, which reproduces the next page.
+        first = self.result("read", long, "--first", "3", "--budget-chars", "256")
+        self.assertEqual(shlex.split(first["next_command"])[:4], ["session-dns", "read", long, "--cursor"])
+        self.assertNotIn("/abs/session-view", json.dumps(first["next_command"]))
+        args, texts = shlex.split(first["next_command"])[1:], [first["messages"]]
+        self.assertIn("--count", args)
+        while True:
+            page = self.result(*args)
+            texts.append(page["messages"])
+            if not page["truncated"]:
+                break
+            args = shlex.split(page["next_command"])[1:]
+        self.assertEqual(page["end"], "selection")
+        joined = "".join(m["text"] for page in texts for m in page)
+        self.assertEqual(joined, "".join(f"message {i} " + "word " * 60 for i in (0, 1, 2)))
+        several = self.result("read", long, "--first", "3", "--budget-chars", "256", "--pages", "20")
+        self.assertEqual([page["messages"] for page in several["pages"]], texts)
+        self.assertEqual((several["truncated"], several["end"]), (False, "selection"))
+        # The last page of the history says so; JSON keeps session-view's keys and gains the session-dns form.
+        recent = self.result("read", long, "--last", "1")
+        self.assertEqual((recent["end"], recent["truncated"], recent["view"]), ("history", False, "text"))
+        self.assertEqual(recent["ref"], long)
+        self.assertEqual(self.result("read", long, "--offset", "10", expected=1)["error"]["code"],
+                         "invalid_argument")
+
     def test_claude_code_room_member_history_and_paging(self):
         session = "50000000-0000-4000-8000-000000000005"
         target = f"claude:{session}"
@@ -736,7 +939,7 @@ else:
         text = self.cli("tree").stdout
         self.assertIn("room/lead | codex:10000000-0000-0000-0000-000000000000 | Coordinator | shown herdr w1:p1",
                       text)
-        self.assertTrue(text.rstrip().endswith("History of a node: session-dns read <ref> --last N"))
+        self.assertTrue(text.rstrip().endswith("History of a node: session-dns read <ref> --outline, then --first N or --from INDEX"))
         self.assertEqual(self.result("tree", "--watch", "0", expected=2)["error"]["code"], "usage_error")
         # A suite started as a background job runs with SIGINT ignored, and a child inherits that: give the
         # watcher the default disposition so the Ctrl-C below reaches it.

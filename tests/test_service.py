@@ -306,10 +306,13 @@ class ServiceTests(unittest.TestCase):
         caller.view = view = MagicMock()
         view.info.side_effect = Error("missing", "Transcript unavailable.")
         self.assertEqual(caller.whoami()["self"]["alias"], "claude")
+        view.page.return_value = {"harness": "codex", "session": "worker", "messages": [], "has_more": False}
         caller.read("worker", last=2)
-        view.read.assert_called_with("codex:worker", last=2, scope=f"manual:dns-claude-{native}")
-        caller.read("claude", offset=256, snapshot="digest")
-        view.read.assert_called_with(f"claude:{native}", last=5, scope=ANY, offset=256, snapshot="digest")
+        view.page.assert_called_with("codex:worker", scope=f"manual:dns-claude-{native}", last=2)
+        # A Claude Code page is read in this process and checked against the snapshot it continues.
+        info = {"harness": "claude", "session": native, "snapshot_sha256": "other", "last_time": None}
+        with patch("session_dns.reading.claude.history", return_value=(info, [])):
+            self.error("snapshot_changed", caller.read, "claude", offset=256, snapshot="digest")
         caller.search("claude", "needle", budget=512)
         view.search.assert_called_with(f"claude:{native}", "needle", scope=ANY, budget=512)
         view.search.reset_mock()
@@ -357,8 +360,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([r["alias"] for r in result], ["lead", "worker"])
         self.assertIn("error", result[0])
         self.assertEqual(result[1]["result"], {"matches": []})
+        self.service.view.page.return_value = {"messages": [], "has_more": False}
         self.service.read("worker", 2)
-        self.service.view.read.assert_called_with("codex:worker", last=2, scope="agy:lead")
+        self.service.view.page.assert_called_with("codex:worker", scope="agy:lead", last=2)
 
     def test_suggest_reports_truncation_independently_from_failed_stages(self):
         self.service.view.find.return_value = {
