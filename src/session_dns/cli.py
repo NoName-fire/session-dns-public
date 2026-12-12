@@ -625,7 +625,8 @@ def _receipt(result):
         parts.append("quiet note, no notice")
     elif notice.get("deferred"):
         waker = notice.get("waker") or {}
-        parts.append("target busy, notice deferred" + (f" (log {waker['log']})" if waker.get("log") else ""))
+        parts.append(_deferred(notice.get("refused") or result.get("refused"))
+                     + (f" (log {waker['log']})" if waker.get("log") else ""))
     elif result.get("form") == "wake":
         if notice.get("route"):
             parts.append(f"notice via {notice['route']}")
@@ -679,6 +680,17 @@ def _check_result(result):
     return "\n\n".join([header, *(_message_text(message) for message in messages), *scope])
 
 
+def _deferred(refused):
+    """Say why a notice waits: the target is busy, or its harness refused the delivery."""
+    if not isinstance(refused, dict):
+        return "target busy, notice deferred"
+    code = " ".join(str(refused.get("code") or "refused").split())
+    message = " ".join(str(refused.get("message") or "").split())
+    if len(message) > 160:
+        message = message[:157] + "..."
+    return f"harness refused ({code}" + (f": {message}" if message else "") + "), notice deferred"
+
+
 def _inbox_result(result):
     messages = result["messages"]
     if not messages:
@@ -689,7 +701,7 @@ def _inbox_result(result):
 def _nudge_result(result):
     route = f"via {result['route']}" if result.get("route") else "no notice route"
     if result.get("deferred"):
-        route = "target busy, notice deferred"
+        route = _deferred(result.get("refused"))
     return f"{result['target']} | {result['delivery_status']} | {route} | unread {result['unread']}"
 
 

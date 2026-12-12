@@ -495,6 +495,26 @@ class WaitTests(HostCase):
             result = self.lead.wait(["room/claude"], timeout=options.pop("timeout", 600), interval=5, **options)
         return result, result["members"][0], clock
 
+    def test_a_refused_delivery_is_not_reported_as_a_busy_target(self):
+        from session_dns.cli import _nudge_result, _receipt
+        refused = {"route": "adapter", "status": "failed", "code": "bridge_failed",
+                   "message": "thread/resume: thread 01\nalready has an active writer"}
+        sent = _receipt({"dispatch_id": "d1", "delivery_status": "stored", "form": "wake",
+                         "target_harness": "codex", "target_native_id": "01",
+                         "notice": {"deferred": True, "refused": refused}})
+        self.assertIn("harness refused (bridge_failed: thread/resume: thread 01 already has an active writer), "
+                      "notice deferred", sent)
+        self.assertNotIn("target busy", sent)
+        nudged = _nudge_result({"target": "codex:01", "delivery_status": "stored", "deferred": True,
+                                "refused": refused, "unread": 2})
+        self.assertIn("harness refused (bridge_failed", nudged)
+        self.assertNotIn("\n", nudged)
+        busy = _nudge_result({"target": "codex:01", "delivery_status": "stored", "deferred": True, "unread": 2})
+        self.assertIn("target busy, notice deferred", busy)
+        long = _nudge_result({"target": "codex:01", "delivery_status": "stored", "deferred": True, "unread": 0,
+                              "refused": {"code": "bridge_failed", "message": "x" * 400}})
+        self.assertLess(len(long), 260)
+
     def test_a_session_only_a_front_end_shows_is_waitable(self):
         result, card, clock = self.wait(["working", "working", "idle", "idle"])
         self.assertEqual((result["settled"], result["timed_out"], clock.now), (["room/claude"], False, 15.0))
