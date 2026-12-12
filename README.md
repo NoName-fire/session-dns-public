@@ -65,6 +65,8 @@ session-dns dispatches
 - **派生关系**：`spawn` 记录由哪个成员拉起，`tree` 按这一关系显示活动成员的树。
 - **完工通知**：子会话用 `report --done '<摘要>'` 或 `--failed` 签到并通知交给它工作的会话：拉起之后有别的会话发来任务或问题时发给最新那条的发件人，否则发给拉起者。有身份的会话发出的 `inline` 任务开头带一行说明发件人、回复命令和汇报命令。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启，`reply` 回答自己拉起的会话的问题或汇报时默认开启：命令返回后由一个脱离终端的监督进程等待目标停下，若目标没有用 `report` 汇报或回复这条消息，就给发件人留一封 `settled` 信件，写明谁停了、观察到的状态、消息是否仍未读和最后一条可见消息（无论由 harness 还是前端判定结束）。harness 不能报告实时状态时（如 Claude Code），监督进程改为通过显示该会话的 Herdr 窗格或 Orca 终端观察。无法观察时只发一封信说明无法观察、不会再有停下通知以及如何自己查看；目标停在审批或问题时发一封提醒后继续观察。投递结果不明时监督进程照样启动；`--wait` 只在真正看到结束时才不再启动监督进程。监督进程的日志在注册库同目录的 `watch/` 下。
 
+- **Codex 未读标记**：Codex Desktop 会给最后几个回合由 session-dns 开启的线程显示未读圆点。这类回合正常结束后，session-dns 通过 Codex App Server 的 `thread/readState/update` 把线程标为已读：`wait` 和监督进程看到结束时自己标记，结果分别写在成员条目和日志的 `read` 字段；没有人等待的投递（不带 `--wait`、`--notify` 的 `send`、`spawn` 的首条提示、`reply`、`report`、唤醒进程稍后送达的提示、其他机器送来的信件）由每个目标一个的后台进程看到回合结束后标记，日志在 `watch/read-*.log`。只有当每个未读回合都已完成、且都由 session-dns 投递的消息开启时才标记，判断依据是账本里记录的消息 ID 或开头的 `[session-dns] `。主人自己开启的回合、失败或被中断的回合、还在运行或停在审批和问题上的回合都保留未读；`--kind note` 和重复投递不开启回合，也不标记。`SESSION_DNS_MARK_READ=0` 关闭全部标记。`mark-read REF [REF ...]` 手动按同样规则标记，接受 `@GROUP`，每个目标一行：`marked`、`read`（本来已读）、`unsupported`（harness 没有未读标记，如 Claude Code、DSH、AGY）或 `kept` 加原因；`kept` 是正常结果，退出码只在参数或查找出错时非零。Codex Desktop 在下次加载线程列表时显示变化。
+
 session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 ## 前端宿主：Claude Code 收件箱、Herdr 与 Orca
@@ -117,6 +119,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
 | 派生与汇报 | `tree [REF\|@GROUP] [--live] [--watch [SECONDS]]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
+| 已读 | `mark-read REF [REF ...]`、`mark-read @GROUP`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读 |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
 | 其他机器 | `machine add NAME --ssh DEST [--command CMD]`、`machine list`、`machine remove NAME`、`machine check NAME`、`send MACHINE:REF ... [--no-notify]`、`sync [MACHINE ...]`、`on MACHINE -- COMMAND ...`、`version` |
 
@@ -128,7 +131,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 
 ## 配置、Skill 与分发
 
-默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用已安装的 `herdr`、`orca`，`claude-inbox` 须写明才启用；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HELPER_INTERVAL` 调小后台进程的轮询间隔，供测试使用；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
+默认数据库为 `~/.local/share/session-dns/registry.sqlite3`。`SESSION_DNS_HOSTS` 用逗号分隔启用的宿主（`claude-inbox`、`herdr`、`orca`），空值表示停用，未设置时启用已安装的 `herdr`、`orca`，`claude-inbox` 须写明才启用；`SESSION_DNS_SSH` 指定 ssh 可执行文件；`SESSION_DNS_HELPER_INTERVAL` 调小后台进程的轮询间隔，供测试使用；`SESSION_DNS_MARK_READ=0` 关闭 Codex 未读标记的清除；`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA` 指定前端可执行文件，未设置时从 PATH 查找。`SESSION_DNS_DB`、`SESSION_DNS_HOST` 可覆盖注册库和主机名。二进制优先使用 `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE` 指定的路径，其次搜索 PATH。`SESSION_DNS_CODEX_SOCKET` 与 `SESSION_DNS_DSH_SOCKET` 覆盖 Codex / DSH Unix socket。`SESSION_DNS_AGY` 指定 `agy` 可执行文件，未设置时从 PATH 查找。AGY 实时探测读取当前进程的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。
 
 Codex、DSH、AGY 和 Kimi 的历史均可通过 `session-view` 查阅。Codex 与 DSH 支持创建、排队投递与实时状态探测。AGY 通过 `agy` CLI 创建会话和排队投递：`spawn --harness agy` 用一条只需回复 READY 的首条消息建会话，`send` 在后台以 `agy --conversation <UUID>` 续接一轮，同一会话的多次投递依次执行。回合锁、日志与建会话记录保存在注册库同目录的 `agy/` 下。会话正被另一个 agy 进程打开时返回 `target_busy`。在 agy 内运行时实时状态仍来自语言服务器，其他环境下来自回合锁与本机会话记录。
 

@@ -46,6 +46,7 @@
   - 无法观察：探测连续 3 次为 `unknown`、只报 `offline` 且从未见过 live、harness 不能探测且没有前端显示、窗格一开始就已消失，或远程目标满 24 小时仍无法观察时，发一封不声称停下的信：`<目标> cannot be observed after message <id>: <原因>. No stop notice will follow; check with session-dns status <目标> --live or session-dns read <目标>.`（远程目标给出 `session-dns on <机器> -- …`）。幂等键同为 `settled-<dispatch>`，因此每条消息只有一封。
   - 等待审批或问题：Codex 线程处于活动回合且带 `activeFlags`（`live:blocked`），或前端报告停在对话框时，不算结束，只发一次 `<目标> is waiting at an approval or question after message <id>; still watching.`（幂等键 `blocked-<dispatch>`），然后继续观察。
   - 何时启动：`send --notify`、`spawn`（调用者有身份时默认）、`reply --notify`。投递以错误结束但消息可能已到达（`unknown`、`wake_unconfirmed`、远程 `unknown`）时照样启动，错误详情带 `watch`；`failed` 不启动。`--wait` 只有在看到真正的结束时才省掉监督进程：超时、目标未被看到运行（`"observed": false`）或停在审批时仍会启动。`reply` 在回答自己拉起的会话发来的 `question`、`settled` 或 `done` 时默认开启（回答会让它继续工作），其余默认关闭，`--no-notify` 关闭。
+- **Codex 未读标记**：`wait` 和监督进程看到正常结束后、无人等待的投递由每个目标一个的后台进程（日志 `watch/read-*.log`）在回合结束后，经 App Server 的 `thread/readState/update` 把 Codex 线程标为已读，前提是每个未读回合都已 `completed` 且由 session-dns 投递的消息开启（账本里的 `client_user_message_id` 或开头的 `[session-dns] `），否则保持未读（主人开启的、失败的、仍在运行或等待回答的回合），`SESSION_DNS_MARK_READ=0` 全部关闭，Codex Desktop 在下次加载线程列表时显示变化。
 - **不打断回合**：提示和信件同样只在回合边界排队或留待 `check`，session-dns 从不 `steer` 正在运行的回合。
 
 ### Claude Code hooks

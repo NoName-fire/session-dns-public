@@ -127,6 +127,9 @@ session-dns wait proj-x/backend proj-x/qa --all --timeout 1800
 session-dns wait @proj-x --any --interval 5
 session-dns wait "codex:$thread_id" "dsh:$session_id" --all
 
+# session-dns 开启的未读回合都已完成时把 Codex 线程标为已读（marked、read、unsupported 或 kept 加原因；kept 也以 0 退出，SESSION_DNS_MARK_READ=0 关闭）
+session-dns mark-read proj-x/backend @proj-x
+
 # 查看最近投递回执（可用 --limit 限制条数）
 session-dns dispatches --limit 10
 
