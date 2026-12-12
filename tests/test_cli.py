@@ -449,6 +449,40 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(words[:2], ["session-dns", name])
                 self.assertEqual(parser.parse_args(words[1:]).operation, name, example)
 
+    def test_text_output_says_what_to_do_next(self):
+        self.create_room_and_join()
+        self.result("join", "room/worker", OTHER)
+        self.env["SESSION_DNS_MARK_READ"] = "0"
+        task = self.cli("send", "worker", "review it").stdout.splitlines()
+        self.assertEqual(task[-1], f"Next: session-dns wait {OTHER}, or carry on: its report arrives as mail "
+                                   "(session-dns check).")
+        question = self.cli("send", "worker", "which branch?", "--kind", "question").stdout
+        self.assertTrue(question.endswith("Next: the answer arrives as mail; run session-dns check when its notice "
+                                          "comes.\n"), question)
+        self.assertNotIn("Next:", self.cli("send", "worker", "fyi", "--kind", "note").stdout)
+        # A terminal without an identity hears nothing back: it can only wait.
+        del self.env["CODEX_THREAD_ID"]
+        self.assertTrue(self.cli("send", OTHER, "from a terminal").stdout.endswith(f"Next: session-dns wait {OTHER}\n"))
+        self.assertNotIn("Next:", self.cli("send", OTHER, "huh?", "--kind", "question").stdout)
+        # JSON stays as it was.
+        self.assertNotIn("Next", json.dumps(self.result("send", OTHER, "plain")))
+        self.env["CODEX_THREAD_ID"] = CALLER.split(":", 1)[1]
+        spawned = self.cli("spawn", "room/child", "--prompt", "build it", "--no-notify").stdout.splitlines()
+        self.assertEqual(spawned[-1], "Next: session-dns wait room/child, or carry on: it reports with session-dns "
+                                      "report, which arrives as mail (session-dns check).")
+        self.assertEqual(sum(line.startswith("Next:") for line in spawned), 1)
+
+        sys.path.insert(0, str(WORKSPACE / "src"))
+        from session_dns.cli import _wait_result
+        member = {"group_name": "room", "alias": "worker", "harness": "codex", "native_id": "w", "state": "idle"}
+        settled = {"timed_out": False, "settled": ["room/worker"], "pending": [], "members": [member]}
+        self.assertTrue(_wait_result(settled).endswith("\nNext: session-dns read room/worker --last 3"))
+        timed_out = {**settled, "timed_out": True, "settled": [], "pending": ["room/worker"]}
+        self.assertTrue(_wait_result(timed_out).endswith(
+            "\nNext: session-dns wait room/worker, or session-dns read room/worker --last 3"))
+        blocked = {**settled, "members": [{**member, "state": "blocked"}]}
+        self.assertNotIn("Next:", _wait_result(blocked))
+
     def test_common_options_and_readonly_suggest(self):
         suggestion = self.result("suggest", "room")
         self.assertEqual(suggestion["sessions"][0]["title"], "Unassigned peer")

@@ -683,7 +683,23 @@ def _search_result(result):
     return "\n\n".join(lines) or "No sessions to search"
 
 
-def _receipt(result):
+def _next_after_send(result):
+    """The Next: line after a task or question was sent, or None when nothing follows from it."""
+    if (result.get("wait") or result.get("deduplicated") or result.get("kind") not in (None, "task", "question")
+            or result.get("delivery_status") not in ("queued", "completed", "stored")):
+        return None
+    # Mail comes back only to a sender with an identity; a terminal can only wait.
+    sender = bool(result.get("from_native_id"))
+    if result.get("kind") == "question":
+        return "Next: the answer arrives as mail; run session-dns check when its notice comes." if sender else None
+    mail = "its report arrives as mail (session-dns check)"
+    if result.get("form") in ("remote", "outbox"):
+        return f"Next: {mail}." if sender else None
+    target = f"{result['target_harness']}:{result['target_native_id']}"
+    return f"Next: session-dns wait {target}" + (f", or carry on: {mail}." if sender else "")
+
+
+def _receipt(result, next_line=True):
     dispatch_id = result.get("dispatch_id", result.get("id"))
     parts = [f"{dispatch_id} | {result['delivery_status']}"]
     if result.get("form") == "remote":
@@ -725,7 +741,8 @@ def _receipt(result):
         line += "\n" + _watch_line(result["watch"])
     if result.get("wait"):
         return f"{line}\n{_wait_result(result['wait'])}"
-    return line
+    following = _next_after_send(result) if next_line else None
+    return f"{line}\n{following}" if following else line
 
 
 def _watch_line(watch):
@@ -869,7 +886,18 @@ def _wait_result(result):
             cards += f"\n  {ref}: {member.get('state')}, observed in {member['observed']}"
         if member.get("read"):
             cards += f"\n  {ref}: {_read_text(member['read'])}"
-    return f"{header}\n{cards}" if cards else header
+    blocked = {_member_ref(m) or _native_ref(m) for m in result.get("members", []) if m.get("state") == "blocked"}
+    readable = [ref for ref in settled if ref not in blocked]
+    if result.get("timed_out") and pending:
+        following = f"Next: session-dns wait {' '.join(pending)}, or session-dns read {pending[0]} --last 3"
+    elif len(readable) == 1:
+        following = f"Next: session-dns read {readable[0]} --last 3"
+    elif readable:
+        following = f"Next: session-dns read REF --last 3, for REF in {', '.join(readable)}"
+    else:
+        following = None
+    text = f"{header}\n{cards}" if cards else header
+    return f"{text}\n{following}" if following else text
 
 
 def _read_text(read):
@@ -891,12 +919,18 @@ def _mark_read_result(result):
 
 def _spawn_result(result):
     lines = [_binding_result(result)]
+    ref = _member_ref(result["member"]) or _native_ref(result["member"])
     if result.get("dispatch"):
-        lines.append(_receipt(result["dispatch"]))
+        lines.append(_receipt(result["dispatch"], next_line=False))
     if result.get("wait"):
         lines.append(_wait_result(result["wait"]))
     if result.get("watch"):
         lines.append(_watch_line(result["watch"]))
+    if not result.get("dispatch"):
+        lines.append(f"Next: session-dns send {ref} '<task>'")
+    elif not result.get("wait"):
+        lines.append(f"Next: session-dns wait {ref}, or carry on: it reports with session-dns report, "
+                     "which arrives as mail (session-dns check).")
     return "\n".join(lines)
 
 
