@@ -425,6 +425,30 @@ class CliTests(unittest.TestCase):
         self.assertEqual(missing_file["error"]["code"], "input_error")
         self.assertFalse(self.registry.parent.exists())
 
+    def test_help_lists_everyday_commands_first_and_each_has_real_examples(self):
+        sys.path.insert(0, str(WORKSPACE / "src"))
+        from session_dns import cli
+        parser = cli._build_parser()
+        text = self.cli("--help").stdout
+        listed = [line.split()[0] for line in text.split("everyday commands:", 1)[1].splitlines()
+                  if line.startswith("  ") and not line.startswith("   ")]
+        names = set(parser._subparsers._group_actions[0].choices)
+        # Every command once, the eight everyday ones first.
+        self.assertEqual((sorted(listed), listed[:8]), (sorted(names), list(cli.EVERYDAY)))
+        # No command: only the everyday list, with today's exit code.
+        bare = self.cli(expected=2)
+        self.assertIn("everyday commands:", bare.stderr)
+        self.assertNotIn("mark-read", bare.stderr)
+        self.assertEqual(self.result(expected=2)["error"]["code"], "usage_error")
+        for name in cli.EVERYDAY:
+            examples = [line.strip() for line in self.cli(name, "--help").stdout.split("examples:\n", 1)[1]
+                        .splitlines() if line.strip()]
+            self.assertTrue(2 <= len(examples) <= 4, (name, examples))
+            for example in examples:
+                words = shlex.split(example.replace("<UUID>", SPAWNED).replace("<ID>", "message-id"))
+                self.assertEqual(words[:2], ["session-dns", name])
+                self.assertEqual(parser.parse_args(words[1:]).operation, name, example)
+
     def test_common_options_and_readonly_suggest(self):
         suggestion = self.result("suggest", "room")
         self.assertEqual(suggestion["sessions"][0]["title"], "Unassigned peer")

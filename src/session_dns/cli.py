@@ -20,6 +20,74 @@ _READONLY_OPERATIONS = frozenset({
 _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
 
+# The commands an agent uses every day, listed first in --help and alone when no command is given.
+EVERYDAY = ("send", "check", "reply", "spawn", "report", "wait", "read", "whoami")
+_TOPICS = (
+    ("rooms and members", ("group", "join", "leave", "suggest", "checkin")),
+    ("status and reading", ("status", "resolve", "search", "tree", "inbox", "dispatches")),
+    ("scope", ("check-scope",)),
+    ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook")),
+    ("other machines", ("machine", "sync", "on", "outbox", "version")),
+)
+_EXAMPLES = {
+    "send": """\
+examples:
+  session-dns send room/reviewer 'Review the diff on this branch.'
+  session-dns send codex:<UUID> --task-file task.md --wait
+  session-dns send room/lead --kind question 'Which branch should the fix go to?'
+  session-dns send room/lead --kind note 'Main is merged; no answer needed.'""",
+    "check": """\
+examples:
+  session-dns check
+  session-dns check --peek --json""",
+    "reply": """\
+examples:
+  session-dns reply <ID> 'The migration scripts are in scripts/migrate/.'
+  session-dns reply <ID> --task-file answer.md
+  session-dns reply <ID> 'Run the tests first.' --no-notify""",
+    "spawn": """\
+examples:
+  session-dns spawn room/reviewer --cwd . --role reviewer --task-file review.md
+  session-dns spawn room/ui --model gpt-6.1-terra --effort medium --prompt 'Check the screenshots in docs/.'
+  session-dns spawn room/helper --harness agy --prompt 'Summarize the open issues.' --wait""",
+    "report": """\
+examples:
+  session-dns report --done 'The interface is changed and the unit tests pass.' --handoff 'Run the regression suite.'
+  session-dns report --failed 'No access to the database.' --to room/lead""",
+    "wait": """\
+examples:
+  session-dns wait room/backend room/qa --timeout 1800
+  session-dns wait @room --any
+  session-dns wait codex:<UUID> --json""",
+    "read": """\
+Start with --outline, then read --first N or --from INDEX. A truncated page ends with a Next: line
+that runs as printed, also after `session-dns on MACHINE --`; MACHINE:REF reads a session on another
+machine. A Claude Code session is read across its compactions; each one is a row whose text is the
+summary, so --compactions gives a short overview. Tool calls and subagents of Codex, DSH, Kimi and
+AGY sessions: session-view.
+
+examples:
+  session-dns read room/backend --outline
+  session-dns read room/backend --first 2
+  session-dns read room/backend --from 40 --count 3 --pages 2
+  session-dns read lab:room/backend --last 3""",
+    "whoami": """\
+examples:
+  session-dns whoami
+  session-dns whoami --live --json""",
+}
+
+
+def _command_list(listing, everyday_only=False):
+    """The command list of --help: the everyday commands first, then the rest by topic."""
+    width = max(len(name) for name in listing) + 2
+    sections = [("everyday commands", EVERYDAY)]
+    if not everyday_only:
+        sections += list(_TOPICS)
+    return "\n\n".join(f"{title}:\n" + "\n".join(f"  {name:<{width}}{listing[name]}" for name in names)
+                       for title, names in sections)
+
+
 class UsageError(Exception):
     def __init__(self, parser, message):
         super().__init__(message)
@@ -42,12 +110,22 @@ def _build_parser():
         description="Register, inspect, and route work between agent sessions.",
         parents=[common],
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    commands = parser.add_subparsers(title="commands", dest="command", required=True)
+    commands = parser.add_subparsers(title="commands", dest="command", required=True, metavar="command",
+                                     help="one of the commands listed below")
+    listing = {}
 
     def command(parent, name, help_text, operation=None):
+        options = {"help": help_text}
+        if parent is commands:
+            # Listed by topic in the epilog instead of argparse's own alphabet-free list.
+            listing[name] = help_text
+            options = {}
+        if name in _EXAMPLES and parent is commands:
+            options.update(epilog=_EXAMPLES[name], formatter_class=argparse.RawDescriptionHelpFormatter)
         child = parent.add_parser(
-            name, help=help_text, description=help_text, parents=[common], allow_abbrev=False,
+            name, description=help_text, parents=[common], allow_abbrev=False, **options,
         )
         if operation is not None:
             child.set_defaults(operation=operation, usage_parser=child)
@@ -153,11 +231,6 @@ def _build_parser():
 
     read = command(commands, "read", "Read a session's main dialogue page by page: its last messages, "
                                      "its outline, or any range", "read")
-    read.epilog = ("Start with --outline, then read --first N or --from INDEX. A truncated page ends with a Next: "
-                   "line that runs as printed, also after `session-dns on MACHINE --`; MACHINE:REF reads a session "
-                   "on another machine. A Claude Code session is read across its compactions; each one is a row whose "
-                   "text is the summary, so --compactions gives a short overview. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
-                   "session-view.")
     read.add_argument("ref", help="session to read; MACHINE:REF reads on another machine")
     position = read.add_argument_group("what to read (one of)")
     position.add_argument("--outline", action="store_true",
@@ -286,6 +359,8 @@ def _build_parser():
     on = command(commands, "on", "Run a read-only command on another machine", "on")
     on.add_argument("machine")
     on.add_argument("args", nargs=argparse.REMAINDER, metavar="-- COMMAND ...")
+    parser.epilog = _command_list(listing) + "\n\nRun `session-dns COMMAND --help` for a command's options."
+    parser.everyday = _command_list(listing, everyday_only=True)
     return parser
 
 
@@ -957,6 +1032,11 @@ def main(argv=None):
         json_output = getattr(args, "json", False)
         _prepare_arguments(vars(args).pop("usage_parser"), args)
     except UsageError as error:
+        if not json_output and error.parser is parser and "required: command" in str(error):
+            # No command at all: the everyday commands, not an error message.
+            parser.print_usage(sys.stderr)
+            print(f"\n{parser.everyday}\n\nRun `session-dns --help` for all commands.", file=sys.stderr)
+            return 2
         if not json_output:
             error.parser.print_usage(sys.stderr)
         _print_error("usage_error", str(error), None, json_output)
