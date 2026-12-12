@@ -21,6 +21,7 @@ from session_dns.models import Error
 from session_dns.service import Service, _backoff, _helper
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude import write_dialogue  # noqa: E402
 from test_hosts import FAKE_HERDR, agent  # noqa: E402
 
 CLI = [sys.executable, str(ROOT / "bin/session-dns")]
@@ -331,6 +332,42 @@ class MailTests(RemoteCase):
         back = self.lead.reply(answer["id"], "thanks")
         direct = self.beta("reply", back["remote_dispatch_id"], "welcome", identity="session-worker")
         self.assertEqual((direct["form"], direct["delivery_status"]), ("remote", "queued"))
+
+    def test_read_and_search_a_session_there_and_continue_from_here(self):
+        session = "60000000-0000-4000-8000-000000000006"
+        texts = [f"turn {n} " + "y" * 300 for n in range(4)]
+        write_dialogue(self.path / "beta-claude" / "projects", session, texts)
+        self.beta_env["CLAUDE_CONFIG_DIR"] = str(self.path / "beta-claude")
+        self.machines({})
+        there = f"beta:claude:{session}"
+        page = self.lead.read(there, first=2, budget=256)
+        self.assertEqual((page["ref"], page["machine"], page["messages"][0]["text"]), (there, "beta", texts[0][:256]))
+        words = shlex.split(page["next_command"])
+        self.assertEqual(words[:5], ["session-dns", "read", there, "--from", "0"])
+        # The Next: line runs here as printed and reads the following page there.
+        self.lead.close()
+        text = self.alpha_cli(*words[1:]).stdout
+        self.assertTrue(text.startswith(f"beta:claude:{session}\n\n"))
+        self.assertIn(texts[0][256:], text)
+        self.assertIn(f"Next: session-dns read {there} --from 1 --offset ", text)
+        outline = json.loads(self.alpha_cli("--json", "read", there, "--outline").stdout)
+        self.assertEqual([row["index"] for row in outline["outline"]], [0, 1, 2, 3])
+        # Through on, the Next: line names the session as that machine does, so it runs after on again.
+        shown = self.alpha_cli("on", "beta", "--", "read", f"claude:{session}", "--first", "2",
+                               "--budget-chars", "256").stdout
+        line, = [line for line in shown.splitlines() if line.startswith("Next: ")]
+        again = shlex.split(line[len("Next: "):])
+        self.assertEqual(again[:3], ["session-dns", "read", f"claude:{session}"])
+        self.assertIn(texts[0][256:], self.alpha_cli("on", "beta", "--", *again[1:]).stdout)
+        # search works the same way, and so does its continuation.
+        found = self.service("dsh:session-lead").search(there, "turn", budget=256)["results"][0]
+        self.assertEqual(found["target"], there)
+        words = shlex.split(found["result"]["next_command"])
+        self.assertEqual(words[:4], ["session-dns", "search", there, "turn"])
+        rest = json.loads(self.alpha_cli("--json", *words[1:]).stdout)["results"][0]["result"]
+        self.assertEqual(rest["matches"][0]["char_offset"], 256)
+        missing = self.error("invalid_index", self.service("dsh:session-lead").read, there, start=9)
+        self.assertEqual(missing.details["machine"], "beta")
 
     def test_on_runs_only_read_only_commands_there(self):
         self.lead.close()

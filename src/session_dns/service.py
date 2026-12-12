@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -651,9 +652,16 @@ class Service:
              count=None, cursor=None, pages=1):
         """Pages of a session's main dialogue: the last messages (default), the outline, the first messages or
         a range from an outline index. A truncated answer carries next_command, a session-dns read command
-        for the following page."""
+        for the following page; MACHINE:REF reads on that machine and keeps the prefix in it."""
         sel = reading.selection(outline, first, start, count, last, cursor, offset, snapshot)
         reading.check_paging(budget, pages)
+        with self.store.snapshot():
+            destination = self._destination(ref) if ":" in ref else None
+        if destination and destination[0] == "remote":
+            _, machine, rest = destination
+            result = remote.json_call(self.config, machine, ["read", rest, *reading.arguments(sel, budget, pages)],
+                                      timeout=120)
+            return self._remote_page(result, "read", machine["name"], rest)
         member = self.resolve(ref)
         result = reading.read(self.view, _target(member), sel, budget, pages, scope=self._reader())
         result["ref"] = ref
@@ -661,11 +669,41 @@ class Service:
             result["next_command"] = reading.command("read", ref, result["next"])
         return result
 
+    @staticmethod
+    def _remote_page(result, action, machine, ref):
+        """A page another machine read: its continuation runs from here, with the MACHINE: prefix."""
+        prefixed = f"{machine}:{ref}"
+        result.update(ref=prefixed, machine=machine)
+        if isinstance(result.get("next"), list):
+            result["next_command"] = reading.command(action, prefixed, result["next"])
+        elif isinstance(result.get("next_command"), str):
+            # A Claude Code search page names the session natively; prefix that reference.
+            words = shlex.split(result["next_command"])
+            if words[:2] == ["session-dns", action]:
+                native = f"{result.get('harness')}:{result.get('session')}"
+                words = [f"{machine}:{word}" if word in (native, ref) else word for word in words]
+                result["next_command"] = shlex.join(words)
+        return result
+
     def search(self, ref, query, budget=None, offset=None, snapshot=None):
         _require_text(query, "Query")
         reader = self._reader()
         page = _page(budget, offset, snapshot)
         if not ref.startswith("@"):
+            with self.store.snapshot():
+                destination = self._destination(ref) if ":" in ref else None
+            if destination and destination[0] == "remote":
+                _, machine, rest = destination
+                args = ["search"]
+                for key, flag in (("budget", "--budget-chars"), ("offset", "--offset"), ("snapshot", "--snapshot")):
+                    if key in page:
+                        args += [flag, str(page[key])]
+                result = remote.json_call(self.config, machine, [*args, "--", rest, query], timeout=120)
+                for entry in result.get("results", []):
+                    if isinstance(entry.get("result"), dict):
+                        self._remote_page(entry["result"], "search", machine["name"], rest)
+                        entry["target"] = f"{machine['name']}:{entry.get('target')}"
+                return result
             member = self.resolve(ref)
             return {"results": [{"target": _target(member),
                                  "result": self.view.search(_target(member), query, scope=reader, **page)}]}

@@ -71,7 +71,8 @@ def run(config, machine, args, stdin=None, timeout=None):
 
 def json_call(config, machine, args, stdin=None, timeout=None):
     """Run a remote command that answers JSON. Returns the document; raises an Error otherwise."""
-    reply = run(config, machine, [*args, "--json"], stdin=stdin, timeout=timeout)
+    # --json follows the command word, so it stays an option when the arguments end with "-- REF QUERY".
+    reply = run(config, machine, [*args[:1], "--json", *args[1:]], stdin=stdin, timeout=timeout)
     if reply.code is None:
         raise Error("remote_timeout", f"{machine['name']} did not answer in time.", machine=machine["name"],
                     written=None)

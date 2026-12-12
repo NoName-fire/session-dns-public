@@ -153,9 +153,10 @@ def _build_parser():
     read = command(commands, "read", "Read a session's main dialogue page by page: its last messages, "
                                      "its outline, or any range", "read")
     read.epilog = ("Start with --outline, then read --first N or --from INDEX. A truncated page ends with a Next: "
-                   "line that runs as printed, also after `session-dns on MACHINE --`. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
+                   "line that runs as printed, also after `session-dns on MACHINE --`; MACHINE:REF reads a session "
+                   "on another machine. Tool calls and subagents of Codex, DSH, Kimi and AGY sessions: "
                    "session-view.")
-    read.add_argument("ref", help="session to read")
+    read.add_argument("ref", help="session to read; MACHINE:REF reads on another machine")
     position = read.add_argument_group("what to read (one of)")
     position.add_argument("--outline", action="store_true",
                           help="one line per message: index, time, role, length and a preview")
