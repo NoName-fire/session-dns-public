@@ -15,13 +15,13 @@ session-dns 给每个会话一个地址，把消息送到对方的回合边界�
 |---|---|
 | 看到 `[session-dns] N new message(s) …` | `session-dns check`，再按每封信末尾给出的命令回复 |
 | 给另一个会话发消息或派任务 | `session-dns send <地址> '<文本>'` |
-| 新建一个工作会话 | `session-dns spawn <room>/<alias> --cwd <目录> --task-file <文件>` |
+| 新建一个工作会话（默认 Codex，`--harness agy` 等换宿主） | `session-dns spawn <room>/<alias> --cwd <目录> --task-file <文件>`；房间不存在时先 `session-dns group create <room> --scope <目录>` |
 | 自己是被新建的会话，任务做完 | `session-dns report --done '<摘要>'`，失败用 `--failed` |
 | 等对方这一轮结束 | `session-dns wait <地址>`，或发送时加 `--wait` |
 | 看对方做了什么 | `session-dns read <地址> --last 3` |
 | 不清楚自己的地址和队友 | `session-dns whoami` |
 
-`send` 的三种消息：默认是任务；`--kind question` 要对方答复；`--kind note` 只告知，不提示也不开启回合。长内容用 `--task-file <文件>`。
+`send` 的三种消息：默认是任务；`--kind question` 要对方答复；`--kind note` 只告知，不提示也不开启回合。文本紧跟地址，选项写在后面；长内容用 `--task-file <文件>`。
 
 ## 规则
 
