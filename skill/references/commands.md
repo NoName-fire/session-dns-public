@@ -66,9 +66,19 @@ session-dns status "codex:$thread_id" --live
 session-dns resolve backend
 session-dns resolve proj-x/backend
 
-# 按别名读队友最近 N 条消息（委托给 session-view）
+# 按别名读队友最近 N 条消息（默认 5 条；Codex、DSH、Kimi、AGY 委托给 session-view）
 session-dns read proj-x/backend --last 5
 session-dns read "dsh:$session_id" --last 5
+
+# 了解一个会话的主要工作：先看提纲（每条消息一行：序号、时间、角色、字数、约 100 字的预览）
+session-dns read proj-x/backend --outline
+# 再读开头（原始请求通常在这里），或从提纲里的序号读起
+session-dns read proj-x/backend --first 2
+session-dns read proj-x/backend --from 40 --count 3
+# 一次取多页（1 到 20，每页 --budget-chars 个字符，默认 5000）
+session-dns read proj-x/backend --from 40 --pages 5
+# 其他机器上的会话
+session-dns read lab:proj-x/backend --outline
 
 # 搜索单个成员或整个房间所有活跃成员
 session-dns search proj-x/backend "migration"
@@ -78,7 +88,9 @@ session-dns search @proj-x "migration"
 session-dns read "claude:$session_id" --last 5
 ```
 
-Claude Code 的一页默认最多 5000 个字符。结果被截断时，文本末尾和 JSON 的 `next_command` 给出续页命令，形如 `session-dns read claude:<UUID> --budget-chars 5000 --offset 5000 --snapshot <SHA256> --last 5`。`--snapshot` 与上一页不一致时报 `snapshot_changed`，应从第一页重新读取。这三个选项只适用于 Claude Code 会话。
+`read` 的位置选项 `--first`、`--from`、`--last` 只能选一个；`--count` 只与 `--from` 合用；`--outline` 可加 `--from` 从某一行列起，不能与 `--first`、`--last`、`--count` 合用；冲突时报用法错误并说明该用哪个。提纲的序号就是 `--from` 接受的序号。session-view 报告的上下文压缩位置在提纲里单独成行（`[compaction]`），它占一个序号；从压缩行读起时从它后面的第一条消息开始。
+
+一页默认最多 5000 个字符。页被截断时，文本最后一行是 `Next: session-dns read <引用> …`，JSON 带同样的 `next_command`（另有 `next`，即引用之后的参数），原样运行即得下一页，在 `session-dns on <机器> --` 之后也一样能运行；引用保持调用时写的形式。Claude Code 会话的续页是 `--from <序号> [--offset <字数>] [--count N] --snapshot <SHA256>`，`--snapshot` 与上一页不一致时报 `snapshot_changed`，应从第一页重新读取；`--offset`、`--snapshot` 只适用于 Claude Code。Codex、DSH、Kimi、AGY 会话的续页是 `--cursor <令牌> [--count N]`，令牌来自 session-view。`--pages K` 在一次调用里返回最多 K 个连续页，页之间有 `--- page N ---` 分隔，末尾是最后一页的 `Next:` 行。读到结尾时最后一行说明是历史的结尾（`End of history: nothing follows.`），还是所选范围的结尾及之后从哪里接着读。JSON 保留原有键，另有 `pages`（每页的消息或提纲行）、`truncated`、`end`（`history` 或 `selection`）、`ref`，提纲读取另有 `outline` 行（`index`、`timestamp`、`role`、`kind`、`chars`、`preview`）。`<机器>:<引用>` 在那台机器上读取（经 ssh，与 `on` 相同的只读路径），`Next:` 行保留机器前缀；`search <机器>:<引用> 查询` 同样可用。只看主对话文本；工具调用和子代理请用 `session-view`（Codex、DSH、Kimi、AGY）。
 
 ## 4. 防发错对话检查
 
@@ -186,9 +198,9 @@ session-dns on lab -- tree
 session-dns on lab -- read proj-x/backend --last 3
 ```
 
-对方收到的信件 `from` 为 `机器名:别名`（对方登记了本机时）或 `本机主机名:harness:原生ID`。对方回复或用 `report --done '<摘要>' --to <本机主机名>:<harness>:<原生ID>` 汇报时，信件存在对方的发件箱里，等本机 `sync` 或跟进进程取回。本机回复取回的信件时自动经 ssh 送回。ssh 未能运行命令时回执为 `failed`，命令开始后超时为 `unknown`，用同一 `--idempotency-key` 重试不会重复投递。远程目标不支持 `--wait`、`spawn`；`nudge` 和 `wait` 对远程目标报 `remote_ref`：`… is not available for a session on another machine`；`on` 只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。
+对方收到的信件 `from` 为 `机器名:别名`（对方登记了本机时）或 `本机主机名:harness:原生ID`。对方回复或用 `report --done '<摘要>' --to <本机主机名>:<harness>:<原生ID>` 汇报时，信件存在对方的发件箱里，等本机 `sync` 或跟进进程取回。本机回复取回的信件时自动经 ssh 送回。ssh 未能运行命令时回执为 `failed`，命令开始后超时为 `unknown`，用同一 `--idempotency-key` 重试不会重复投递。远程目标不支持 `--wait`、`spawn`；`nudge` 和 `wait` 对远程目标报 `remote_ref`：`… is not available for a session on another machine`；`on` 只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`；读和搜索也可直接写 `read <机器>:<引用>`、`search <机器>:<引用> 查询`。
 
-`check` 的每条信件包含 `id`（另有同值的 `dispatch_id`）、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，若已启用的宿主（Herdr、Orca，或写明后的 Claude Code 收件箱）能定位它就经宿主送达提示；否则 `task` 报 `unsupported_send`，`question` 留信。`note` 总是留信且不提示，`--kind note --form inline` 报 `invalid_form`。前端都回答忙时回执为 `stored`，`notice.deferred` 为真，`notice.waker` 给出后台唤醒进程的日志路径。`tree` 的节点带 `shown`（如 `herdr w1:p2`），文本输出末行给出 `session-dns read <ref> --last N`。
+`check` 的每条信件包含 `id`（另有同值的 `dispatch_id`）、`kind`、`from`、`created_at`、`body`、`reply_to` 和回复命令，文本输出可直接阅读。`from` 为活动成员的别名引用，其次为原生引用，匿名终端为空。`whoami` 与 `status` 的卡片带 `unread`，即未读 `wake` 信件数。`--form inline` 发给不能排队的目标报 `unsupported_send`；`--form wake` 发给它时状态为 `stored`。`auto` 遇到这种目标时，若已启用的宿主（Herdr、Orca，或写明后的 Claude Code 收件箱）能定位它就经宿主送达提示；否则 `task` 报 `unsupported_send`，`question` 留信。`note` 总是留信且不提示，`--kind note --form inline` 报 `invalid_form`。前端都回答忙时回执为 `stored`，`notice.deferred` 为真，`notice.waker` 给出后台唤醒进程的日志路径。`tree` 的节点带 `shown`（如 `herdr w1:p2`），文本输出末行提示 `session-dns read <ref> --outline`，再用 `--first N` 或 `--from INDEX` 读。
 
 Codex 默认使用 `房间/别名 · 角色` 作为会话标题，省略角色时使用 `房间/别名`。`--name` 可指定 Codex 或 DSH 的标题，AGY 只把它写进建会话的首条消息。DSH 省略该选项时沿用宿主默认标题。如果旧版 `codex-bridge` 在解析参数时明确拒绝 `--name`，会退回到该版本的默认标题。
 

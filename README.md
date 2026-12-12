@@ -49,6 +49,8 @@ session-dns read demo/reviewer --last 2
 session-dns dispatches
 ```
 
+要了解另一个会话做了什么，不论它是 Codex、DSH、Kimi、AGY 还是 Claude Code，都用同一套读法：`session-dns read REF --outline` 每条消息一行（序号、时间、角色、字数、预览），`--first 2` 读原始请求，`--from INDEX --count N` 读提纲里的某一段，`--pages K` 一次取多页。页被截断时末行是 `Next: session-dns read …`，原样运行即得下一页；`MACHINE:REF` 读其他机器上的会话，续页命令保留机器前缀。工具调用和子代理请用 `session-view`。
+
 一次性联系未登记的本机会话，可用 `session-dns send "codex:$thread_id" --task '请汇总审阅结果'` 或 `session-dns send "dsh:$session_id" --task-file task.md`。也接受 `codex://threads/<UUID>` 和 `agy:<UUID>`。若 ID 已登记到房间，仍按登记关系校验跨组发送。
 
 ## 信箱、派生关系与完工通知
@@ -84,7 +86,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 `SESSION_DNS_HOSTS` 控制启用哪些宿主：未设置时为已安装的 `herdr`、`orca`，空值停用，逗号分隔的名称按顺序选择，`claude-inbox` 只在这里写明时使用。
 
-`tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --last N` 打开某个节点的历史。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
+`tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --outline` 看某个节点的提纲，再用 `--first N` 或 `--from INDEX` 读。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
 
 ## 其他机器
 
@@ -97,7 +99,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 - **收信显示**：对方把外来发件人显示为 `机器名:别名`（来源主机是对方登记的机器时），否则显示为 `来源主机:harness:原生ID`，`check` 照常给出回复命令。
 - **发起方拉取**：能开 ssh 的一方才主动连接。发给外来身份的信件（回复、`report --to 来源主机:harness:原生ID`）在对方存为 `stored`，等在发件箱里；对方登记了本机时先经 ssh 直接送回，ssh 连不上时同样留在发件箱。发起方用 `sync [MACHINE...]`（默认所有登记的机器）取回，导入为本机收件人的 `wake` 信件并按本机路由提示，然后确认；重复导入不产生新信件。回复导入的信件会自动经 ssh 送回。
 - **跟进**：调用者有身份时，远程 `send` 默认启动后台跟进进程（`--no-notify` 关闭）。每台机器一个，每 15 秒用一次 ssh 拉取对方发件箱并读取目标实时状态。目标汇报 `done`/`failed`、连续两轮处于停止状态（此时在本机写一封 `settled` 信件）、超过 24 小时或连续 20 次 ssh 失败（写一封状态为 `unreachable` 的 `settled` 信件）时结束该投递。日志在 `watch/machine-<名称>.log`。
-- **查看**：`on MACHINE -- COMMAND ...` 在对方运行只读命令并原样输出，只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。本机 `tree` 把会话发往其他机器的目标列为叶子。
+- **查看**：`on MACHINE -- COMMAND ...` 在对方运行只读命令并原样输出，只允许 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches`、`inbox`。`read MACHINE:REF` 和 `search MACHINE:REF QUERY` 走同一条路径，`Next:` 续页命令保留 `MACHINE:` 前缀，可在本机原样运行。本机 `tree` 把会话发往其他机器的目标列为叶子。
 
 限制：对方不能主动推送，信件只在发起方 `sync` 或跟进进程拉取时到达。需要交互登录的跳板机，要先有一条已打开的复用连接（`ControlMaster`）。
 
@@ -109,7 +111,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 发现与登记 | `suggest [QUERY] [--cwd DIR] [--include-subagents] [--timeout SECONDS]`、`join GROUP/ALIAS [self\|HARNESS:ID] [--scope DIR] [--replace] [--move]`、`leave [REF]` |
 | 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
-| 查阅 | `resolve REF`、`read REF --last N`、`search REF QUERY`、`search @GROUP QUERY`。Claude Code 的截断页按结果给出的命令用 `--offset`、`--budget-chars`、`--snapshot` 续读 |
+| 查阅 | `resolve REF`、`read REF [--outline\|--first N\|--from INDEX [--count N]\|--last N] [--pages K] [--budget-chars N]`、`search REF QUERY`、`search @GROUP QUERY`。`REF` 可写成 `MACHINE:REF` 读其他机器上的会话。截断页末行是 `Next: session-dns read …`，原样运行即得下一页 |
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
 | 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
