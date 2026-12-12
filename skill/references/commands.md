@@ -31,7 +31,7 @@
 
 ## 发送、新建与等待
 
-- `send <地址> '<文本>'|--task <文本>|--task-file <文件>|-`：在回合边界排队。
+- `send <地址> '<文本>'|--task <文本>|--task-file <文件>|-`：在回合边界排队。文本紧跟地址，写在其他选项之前（Python 3.9 不接受放在选项之后的文本）。
   - `--kind task|question|note`：任务（默认）、要答复的问题、只告知的便条。
   - `--form auto|inline|wake`：全文排队，或存信只送提示（默认自动选）；`--rewake` 在已有未读提示时再提示一次。
   - `--idempotency-key <键>`：重试不重复投递。`--cross-group`：发往其他房间。

@@ -34,8 +34,8 @@ _EXAMPLES = {
 examples:
   session-dns send room/reviewer 'Review the diff on this branch.'
   session-dns send codex:<UUID> --task-file task.md --wait
-  session-dns send room/lead --kind question 'Which branch should the fix go to?'
-  session-dns send room/lead --kind note 'Main is merged; no answer needed.'""",
+  session-dns send room/lead 'Which branch should the fix go to?' --kind question
+  session-dns send room/lead 'Main is merged; no answer needed.' --kind note""",
     "check": """\
 examples:
   session-dns check
