@@ -8,6 +8,11 @@ class HarnessAdapter:
     supports_probe = False
     supports_send = False
     supports_spawn = False
+    # Whether mark_read can clear the harness's unread marker of a turn session-dns started.
+    supports_mark_read = False
+
+    def mark_read(self, native_id: str, ours) -> dict:
+        return {"status": "unsupported", "reason": f"{self.harness} keeps no unread marker session-dns can clear."}
 
     def probe(self, native_id: str) -> dict:
         return {

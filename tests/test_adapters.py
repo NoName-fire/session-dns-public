@@ -511,6 +511,144 @@ class CodexProbeTests(unittest.TestCase):
         self.assertEqual(_probe_thread(Rpc({"type": "active"}), THREAD_ID)[0], "live:loaded")
 
 
+def turn(number, status="completed", client=None, text="[session-dns] task"):
+    """A turn as thread/turns/list returns it with full items."""
+    return {"id": f"turn-{number}", "status": status, "items": [
+        {"type": "userMessage", "clientId": client, "content": [{"type": "text", "text": text}]},
+        {"type": "agentMessage", "text": "done"},
+    ]}
+
+
+class FakeReadState:
+    """The App Server's read-state methods for one thread, with turns paged newest first."""
+
+    def __init__(self, turns, first_unread, status="idle", page=2, read_state=True):
+        self.turns, self.first, self.status, self.page = turns, first_unread, status, page
+        self.read_state, self.revision, self.calls, self.stale = read_state, "r1", [], False
+
+    def request(self, method, params):
+        from session_dns.adapters._codex_rpc import RpcError
+        self.calls.append((method, params))
+        if method == "thread/read":
+            result = {"thread": {"id": THREAD_ID, "status": {"type": self.status}}}
+            if self.read_state:
+                result["readState"] = {"firstUnread": self.first, "revision": self.revision}
+            return result
+        if method == "thread/turns/list":
+            assert params["sortDirection"] == "desc" and params["itemsView"] == "full"
+            newest = list(reversed(self.turns))
+            start = int(params.get("cursor") or 0)
+            end = start + self.page
+            return {"data": newest[start:end], "nextCursor": str(end) if end < len(newest) else None}
+        if method == "thread/readState/update":
+            if self.stale or params["expectedRevision"] != self.revision:
+                raise RpcError(-32600, "stale read state revision")
+            self.first, self.revision = None, "r2"
+            return {"readState": {"firstUnread": None, "revision": self.revision}}
+        raise AssertionError(method)
+
+    def updated(self):
+        return any(method == "thread/readState/update" for method, _ in self.calls)
+
+
+class CodexMarkReadTests(unittest.TestCase):
+    def mark(self, rpc, ours=()):
+        from session_dns.adapters.codex import _mark_read
+        return _mark_read(rpc, THREAD_ID, frozenset(ours))
+
+    def test_only_codex_can_mark_read(self):
+        adapters = adapters_for(config())
+        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_mark_read}, {"codex"})
+        for name in ("agy", "dsh", "claude"):
+            self.assertEqual(adapters[name].mark_read("x", set())["status"], "unsupported")
+
+    def test_a_read_thread_is_left_alone(self):
+        rpc = FakeReadState([turn(1)], None)
+        self.assertEqual(self.mark(rpc), {"status": "read"})
+        self.assertEqual([method for method, _ in rpc.calls], ["thread/read"])
+
+    def test_marks_the_unread_turns_session_dns_started(self):
+        # Turn 1 is the owner's and already read; turns 2 and 3 came from session-dns, by client ID or by text.
+        turns = [turn(1, text="owner"), turn(2, client="m2", text="spawn prompt"), turn(3)]
+        rpc = FakeReadState(turns, {"type": "turn", "turnId": "turn-2"})
+        self.assertEqual(self.mark(rpc, {"m2"}), {"status": "marked", "turns": 2})
+        method, params = rpc.calls[-1]
+        self.assertEqual((method, params), ("thread/readState/update", {
+            "threadId": THREAD_ID, "operation": {"type": "read"}, "expectedRevision": "r1"}))
+
+    def test_keeps_a_turn_the_owner_started(self):
+        rpc = FakeReadState([turn(1), turn(2, text="owner"), turn(3)], {"type": "turn", "turnId": "turn-1"})
+        result = self.mark(rpc)
+        self.assertEqual(result, {"status": "kept", "reason": "turn turn-2 was not started by session-dns"})
+        self.assertFalse(rpc.updated())
+        # A client ID session-dns did not record is not enough on its own.
+        rpc = FakeReadState([turn(1, client="other", text="owner")], {"type": "turn", "turnId": "turn-1"})
+        self.assertEqual(self.mark(rpc, {"m1"})["status"], "kept")
+
+    def test_keeps_a_failed_or_interrupted_turn(self):
+        for status in ("failed", "interrupted"):
+            rpc = FakeReadState([turn(1), turn(2, status=status)], {"type": "turn", "turnId": "turn-1"})
+            self.assertEqual(self.mark(rpc), {"status": "kept", "reason": f"turn turn-2 is {status}"})
+            self.assertFalse(rpc.updated())
+
+    def test_keeps_an_active_thread(self):
+        rpc = FakeReadState([turn(1)], {"type": "turn", "turnId": "turn-1"}, status="active")
+        self.assertEqual(self.mark(rpc), {"status": "kept", "reason": "active"})
+        self.assertEqual([method for method, _ in rpc.calls], ["thread/read"])
+
+    def test_a_stale_revision_is_kept_without_a_retry(self):
+        rpc = FakeReadState([turn(1)], {"type": "turn", "turnId": "turn-1"})
+        rpc.stale = True
+        result = self.mark(rpc)
+        self.assertEqual(result["status"], "kept")
+        self.assertIn("stale read state revision", result["reason"])
+        self.assertEqual([method for method, _ in rpc.calls].count("thread/readState/update"), 1)
+
+    def test_an_app_server_without_read_state_is_unsupported(self):
+        rpc = FakeReadState([turn(1)], None, read_state=False)
+        self.assertEqual(self.mark(rpc)["status"], "unsupported")
+
+    def test_pages_back_until_the_first_unread_turn(self):
+        turns = [turn(n, text="owner") for n in range(1, 4)] + [turn(n) for n in range(4, 9)]
+        rpc = FakeReadState(turns, {"type": "turn", "turnId": "turn-4"}, page=2)
+        self.assertEqual(self.mark(rpc), {"status": "marked", "turns": 5})
+        listed = [params for method, params in rpc.calls if method == "thread/turns/list"]
+        # Three pages hold turns 8 to 3; the read owner turns before turn 4 are never checked.
+        self.assertEqual([params.get("cursor") for params in listed], [None, "2", "4"])
+        rpc = FakeReadState([turn(1), turn(2)], {"type": "turn", "turnId": "turn-9"})
+        self.assertEqual(self.mark(rpc), {"status": "kept", "reason": "the first unread turn was not found"})
+
+    def test_thread_start_checks_every_turn(self):
+        rpc = FakeReadState([turn(1, client="m1", text="first prompt"), turn(2), turn(3)], {"type": "threadStart"})
+        self.assertEqual(self.mark(rpc, {"m1"}), {"status": "marked", "turns": 3})
+        rpc = FakeReadState([turn(1, text="owner"), turn(2), turn(3)], {"type": "threadStart"})
+        self.assertEqual(self.mark(rpc)["status"], "kept")
+        self.assertEqual(self.mark(FakeReadState([], {"type": "threadStart"})),
+                         {"status": "kept", "reason": "the thread has no turns"})
+
+    def test_mark_read_over_the_socket_never_raises(self):
+        def handle(client, stream):
+            websocket_upgrade(client, stream)
+            init = read_request(stream)
+            client.sendall(frame(1, response(init, {})))
+            self.assertEqual(read_request(stream)["method"], "initialized")
+            read = read_request(stream)
+            client.sendall(frame(1, response(read, {"thread": {"id": THREAD_ID, "status": {"type": "notLoaded"}},
+                                                     "readState": {"firstUnread": {"type": "turn", "turnId": "t"},
+                                                                   "revision": "r"}})))
+            listed = read_request(stream)
+            self.assertEqual(listed["params"]["threadId"], THREAD_ID)
+            client.sendall(frame(1, response(listed, {"data": [turn("x")], "nextCursor": None})))
+            self.assertEqual(read_frame(stream), (8, b"\x03\xe8"))
+
+        with unix_server(handle) as path:
+            result = adapters_for(config(socket_path=path))["codex"].mark_read(THREAD_ID, set())
+        self.assertEqual(result, {"status": "kept", "reason": "the first unread turn was not found"})
+        codex = adapters_for(config(socket_path="/nonexistent/absent.sock"))["codex"]
+        self.assertEqual(codex.mark_read(THREAD_ID, set())["status"], "kept")
+        self.assertEqual(codex.mark_read("not-a-thread", set())["status"], "kept")
+
+
 class AgyProbeTests(unittest.TestCase):
     def test_uses_documented_loopback_api_and_ignores_proxy(self):
         calls = queue.Queue()

@@ -21,6 +21,11 @@ _SOURCE = "codex.app-server"
 _SOCKET = "app-server-control/app-server-control.sock"
 _MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex"
 _UPDATE_TIMEOUT = 300
+# Every text session-dns delivers starts so, except a spawn's own first prompt.
+_PREFIX = "[session-dns] "
+# Turns per page when checking unread turns: full items can be large.
+_TURN_PAGE = 20
+_MARK_TIMEOUT = 30
 _LEGACY_NAME_ERRORS = (
     "Unknown option '--name'",
     "Unknown option '--name'.",
@@ -93,6 +98,92 @@ def _probe_thread(rpc, thread_id):
     if loaded:
         return "live:loaded", "App Server lists the thread as loaded."
     return "unknown", "App Server did not report a recognized thread status."
+
+
+def _started_by_us(turn, ours):
+    """Whether session-dns started this turn: its first user message is one session-dns delivered."""
+    item = next((item for item in turn.get("items") or [] if isinstance(item, dict)
+                 and item.get("type") == "userMessage"), None)
+    if item is None:
+        return False
+    if isinstance(item.get("clientId"), str) and item["clientId"] in ours:
+        return True
+    # A notice a front-end typed into the terminal has no client ID session-dns knows; all its mail starts so.
+    content = item.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    return isinstance(first, dict) and isinstance(first.get("text"), str) and first["text"].startswith(_PREFIX)
+
+
+def _unread_turns(rpc, thread_id, first, ours):
+    """Check the unread turns, newest first, and return how many there are, or why the thread stays unread.
+
+    Walking back from the newest turn reads only the unread ones (and the rest of the last page), however long
+    the thread is. Every unread turn must have completed and been started by session-dns.
+    """
+    until = first.get("turnId") if first.get("type") == "turn" else None
+    if first.get("type") not in ("turn", "threadStart") or (first.get("type") == "turn" and not until):
+        return None, f"Codex reports an unknown first unread position {first.get('type')!r}."
+    count, cursor, cursors = 0, None, set()
+    while True:
+        page = rpc.request("thread/turns/list", {
+            "threadId": thread_id, "limit": _TURN_PAGE, "sortDirection": "desc", "itemsView": "full",
+            **({"cursor": cursor} if cursor is not None else {}),
+        })
+        turns = page.get("data") if isinstance(page, dict) else None
+        if not isinstance(turns, list) or any(not isinstance(turn, dict) for turn in turns):
+            raise ProtocolError("App Server returned an invalid turn page.")
+        for turn in turns:
+            count += 1
+            if turn.get("status") != "completed":
+                return None, f"turn {turn.get('id')} is {turn.get('status')}"
+            if not _started_by_us(turn, ours):
+                return None, f"turn {turn.get('id')} was not started by session-dns"
+            if until is not None and turn.get("id") == until:
+                return count, None
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise ProtocolError("App Server returned an invalid turn cursor.")
+        cursors.add(cursor)
+    if until is not None:
+        return None, "the first unread turn was not found"
+    return (count, None) if count else (None, "the thread has no turns")
+
+
+def _mark_read(rpc, thread_id, ours):
+    result = rpc.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+    thread = result.get("thread") if isinstance(result, dict) else None
+    if not isinstance(thread, dict) or thread.get("id") != thread_id:
+        raise ProtocolError("App Server returned a different or missing thread.")
+    state = result.get("readState")
+    if not isinstance(state, dict):
+        return {"status": "unsupported", "reason": "This Codex App Server does not report read state."}
+    first = state.get("firstUnread")
+    if first is None:
+        return {"status": "read"}
+    status = thread.get("status")
+    if isinstance(status, dict) and status.get("type") == "active":
+        # A running turn, or one waiting at an approval or a question: the owner may need to see it.
+        return {"status": "kept", "reason": "active"}
+    if not isinstance(first, dict):
+        raise ProtocolError("App Server returned an invalid first unread position.")
+    count, reason = _unread_turns(rpc, thread_id, first, ours)
+    if reason:
+        return {"status": "kept", "reason": reason}
+    try:
+        updated = rpc.request("thread/readState/update", {
+            "threadId": thread_id, "operation": {"type": "read"}, "expectedRevision": state.get("revision"),
+        })
+    except RpcError as exc:
+        # Usually a stale revision: something changed since the turns were checked, so they are checked again
+        # by the next caller instead of being marked blindly.
+        suffix = f": {exc.message}" if exc.message else ""
+        return {"status": "kept", "reason": f"App Server refused the update (RPC {exc.code}{suffix})"}
+    after = updated.get("readState") if isinstance(updated, dict) else None
+    if isinstance(after, dict) and "firstUnread" in after and after["firstUnread"] is None:
+        return {"status": "marked", "turns": count}
+    return {"status": "kept", "reason": "App Server still reports unread turns after the update"}
 
 
 def _version(binary):
@@ -197,6 +288,7 @@ class CodexAdapter(HarnessAdapter):
     supports_probe = True
     supports_send = True
     supports_spawn = True
+    supports_mark_read = True
 
     def __init__(self, config):
         self.executable = config.codex_bridge
@@ -222,6 +314,31 @@ class CodexAdapter(HarnessAdapter):
             except (OSError, ValueError):
                 state, reason = "unknown", "Could not reach the Codex App Server Unix socket."
         return {"state": state, "source": _SOURCE, "reason": reason}
+
+    def mark_read(self, native_id: str, ours) -> dict:
+        """Mark the thread read when every unread turn completed and was started by session-dns.
+
+        ours holds the client message IDs of what session-dns delivered to it. Returns {"status": "marked",
+        "turns": n}, "read", "unsupported", or "kept" with a reason. It never raises, and it only talks to an
+        App Server that is already listening: it never starts or updates the daemon.
+        """
+        thread_id = _thread_id(native_id)
+        if not thread_id:
+            return {"status": "kept", "reason": "A full Codex thread UUID is required."}
+        if not self.socket_path:
+            return {"status": "kept", "reason": "The Codex App Server Unix socket is not configured."}
+        try:
+            with AppServerRpc(self.socket_path, timeout=_MARK_TIMEOUT) as rpc:
+                return _mark_read(rpc, thread_id, frozenset(ours))
+        except ProtocolError as exc:
+            return {"status": "kept", "reason": str(exc)}
+        except RpcError as exc:
+            suffix = f": {exc.message}" if exc.message else ""
+            return {"status": "kept", "reason": f"App Server rejected a read (RPC {exc.code}{suffix})."}
+        except (OSError, ValueError):
+            return {"status": "kept", "reason": "Could not reach the Codex App Server Unix socket."}
+        except Exception as exc:  # Best effort: marking read must never fail the command around it.
+            return {"status": "kept", "reason": f"Unexpected error: {exc}"}
 
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
