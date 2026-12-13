@@ -104,8 +104,8 @@ export async function runBridge({
   action, sessionId, text, cwd, preset, model, effort, title, requestId,
   socketPath, wait = true, timeoutMs = defaultTimeoutMs,
 }, transport = sendSocketRequest) {
-  if (!['health', 'status', 'send', 'new'].includes(action)) {
-    throw new Error('Expected health, status, send, or new');
+  if (!['health', 'status', 'turn', 'send', 'new'].includes(action)) {
+    throw new Error('Expected health, status, turn, send, or new');
   }
   validateSocketPath(socketPath);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) {
@@ -117,6 +117,7 @@ export async function runBridge({
   if (action === 'send') {
     if (typeof text !== 'string' || !text.trim()) throw new Error('Expected a nonempty prompt');
   }
+  if (action === 'turn') validateRequestId(requestId);
   if ((action === 'health' || action === 'status' || (action === 'new' && text === undefined)) && requestId !== undefined) {
     throw new Error('--request-id is only valid when sending a prompt');
   }
@@ -136,6 +137,11 @@ export async function runBridge({
 
   const receipt = {delivery: 'dsh-host'};
   const payload = {action};
+  if (action === 'turn') {
+    receipt.sessionId = parseSessionId(sessionId);
+    payload.sessionId = receipt.sessionId;
+    payload.requestId = validateRequestId(requestId);
+  }
   if (action === 'status' || action === 'send') {
     recordSession(receipt, sessionId);
     payload.sessionId = receipt.sessionId;
@@ -181,6 +187,20 @@ export async function runBridge({
           pendingWrite = undefined;
           if (action === 'health') {
             return {ok: Boolean(frame.ok), version: frame.version, delivery: 'dsh-host'};
+          }
+          if (action === 'turn') {
+            if (typeof frame.status !== 'string' || !frame.status) {
+              throw new Error('DSH host returned no turn status');
+            }
+            return {
+              ok: true,
+              sessionId: receipt.sessionId,
+              requestId: payload.requestId,
+              status: frame.status,
+              turn: frame.turn ?? null,
+              ...(frame.error !== undefined ? {error: frame.error} : {}),
+              ...(frame.reason !== undefined ? {reason: frame.reason} : {}),
+            };
           }
           if (action === 'status') {
             return {

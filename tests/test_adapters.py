@@ -394,6 +394,31 @@ class DshBridgeTests(unittest.TestCase):
         self.assertEqual(self.adapter.probe(self.sid)["state"], "unknown")
 
     @patch("session_dns.adapters.dsh.subprocess.run")
+    def test_dsh_turn_status_reports_how_the_turn_ended(self, runner):
+        def turn(status, **fields):
+            runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1",
+                                          "status": status, **fields})
+            return self.adapter.turn_status(self.sid, "req-1")
+
+        self.assertTrue(self.adapter.supports_turn_status)
+        self.assertEqual(turn("completed", turn=4), {"turn_id": "4", "status": "completed"})
+        self.assertEqual(runner.call_args.args[0][:4], ["fake-dsh-bridge", "turn", self.sid, "req-1"])
+        self.assertEqual(turn("aborted", turn=4, error="DSH turn aborted"), {"turn_id": "4", "status": "aborted"})
+        self.assertEqual(turn("running", turn=5), {"turn_id": "5", "status": "inProgress"})
+        # The host cannot say: the message is not among the events it holds, or the session is not loaded.
+        self.assertIsNone(turn("absent", turn=None))
+        self.assertIsNone(turn("running", turn=None))
+        self.assertIsNone(turn("unknown", reason="session is not loaded"))
+        # A plugin older than the question, an answer about another message, and a bridge that cannot run.
+        runner.return_value = subprocess.CompletedProcess([], 1, "", json.dumps({"status": "error", "error": "x"}))
+        self.assertIsNone(self.adapter.turn_status(self.sid, "req-1"))
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "other", "status": "completed"})
+        self.assertIsNone(self.adapter.turn_status(self.sid, "req-1"))
+        runner.side_effect = OSError("missing")
+        self.assertIsNone(self.adapter.turn_status(self.sid, "req-1"))
+        self.assertIsNone(self.adapter.turn_status("not a session", "req-1"))
+
+    @patch("session_dns.adapters.dsh.subprocess.run")
     def test_dsh_launch_failure_and_invalid_receipt(self, runner):
         runner.return_value = subprocess.CompletedProcess([], 127, "", "dsh-bridge: runtime missing\n")
         with self.assertRaises(Error) as error:
@@ -693,7 +718,8 @@ class CodexMarkReadTests(unittest.TestCase):
         held.update(completedAt=None, startedAt=now - 90000)
         self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "interrupted")
         adapters = adapters_for(config(socket_path="/nonexistent/absent.sock"))
-        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_turn_status}, {"codex"})
+        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_turn_status},
+                         {"codex", "dsh"})
         self.assertIsNone(adapters["codex"].turn_status(THREAD_ID, "m1"))
 
     def test_mark_read_over_the_socket_never_raises(self):

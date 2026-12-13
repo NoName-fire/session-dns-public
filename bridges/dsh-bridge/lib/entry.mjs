@@ -7,6 +7,7 @@ import {defaultSocketPath} from './protocol.mjs';
 const help = `dsh-bridge send SESSION TEXT [--wait | --no-wait] [--request-id ID]
 dsh-bridge new [--cwd DIR] [--preset PRESET] [--model MODEL] [--effort EFFORT] [--title TITLE] [TEXT] [--wait | --no-wait]
 dsh-bridge status SESSION
+dsh-bridge turn SESSION REQUEST_ID
 dsh-bridge health
 
 Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUID, or bare UUID.
@@ -20,11 +21,12 @@ Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUI
 --socket PATH       Unix socket (default: $DSH_BRIDGE_SOCKET or $DSH_HOME/dsh-bridge/dsh-bridge.sock)
 --json              Print a machine-readable receipt; errors go to stderr
 
+turn is read-only: reports how the turn that took in REQUEST_ID ended (completed, aborted, error, ..., running, absent, or unknown when the session is not loaded).
 Prompts are always queued at turn boundaries (never steer). Waits for turn completion by default.`;
 
 function output(result, json) {
   if (json) return JSON.stringify(result);
-  const {status, delivery, reply, sessionView, error, ...fields} = result;
+  const {ok, status, delivery, reply, sessionView, error, ...fields} = result;
   const lines = [[status ?? (result.ok ? 'ok' : undefined), delivery].filter(Boolean).join(' · ')];
   if (error) lines.push(error);
   for (const [key, value] of Object.entries(fields)) {
@@ -73,10 +75,14 @@ try {
     const [action, ...fields] = positionals;
     const validArity = (action === 'health' && fields.length === 0)
       || (action === 'status' && fields.length === 1)
+      || (action === 'turn' && fields.length === 2)
       || (action === 'send' && fields.length === 2)
       || (action === 'new' && fields.length <= 1);
     if (!validArity) {
-      throw new Error('Use health, status SESSION, send SESSION TEXT, or new [TEXT]. See dsh-bridge --help');
+      throw new Error('Use health, status SESSION, turn SESSION REQUEST_ID, send SESSION TEXT, or new [TEXT]. See dsh-bridge --help');
+    }
+    if (action === 'turn' && values['request-id'] !== undefined) {
+      throw new Error('turn takes REQUEST_ID as an argument, not --request-id');
     }
     const envSocket = process.env.DSH_BRIDGE_SOCKET?.trim() || undefined;
     const socketPath = values.socket ?? envSocket ?? readConfigSocket() ?? defaultSocketPath();
@@ -95,14 +101,14 @@ try {
     }
     const receipt = await runBridge({
       action,
-      sessionId: (action === 'send' || action === 'status') ? fields[0] : undefined,
+      sessionId: (action === 'send' || action === 'status' || action === 'turn') ? fields[0] : undefined,
       text: message === '-' ? readFileSync(0, 'utf8') : message,
       cwd: resolvedCwd,
       preset: values.preset,
       model: values.model,
       effort: values.effort,
       title: values.title,
-      requestId: values['request-id'],
+      requestId: action === 'turn' ? fields[1] : values['request-id'],
       socketPath,
       wait: values.wait,
       timeoutMs,

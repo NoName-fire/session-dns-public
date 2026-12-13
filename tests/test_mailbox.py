@@ -367,8 +367,11 @@ class MailboxTests(unittest.TestCase):
         self.bridge.probe.return_value = {"state": "live:blocked", "reason": "waiting on approval"}
         blocked = self.lead.tree("worker", live=True)["roots"][0]["blocked"]
         self.assertEqual((blocked["reason_code"], blocked["evidence"]), ("needs-input", "waiting on approval"))
-        self.bridge.probe.return_value = {"state": "live:idle"}
-        self.assertIsNone(self.lead.tree("worker", live=True)["roots"][0]["blocked"])
+        self.bridge.probe.return_value = {"state": "live:idle", "source": "codex"}
+        idle = self.lead.tree("worker", live=True)["roots"][0]
+        self.assertIsNone(idle["blocked"])
+        self.assertEqual((idle["state"], idle["source"]), ("live:idle", "codex"))
+        self.assertIn("last_active", idle)
         with patch("session_dns.service._QUEUED_GRACE", 0):
             # A look that could not say whether a turn carries the message proves nothing.
             self.bridge.turn_status.return_value = None
@@ -500,6 +503,47 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual((unsure["status"], unsure["reason_code"], unsure["retryable"], unsure["delivery_status"]),
                          ("unknown", "delivery-unconfirmed", True, "unknown"))
         self.error("invalid_target", self.lead.ask, "lead", "Ready?")
+
+    def test_ask_reads_the_question_as_each_harness_records_it(self):
+        clock = [0.0]
+        self.worker.clock, self.worker.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.lead_bridge.probe.return_value = {"state": "live:idle"}
+
+        def recorded(wrap, quoted=""):
+            def read(ref, last=None, **_):
+                sent = [c.args[1] for c in self.lead_bridge.send.call_args_list][-1]
+                rows = [("user", quoted), ("assistant", "about the quote")] if quoted else []
+                rows += [("user", wrap(sent)), ("assistant", "from agy")]
+                return {"truncated": False, "messages": [
+                    {"role": role, "kind": "message", "text": text, "index": i}
+                    for i, (role, text) in enumerate(rows)]}
+            return patch.object(Service, "read", side_effect=read)
+
+        # agy keeps a prompt inside a request tag and appends metadata of its own.
+        wrapped = lambda text: f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>"
+        with recorded(wrapped):
+            asked = self.worker.ask("lead", "Ready?", idempotency_key="agy", timeout=20)
+        self.assertEqual((asked["status"], asked["answer"]), ("answered", "from agy"))
+        # Text that only quotes a delivered message further down is not that message.
+        with recorded(lambda text: "see below", quoted="<USER_REQUEST>\nearlier words\n[session-dns] question"):
+            quoting = self.worker.ask("lead", "Again?", idempotency_key="agy2", timeout=20)
+        self.assertEqual((quoting["status"], quoting["reason_code"]), ("stalled", "queued-not-started"))
+        from session_dns.service import _delivered_header
+        self.assertEqual(_delivered_header("codex", "<USER_REQUEST>\n[session-dns] question x"), "")
+        self.assertEqual(_delivered_header("agy", "[session-dns] task 1 from a\nbody"), "[session-dns] task 1 from a")
+
+    def test_ask_does_not_take_text_from_a_turn_the_host_ended_early(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.supports_turn_status = True
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        # As a DSH host reports a turn the user stopped: the session is idle and the transcript holds text.
+        self.bridge.turn_status.return_value = {"turn_id": "4", "status": "aborted"}
+        with self.history(("assistant", "half an answer")):
+            stopped = self.lead.ask("worker", "Ready?", idempotency_key="stop", timeout=20)
+        self.assertEqual((stopped["status"], stopped["reason_code"], stopped["answer"], stopped["partial_answer"],
+                          stopped["turn_id"], stopped["retryable"]),
+                         ("failed", "turn-aborted", None, "half an answer", "4", False))
 
     def test_ask_by_mail_waits_for_the_question_to_be_read(self):
         clock = [0.0]

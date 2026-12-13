@@ -78,3 +78,49 @@ export function turnEndMessage(reason) {
   }
   return 'DSH turn failed';
 }
+
+/**
+ * Locate the turn that took in the user message sent with `requestId` and say how that turn ended.
+ * Pure scan over a session event list; open-turn tracking mirrors the plugin's turn observer.
+ * Returns {status, turn, error?}: status is 'absent' (no such message), 'running' (its turn has no
+ * turn/end yet, or the turn has not started), 'completed', or another turn/end kind with error.
+ * The last occurrence of the request ID wins.
+ */
+export function turnOfRequest(events, requestId) {
+  let open = null;
+  let found = false;
+  let awaiting = false;
+  let turn = null;
+  let ended = false;
+  let reason;
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') continue;
+    const {type, data} = event;
+    if (type === 'turn/start') {
+      if (data?.turn !== undefined && data?.turn !== null) open = data.turn;
+      if (awaiting && open !== null) { turn = open; awaiting = false; }
+    } else if (type === 'step/start') {
+      if (open === null && data?.turn !== undefined && data?.turn !== null) open = data.turn;
+      if (awaiting && open !== null) { turn = open; awaiting = false; }
+    } else if (type === 'user/message') {
+      if (data?.source?.kind === 'user' && data?.source?.rpcId === requestId) {
+        found = true;
+        turn = open;
+        awaiting = open === null;
+        ended = false;
+        reason = undefined;
+      }
+    } else if (type === 'turn/end') {
+      if (found && !awaiting && !ended && data?.turn === turn) {
+        ended = true;
+        reason = data?.reason;
+      }
+      if (data?.turn === open) open = null;
+    }
+  }
+  if (!found) return {status: 'absent', turn: null};
+  if (awaiting || !ended) return {status: 'running', turn: awaiting ? null : turn};
+  const kind = turnEndKind(reason);
+  if (kind === 'completed') return {status: 'completed', turn};
+  return {status: kind, turn, error: turnEndMessage(reason)};
+}

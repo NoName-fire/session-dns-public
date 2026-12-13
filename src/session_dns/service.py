@@ -35,6 +35,7 @@ _FORMS = ("auto", "inline", "wake")
 _INLINE_LIMIT = 4000
 # ask: its result format, and how much of the target's recent history it reads to find the question.
 _ASK_SCHEMA = 1
+_AGY_REQUEST = "<USER_REQUEST>"
 # tree: its result format, how far back unanswered work counts as in flight, how many items a node lists, and
 # how long a queued message may wait before an idle session counts as not having started it.
 _TREE_SCHEMA = 1
@@ -318,6 +319,17 @@ def _suggest_directory(value):
         if exc.errno == errno.ELOOP:
             raise Error("invalid_path", "The directory path contains a symbolic link loop.") from exc
     return path
+
+
+def _delivered_header(harness, text):
+    """The first line of a message session-dns delivered, as the session's record holds it; "" for other text.
+
+    agy records a prompt inside <USER_REQUEST>, followed by metadata of its own; text quoted further down in
+    a message is not what session-dns sent.
+    """
+    if harness == "agy" and text.startswith(_AGY_REQUEST):
+        text = text[len(_AGY_REQUEST):].lstrip("\r\n")
+    return text.split("\n", 1)[0] if text.startswith("[session-dns]") else ""
 
 
 def _activity(value):
@@ -1547,8 +1559,7 @@ class Service:
                              "cut": bool(row.get("has_more_in_message"))})
         # session-dns writes the message ID into the first line of what it delivers.
         at = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"
-                   and messages[i]["text"].startswith("[session-dns]")
-                   and dispatch_id in messages[i]["text"].split("\n", 1)[0]), None)
+                   and dispatch_id in _delivered_header(target.harness, messages[i]["text"])), None)
         if at is None:
             return {"found": False, "whole": len(page.get("messages") or []) < window}
         turn = messages[at + 1:]
@@ -2357,6 +2368,7 @@ class Service:
         if root is not None:
             roots = [nodes[root["id"]]]
         if live:
+            reader = self._reader()
             for m in members:
                 adapter = self.adapters.get(m["harness"])
                 probe = {"state": "unknown"}
@@ -2366,6 +2378,12 @@ class Service:
                     except Error as exc:
                         probe = {"state": "unknown", "reason": exc.message}
                 nodes[m["id"]]["state"] = probe.get("state", "unknown")
+                # What reported the state; a harness that could not say leaves it to the transcript's time.
+                nodes[m["id"]]["source"] = probe.get("source") or m["harness"]
+                try:
+                    nodes[m["id"]]["last_active"] = self._metadata(m, reader).get("last_active")
+                except (Error, OSError, sqlite3.Error):
+                    nodes[m["id"]]["last_active"] = None
                 nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"])
                 native = Native(m["harness"], m["native_id"])
                 found = []

@@ -7,7 +7,7 @@ import {spawn} from 'node:child_process';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {BridgeError, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
-import {parseSessionId, validateRequestId} from '../../bridges/dsh-bridge/lib/protocol.mjs';
+import {parseSessionId, turnOfRequest, validateRequestId} from '../../bridges/dsh-bridge/lib/protocol.mjs';
 import {bindSocket, createBridgeServer} from '../../bridges/dsh-bridge/plugin/index.mjs';
 
 const SID_A = 'session-10000000-0000-4000-8000-00000000000a';
@@ -508,5 +508,116 @@ test('multi-chunk UTF-8, post-create error metadata, pre-create validation, and 
     assert.equal(frames[1].status, 'aborted');
     assert.equal(frames[1].reply, longChinese);
     assert.match(frames[1].error, /aborted \(user\)/);
+  });
+});
+
+const ev = (type, data) => ({type, data});
+const userMsg = (rpcId, turn) => ev('user/message', {turn, source: {kind: 'user', rpcId}});
+const asst = (turn, text) => ev('assistant/message', {turn, message: {content: [{type: 'text', text}]}});
+const turnEnd = (turn, reason) => ev('turn/end', {turn, reason});
+
+test('turnOfRequest classifies completed, aborted, running, queued, steered, repeated, and absent', () => {
+  assert.deepEqual(
+    turnOfRequest([ev('turn/start', {turn: 1}), userMsg('r1', 1), asst(1, 'hi'), turnEnd(1, {kind: 'completed'})], 'r1'),
+    {status: 'completed', turn: 1},
+  );
+  // Aborted after partial assistant text (turn 4, as seen in a real transcript).
+  const aborted = turnOfRequest([
+    ev('turn/start', {turn: 4}), userMsg('r4', 4), ev('step/start', {turn: 4}),
+    asst(4, 'x'.repeat(141)), turnEnd(4, {kind: 'aborted'}),
+  ], 'r4');
+  assert.deepEqual(aborted, {status: 'aborted', turn: 4, error: 'DSH turn aborted'});
+  assert.deepEqual(
+    turnOfRequest([ev('turn/start', {turn: 2}), userMsg('r2', 2), asst(2, 'part')], 'r2'),
+    {status: 'running', turn: 2},
+  );
+  // Queued while idle: user message first, its own turn starts afterwards.
+  const queued = [ev('turn/start', {turn: 1}), turnEnd(1, 'completed'), userMsg('q', 2)];
+  assert.deepEqual(turnOfRequest(queued, 'q'), {status: 'running', turn: null});
+  queued.push(ev('turn/start', {turn: 2}), asst(2, 'ok'), turnEnd(2, {kind: 'completed'}));
+  assert.deepEqual(turnOfRequest(queued, 'q'), {status: 'completed', turn: 2});
+  // Steered into a running turn: belongs to the open turn, not the next one.
+  const steered = [
+    ev('turn/start', {turn: 3}), userMsg('s', 3), turnEnd(3, {kind: 'error', message: 'boom'}),
+    ev('turn/start', {turn: 4}), turnEnd(4, {kind: 'completed'}),
+  ];
+  assert.deepEqual(turnOfRequest(steered, 's'), {status: 'error', turn: 3, error: 'boom'});
+  // Last occurrence wins.
+  assert.deepEqual(
+    turnOfRequest([
+      ev('turn/start', {turn: 1}), userMsg('d', 1), turnEnd(1, {kind: 'aborted'}),
+      ev('turn/start', {turn: 2}), userMsg('d', 2), turnEnd(2, {kind: 'completed'}),
+    ], 'd'),
+    {status: 'completed', turn: 2},
+  );
+  assert.deepEqual(turnOfRequest([userMsg('other', 1)], 'zz'), {status: 'absent', turn: null});
+  assert.deepEqual(turnOfRequest(undefined, 'zz'), {status: 'absent', turn: null});
+});
+
+test('turn action reports turn outcome read-only, unknown for unloaded sessions, and rejects bad IDs', async () => {
+  const host = createFakeHost();
+  host.addAgent(SID_A, {events: [
+    ev('turn/start', {turn: 4}), userMsg('ask-1', 4), asst(4, 'partial'), turnEnd(4, {kind: 'aborted'}),
+  ]});
+  host.addAgent(SID_B, {status: 'running', events: [ev('turn/start', {turn: 1}), userMsg('ask-2', 1)]});
+  const noSnapshot = host.addAgent('session-nosnap-1');
+  delete noSnapshot.session.snapshotEvents;
+
+  await withServer(host.ctx, async sock => {
+    const aborted = await runBridge({action: 'turn', sessionId: SID_A, requestId: 'ask-1', socketPath: sock});
+    assert.deepEqual(aborted, {
+      ok: true, sessionId: SID_A, requestId: 'ask-1', status: 'aborted', turn: 4, error: 'DSH turn aborted',
+    });
+    const running = await runBridge({action: 'turn', sessionId: 'dsh:' + SID_B, requestId: 'ask-2', socketPath: sock});
+    assert.deepEqual(running, {ok: true, sessionId: SID_B, requestId: 'ask-2', status: 'running', turn: 1});
+    host.pushSessionEvent(SID_B, turnEnd(1, {kind: 'completed'}));
+    const done = await runBridge({action: 'turn', sessionId: SID_B, requestId: 'ask-2', socketPath: sock});
+    assert.equal(done.status, 'completed');
+    const absent = await runBridge({action: 'turn', sessionId: SID_A, requestId: 'nope', socketPath: sock});
+    assert.deepEqual(absent, {ok: true, sessionId: SID_A, requestId: 'nope', status: 'absent', turn: null});
+
+    const unloaded = await runBridge({action: 'turn', sessionId: 'session-cold-1', requestId: 'x', socketPath: sock});
+    assert.equal(unloaded.status, 'unknown');
+    assert.equal(unloaded.turn, null);
+    assert.ok(unloaded.reason);
+    const nosnap = await runBridge({action: 'turn', sessionId: 'session-nosnap-1', requestId: 'x', socketPath: sock});
+    assert.equal(nosnap.status, 'unknown');
+
+    await assert.rejects(runBridge({action: 'turn', sessionId: SID_A, requestId: 'bad id', socketPath: sock}), /requestId/);
+    await assert.rejects(runBridge({action: 'turn', sessionId: SID_A, socketPath: sock}), /requestId/);
+    assert.equal(host.calls.prompt.length, 0);
+    assert.equal(host.calls.create.length, 0);
+  });
+});
+
+test('CLI turn parses SESSION REQUEST_ID and rejects wrong arity and --request-id', async () => {
+  const host = createFakeHost();
+  host.addAgent(SID_A, {events: [ev('turn/start', {turn: 1}), userMsg('cli-t', 1), turnEnd(1, {kind: 'completed'})]});
+  await withServer(host.ctx, async sock => {
+    const res = await runCli(['turn', SID_A, 'cli-t', '--socket', sock, '--timeout', '5', '--json']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), {ok: true, sessionId: SID_A, requestId: 'cli-t', status: 'completed', turn: 1});
+    const text = await runCli(['turn', SID_A, 'missing', '--socket', sock]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /^absent/);
+  });
+  assert.equal((await runCli(['turn', SID_A, '--json'])).status, 1);
+  assert.equal((await runCli(['turn', SID_A, 'a', 'b', '--json'])).status, 1);
+  const flag = await runCli(['turn', SID_A, 'a', '--request-id', 'b', '--json']);
+  assert.equal(flag.status, 1);
+  assert.match(flag.stderr, /REQUEST_ID/);
+  assert.match((await runCli(['--help'])).stdout, /dsh-bridge turn SESSION REQUEST_ID/);
+});
+
+test('older plugin without the turn action still fails with an unsupported_action receipt', async () => {
+  const host = createFakeHost();
+  await withServer(host.ctx, async sock => {
+    await assert.rejects(
+      runBridge({action: 'turn', sessionId: SID_A, requestId: 'r', socketPath: sock}, (path, payload, opts) => {
+        assert.equal(payload.action, 'turn');
+        return Promise.reject(Object.assign(new Error('Unsupported action: turn'), {remoteCode: 'unsupported_action'}));
+      }),
+      err => err instanceof BridgeError && err.receipt.remoteCode === 'unsupported_action',
+    );
   });
 });

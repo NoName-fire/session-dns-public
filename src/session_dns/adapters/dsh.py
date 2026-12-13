@@ -38,6 +38,7 @@ class DshAdapter(HarnessAdapter):
     supports_probe = True
     supports_send = True
     supports_spawn = True
+    supports_turn_status = True
 
     def __init__(self, config):
         self.executable = getattr(config, "dsh_bridge", None)
@@ -73,6 +74,36 @@ class DshAdapter(HarnessAdapter):
             return {"state": "unknown", "source": _SOURCE, "reason": "dsh-bridge returned an invalid status payload."}
         reason = receipt.get("reason") if _has_id(receipt.get("reason")) else f"DSH host reports {state}."
         return {"state": state, "source": _SOURCE, "reason": reason}
+
+    def turn_status(self, native_id: str, client_id: str, since=None, timeout=_PROBE_TIMEOUT):
+        """How the turn that took a delivered message in ended: {"turn_id", "status"}, or None.
+
+        status is completed, inProgress, or the kind the host gave the turn's end (aborted, error, ...). None
+        when the host cannot say: the session is not loaded there, the message is not among its events, or
+        its plugin is older than this question.
+        """
+        sid = _session_id(native_id)
+        if not sid or not self.executable or not _has_id(client_id):
+            return None
+        argv = [self.executable, "turn", sid, client_id, "--json", "--timeout", str(timeout)]
+        if self.socket_path:
+            argv.extend(("--socket", self.socket_path))
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                                    timeout=timeout + 2, check=False)
+        except (subprocess.TimeoutExpired, OSError, ValueError, UnicodeDecodeError):
+            return None
+        receipt = _receipt_from(result.stdout) if not result.returncode else None
+        if not isinstance(receipt, dict) or _session_id(receipt.get("sessionId")) != sid \
+                or receipt.get("requestId") != client_id:
+            return None
+        status = receipt.get("status")
+        if not _has_id(status) or status in ("absent", "unknown"):
+            return None
+        turn = receipt.get("turn")
+        if turn is None:
+            return None  # Taken in but no turn yet: the transcript and the live state say more.
+        return {"turn_id": str(turn), "status": "inProgress" if status == "running" else status}
 
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None

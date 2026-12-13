@@ -5,7 +5,7 @@ import net from 'node:net';
 import {dirname, isAbsolute, resolve} from 'node:path';
 import {
   defaultSocketPath, extractAssistantText, parseSessionId,
-  turnEndKind, turnEndMessage, validateRequestId, validateSocketPath,
+  turnEndKind, turnEndMessage, turnOfRequest, validateRequestId, validateSocketPath,
 } from '../lib/protocol.mjs';
 
 export const name = 'dsh-bridge';
@@ -342,6 +342,25 @@ export async function handleBridgeRequest(ctx, req, emit, signal) {
       state: 'offline',
       reason: 'No live agent loaded in DSH host.',
     });
+    return;
+  }
+
+  if (req.action === 'turn') {
+    // Read-only: inspects an already-loaded session's events; never loads or prompts a session.
+    const sessionId = parseSessionId(req.sessionId);
+    const requestId = validateRequestId(req.requestId);
+    const live = ctx.agents?.get?.(sessionId);
+    const base = {type: 'result', ok: true, delivery: 'dsh-host', sessionId, requestId};
+    if (!live) {
+      emit({...base, status: 'unknown', reason: 'No live agent loaded in DSH host.'});
+      return;
+    }
+    const snapshot = typeof live.session?.snapshotEvents === 'function' ? live.session.snapshotEvents() : undefined;
+    if (!Array.isArray(snapshot)) {
+      emit({...base, status: 'unknown', reason: 'DSH host session does not expose snapshotEvents.'});
+      return;
+    }
+    emit({...base, ...turnOfRequest(snapshot, requestId)});
     return;
   }
 
