@@ -228,6 +228,35 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
 
+    def test_advice_from_a_used_harness_service_follows_the_result(self):
+        """What an adapter advises (an out-of-date Codex App Server) is printed after the result or the error."""
+        import contextlib, io
+        from unittest.mock import patch
+        from session_dns import cli
+        from session_dns.service import Service
+
+        def run(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = cli.main(list(argv))
+            return code, out.getvalue(), err.getvalue()
+
+        advice = "The Codex App Server on /s runs Codex 0.1.0 and was not started by codex app-server daemon."
+        with patch.object(Service, "advice", return_value=[advice]):
+            code, out, err = run("group", "list")
+            self.assertEqual((code, out, err), (0, f"No groups\nWarning: {advice}\n", ""))
+            code, out, err = run("group", "list", "--json")
+            self.assertEqual((code, json.loads(out), err), (0, {"groups": [], "advice": [advice]}, ""))
+            # A failed command names it too: the failure may be its symptom.
+            code, out, err = run("group", "show", "missing")
+            self.assertEqual((code, out), (1, ""))
+            self.assertTrue(err.endswith(f"\nsession-dns: warning: {advice}\n"), err)
+            code, out, err = run("group", "show", "missing", "--json")
+            self.assertEqual((code, json.loads(out)["advice"], err), (1, [advice], ""))
+        code, out, err = run("group", "list", "--json")
+        self.assertEqual(json.loads(out), {"groups": []})
+
     def create_room_and_join(self):
         self.result("group", "create", "room", "--scope", self.scope)
         return self.result("join", "room/lead", "--role", "Coordinator")

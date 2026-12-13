@@ -714,6 +714,13 @@ class MailboxTests(unittest.TestCase):
             broken = ask("broken")
         self.assertEqual((broken["status"], broken["reason_code"], broken["partial_answer"], broken["turn_id"]),
                          ("failed", "turn-failed", "half", "t9"))
+        # With the harness's reason, the result says why.
+        self.bridge.turn_status.return_value = {"turn_id": "t10", "status": "failed", "error": {
+            "message": "The 'm' model is not supported.", "code": "modelNotFound", "hint": "Check the server."}}
+        with self.history(("assistant", "half")):
+            unknown = ask("unknown-model")
+        self.assertEqual((unknown["status"], unknown["reason_code"], unknown["error"]), ("failed", "turn-failed", {
+            "code": "turn_failed", "message": "The 'm' model is not supported. (modelNotFound) Check the server."}))
         self.bridge.turn_status.return_value = None
         # The target reported a failure while the question was open.
         self.bridge.probe.return_value = {"state": "live:running"}
@@ -820,6 +827,31 @@ class MailboxTests(unittest.TestCase):
         anonymous.adapters["codex"] = self.bridge
         fifth = anonymous.send("codex:worker", "anonymous")
         self.assertEqual(self.lead.supervise(fifth["dispatch_id"])["status"], "no_sender")
+
+    def test_supervisor_names_a_failed_turn_and_the_harness_advice(self):
+        self.bridge.supports_turn_status = True
+        self.bridge.turn_status.return_value = {"turn_id": "t1", "status": "failed", "error": {
+            "message": "The 'm' model is not supported.", "code": "modelNotFound"}}
+        self.bridge.advice.return_value = ["The Codex App Server on /s runs Codex 0.1.0 and was not started by "
+                                           "codex app-server daemon."]
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.lead.view = self.worker.view
+        self.lead.view.info.side_effect = None
+        self.lead.view.info.return_value = {"path": None, "last_time": None}
+        self.lead.view.read.return_value = {"messages": []}
+        dispatch = self.lead.send("worker", "work")
+        result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual(result["settled"]["body"], (
+            f"a/worker stopped (idle) after message {dispatch['dispatch_id']}.\n"
+            "Its turn failed: The 'm' model is not supported. (modelNotFound)\n"
+            "Warning: The Codex App Server on /s runs Codex 0.1.0 and was not started by codex app-server daemon."))
+        self.assertEqual(self.bridge.turn_status.call_args.args, ("worker", "m"))
+        # A turn that completed adds nothing about the turn.
+        self.bridge.turn_status.return_value = {"turn_id": "t2", "status": "completed"}
+        self.bridge.advice.return_value = []
+        second = self.lead.send("worker", "more")
+        result = self.lead.supervise(second["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        self.assertEqual(result["settled"]["body"], f"a/worker stopped (idle) after message {second['dispatch_id']}.")
 
     @staticmethod
     def fake_clock(service):

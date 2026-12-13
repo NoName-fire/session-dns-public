@@ -30,7 +30,7 @@
   | `gpt-6.1-terra` | 看图、截图、界面操作 | `medium` |
 
 - 未读标记。由 session-dns 开启的回合结束后，session-dns 把线程标为已读。未读范围里有用户自己开启的回合、失败或被中断的回合，或线程还有回合在运行、在等待审批或回答时不动。Codex 桌面应用在下次加载线程列表时显示这个变化。桌面应用自己占着的会话是例外：它按自己内存里的状态显示蓝点，标记只改了记录，运行中的桌面应用仍显示蓝点。在桌面应用里点开该会话，或重启桌面应用后蓝点消失；重启后桌面应用按记录显示，它没有再打开的会话也不再由它占着。`session-dns mark-read <地址>` 按同样的规则手动标记，例如更早留下的标记；`SESSION_DNS_MARK_READ=0` 关闭所有标记，包括 `mark-read`。
-- 故障。受管 daemon 比 CLI 旧而调用失败时，session-dns 在没有回合运行时更新 daemon 并重试一次。不能自动修复时，错误信息写明原因和手动命令。
+- 故障。受管 daemon 比 CLI 旧而调用失败时，session-dns 在没有回合运行时更新 daemon 并重试一次。不能自动修复时，错误信息写明原因和手动命令。命令结果后出现 `Warning: The Codex App Server …` 时，正在运行的 App Server 比 CLI 旧或不受 `codex app-server daemon` 管理，在它上面跑的回合可能以 `modelNotFound` 等失败；按提示的命令处理，先确认没有会话还在用它，不要擅自停掉别的客户端的服务。
 
 ## Claude Code
 

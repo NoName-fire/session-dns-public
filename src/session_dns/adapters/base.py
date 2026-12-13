@@ -29,6 +29,11 @@ class HarnessAdapter:
         only in sessions session-dns created) answers here for the one session."""
         return getattr(self, f"supports_{capability}", False) is True
 
+    def advice(self) -> list:
+        """Sentences the person running the command should read about the harness's own service, such as an
+        out-of-date server that this command used. Empty by default; never raises."""
+        return []
+
     def mark_read(self, native_id: str, ours) -> dict:
         return {"status": "unsupported", "reason": f"{self.harness} keeps no unread marker session-dns can clear."}
 

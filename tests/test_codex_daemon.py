@@ -265,5 +265,152 @@ class AppServerInspectionTests(CodexDaemonCase):
             self.assertTrue(codex._busy(self.work / "missing.sock"))
 
 
+# Answers `--version` from cli-version and `app-server daemon version` from daemon.json, as Codex does: JSON on
+# stdout, or an error and exit 1 when daemon.json is absent (nothing listens). Each call's CODEX_HOME is logged.
+FAKE_DAEMON_CODEX = '''\
+import os, sys
+from pathlib import Path
+
+work = Path({work!r})
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli " + (work / "cli-version").read_text())
+    sys.exit(0)
+with (work / "codex.log").open("a") as log:
+    print(" ".join(sys.argv[1:]) + " CODEX_HOME=" + os.environ.get("CODEX_HOME", ""), file=log)
+if sys.argv[1:] == ["app-server", "daemon", "version"] and (work / "daemon.json").exists():
+    print((work / "daemon.json").read_text())
+    sys.exit(0)
+print("Error: failed to connect", file=sys.stderr)
+sys.exit(1)
+'''
+
+
+class RunningAppServerTests(CodexDaemonCase):
+    """The App Server that actually runs on the default socket, as codex app-server daemon version reports it."""
+
+    def setUp(self):
+        super().setUp()
+        (self.work / "cli-version").write_text("0.177.3")
+        self.executable(self.bin / "codex", f"#!{sys.executable}\n" + FAKE_DAEMON_CODEX.format(work=str(self.work)))
+        listening = patch.object(codex, "_listening", return_value=True)
+        self.listening = listening.start()
+        self.addCleanup(listening.stop)
+
+    def daemon(self, running, cli="0.177.3", managed_version=None, backend="pid"):
+        info = {"status": "running", "managedCodexPath": str(self.managed),
+                "managedCodexVersion": managed_version or cli, "socketPath": self.socket,
+                "cliVersion": cli, "appServerVersion": running}
+        if backend:
+            info["backend"] = backend
+        (self.work / "daemon.json").write_text(json.dumps(info))
+
+    def report(self):
+        return codex.app_server_report(self.home, {"PATH": str(self.bin)})
+
+    def calls(self):
+        path = self.work / "codex.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_an_older_server_the_daemon_did_not_start_names_the_daemon_start(self):
+        self.daemon("0.172.0", backend=None)
+        report = self.report()
+        self.assertEqual((report["running_version"], report["managed"]), ("0.172.0", False))
+        advice, = report["advice"]
+        self.assertEqual(advice, (
+            f"The Codex App Server on {self.socket} runs Codex 0.172.0, older than the Codex CLI 0.177.3, and was "
+            "not started by codex app-server daemon, so nothing updates it. Threads session-dns creates or "
+            "messages run there and can fail, for example with model_not_found for a model that version does "
+            "not know. session-dns does not stop it: another client may be attached. Once no Codex session "
+            "uses it, stop that process and run: codex app-server daemon start"))
+        # It asks the Codex home it reports on, and asks nothing that would change it.
+        self.assertEqual(self.calls(), [f"app-server daemon version CODEX_HOME={self.home}"])
+
+    def test_a_current_server_the_daemon_did_not_start_is_still_named(self):
+        self.daemon("0.177.3", backend=None)
+        advice, = self.report()["advice"]
+        self.assertIn("runs Codex 0.177.3 and was not started by codex app-server daemon", advice)
+        self.assertIn("It will not follow Codex CLI upgrades.", advice)
+        self.assertTrue(advice.endswith("codex app-server daemon start"))
+
+    def test_an_older_managed_server_names_restart_or_update(self):
+        self.daemon("0.172.0")
+        advice, = self.report()["advice"]
+        self.assertTrue(advice.startswith("The running Codex App Server is 0.172.0, older than the Codex CLI 0.177.3."))
+        self.assertTrue(advice.endswith("When no Codex turn is running, run: codex app-server daemon restart"))
+        # The managed package is older too: one sentence that names the update, not two.
+        self.version(self.managed, "0.172.0")
+        self.daemon("0.172.0", managed_version="0.172.0")
+        report = self.report()
+        self.assertEqual(report["app_server_version"], "0.172.0")
+        advice, = report["advice"]
+        self.assertTrue(advice.endswith("run: codex app-server daemon update --from-cli"))
+
+    def test_a_current_or_newer_managed_server_needs_nothing(self):
+        for running in ("0.177.3", "0.177.4", "0.178.0-alpha.1"):
+            with self.subTest(running=running):
+                self.daemon(running)
+                report = self.report()
+                self.assertEqual((report["running_version"], report["managed"], report["advice"]),
+                                 (running, True, []))
+
+    def test_what_it_cannot_ask_adds_nothing(self):
+        # Nothing listens: Codex is not asked at all.
+        self.daemon("0.172.0", backend=None)
+        self.listening.return_value = False
+        self.assertEqual(self.report()["advice"], [])
+        self.assertEqual(self.calls(), [])
+        self.listening.return_value = True
+        for answer in ("", "not json", json.dumps({"status": "stopped"}),
+                       json.dumps({"status": "running", "cliVersion": "0.177.3"})):
+            with self.subTest(answer=answer):
+                (self.work / "daemon.json").write_text(answer)
+                report = self.report()
+                self.assertNotIn("running_version", report)
+                self.assertEqual(report["advice"], [])
+        (self.work / "daemon.json").unlink()
+        self.assertEqual(self.report()["advice"], [])
+        (self.bin / "codex").unlink()
+        self.assertEqual(self.report()["advice"], [])
+
+    def adapter(self, **env):
+        with patch.dict(os.environ, env):
+            return adapters_for(Config.from_env(db=str(self.work / "registry.sqlite3"), host="test"))["codex"]
+
+    def test_the_adapter_advises_once_and_only_after_using_the_server(self):
+        self.daemon("0.172.0", backend=None)
+        adapter = self.adapter()
+        self.assertEqual(adapter.advice(), [])
+        self.assertEqual(self.calls(), [])
+        with patch.object(codex, "_probe_thread", return_value=("live:idle", "idle")), \
+                patch.object(codex, "AppServerRpc"):
+            adapter.probe(THREAD)
+            adapter.probe(THREAD)
+        first = adapter.advice()
+        self.assertEqual(len(first), 1)
+        self.assertIn("was not started by codex app-server daemon", first[0])
+        self.assertEqual(adapter.advice(), first)
+        self.assertEqual(len(self.calls()), 1)
+        # A socket the user selected is that user's own: nothing is said about the default one.
+        explicit = self.adapter(SESSION_DNS_CODEX_SOCKET=str(self.work / "explicit.sock"))
+        with patch.object(codex, "AppServerRpc"), patch.object(codex, "_probe_thread", return_value=("live:idle", "")):
+            explicit.probe(THREAD)
+        self.assertEqual(explicit.advice(), [])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_server_the_daemon_did_not_start_is_never_updated(self):
+        self.daemon("0.172.0", backend=None)
+        self.version(self.managed, "0.158.0")
+        bridge = self.executable(self.work / "codex-bridge", f"#!{sys.executable}\nimport json, sys\n"
+                                 "print(json.dumps({'status': 'error', 'error': 'turn refused'}), file=sys.stderr)\n"
+                                 "sys.exit(1)\n")
+        adapter = self.adapter(SESSION_DNS_CODEX_BRIDGE=bridge)
+        with patch.object(codex, "_update_daemon") as update, self.assertRaises(Error) as ctx:
+            adapter.send(THREAD, "hello")
+        update.assert_not_called()
+        self.assertIn("It was not repaired automatically because the App Server on the socket was not started "
+                      "by codex app-server daemon.", ctx.exception.message)
+        self.assertNotIn("app-server daemon update", "\n".join(self.calls()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -433,6 +433,19 @@ def _delivered_header(harness, text):
     return text.split("\n", 1)[0] if text.startswith("[session-dns]") else ""
 
 
+def _turn_failure(turn):
+    """The harness's own words on why a turn failed, with its error code and hint, or None."""
+    error = (turn or {}).get("error")
+    if not isinstance(error, dict) or not error.get("message"):
+        return None
+    text = error["message"].rstrip()
+    if error.get("code"):
+        text += f" ({error['code']})"
+    if error.get("hint"):
+        text += f" {error['hint']}"
+    return text
+
+
 def _activity(value):
     try:
         if isinstance(value, bool):
@@ -477,6 +490,16 @@ class Service:
             self._store = Store(self.config.db, self.config.host, readonly=self.readonly, upgrade=not self.helper)
             self._remember_location()
         return self._store
+
+    def advice(self):
+        """What the adapters this command used advise about their harness's service, without repeats."""
+        found = []
+        for adapter in self.adapters.values():
+            try:
+                found.extend(line for line in adapter.advice() if line not in found)
+            except Exception:  # Advice is best effort and never fails a command.
+                continue
+        return found
 
     def close(self):
         if self._store:
@@ -2006,7 +2029,9 @@ class Service:
                            answer_source="reply" if reply["kind"] == "reply" else "report")
         if status not in (None, "absent", "completed", "inProgress"):
             # The harness says the turn did not finish: text written before that is not an answer.
-            return outcome("failed", f"turn-{status}", partial_answer=said)
+            failure = _turn_failure(turn)
+            return outcome("failed", f"turn-{status}", partial_answer=said,
+                           **({"error": {"code": f"turn_{status}", "message": failure}} if failure else {}))
         found = bool(exchange and exchange["found"])
         # The end of the question's own turn: the harness's record of that turn, a later message after it in
         # the history, or a target that is not at work once the history shows the question.
@@ -3086,14 +3111,34 @@ class Service:
             else:
                 action = "is still running" if state == "timeout" else "stopped"
                 body = f"{label} {action} ({state}) after message {dispatch_id}."
+            if not unobserved and state in _READ_ENDS:
+                failed = self._failed_turn(target, current)
+                if failed:
+                    body += f"\nIts turn failed: {failed}"
             body += _unread_note(current)
             if card.get("snippet"):
                 body += f"\nLast message: {card['snippet']}"
+            # What the harness's service needs, such as an App Server older than the Codex CLI, reaches the
+            # sender here: the supervisor runs detached, and this letter is all the sender sees of it.
+            body += "".join(f"\nWarning: {line}" for line in self.advice())
             settled = tell(body, f"settled-{dispatch_id}")
             return {**result, "status": result.get("status", "settled"), "settled": settled}
         finally:
             if writer is not self:
                 writer.close()
+
+    def _failed_turn(self, target, row):
+        """Why the turn that carried a dispatch failed, when its harness reports that it did; else None."""
+        adapter = self.adapters.get(target.harness)
+        client = _col(row, "client_user_message_id")
+        if not client or getattr(adapter, "supports_turn_status", False) is not True:
+            return None
+        asked = _activity(row["created_at"])
+        turn = adapter.turn_status(target.native_id, client, since=asked.timestamp() if asked else None)
+        status = (turn or {}).get("status")
+        if status in (None, "absent", "completed", "inProgress"):
+            return None
+        return _turn_failure(turn) or f"{target.harness} reports the turn as {status}."
 
     def _observation(self, target, recorded):
         """What the harness and, unless it reports a live state, the front-ends show of target now."""

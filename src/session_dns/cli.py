@@ -1218,16 +1218,18 @@ _FORMATTERS = {
 }
 
 
-def _print_error(code, message, details, json_output):
+def _print_error(code, message, details, json_output, advice=()):
     if json_output:
         error = {"code": code, "message": message}
         if details:
             error["details"] = details
-        print(_json({"error": error}))
+        print(_json({"error": error, **({"advice": list(advice)} if advice else {})}))
     else:
         print(f"session-dns: {code}: {message}", file=sys.stderr)
         if details:
             print(_json(details, indent=2), file=sys.stderr)
+        for line in advice:
+            print(f"session-dns: warning: {line}", file=sys.stderr)
 
 
 def _hook(args):
@@ -1312,6 +1314,7 @@ def main(argv=None):
             return 1
         return _watch_tree(config, self_ref, arguments, watch, json_output)
 
+    advice = []
     try:
         config = Config.from_env(db=db, host=host)
         readonly = operation in _READONLY_OPERATIONS or (
@@ -1321,12 +1324,15 @@ def main(argv=None):
         try:
             result = getattr(service, operation)(**arguments)
         finally:
+            # A harness service the command used and that needs attention (an out-of-date Codex App Server)
+            # is named even when the command failed: the failure may be its symptom.
+            advice = service.advice()
             service.close()
     except Error as error:
-        _print_error(error.code, error.message, error.details, json_output)
+        _print_error(error.code, error.message, error.details, json_output, advice)
         return 1
     except (OSError, sqlite3.Error) as error:
-        _print_error("registry_error", str(error), None, json_output)
+        _print_error("registry_error", str(error), None, json_output, advice)
         return 1
 
     if operation == "on":
@@ -1335,6 +1341,8 @@ def main(argv=None):
         sys.stderr.write(result["stderr"])
         return result["returncode"]
     if json_output:
+        if advice and isinstance(result, dict):
+            result = {**result, "advice": advice}
         print(_json(result))
     else:
         format_result = _FORMATTERS.get(operation)
@@ -1342,6 +1350,8 @@ def main(argv=None):
             print(_inbox_result(result, full=full))
         else:
             print(format_result(result) if format_result else _json(result, indent=2))
+        for line in advice:
+            print(f"Warning: {line}")
 
     if operation == "ask":
         return ASK_EXIT[result["status"]]

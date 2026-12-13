@@ -780,6 +780,20 @@ class CodexMarkReadTests(unittest.TestCase):
         self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "interrupted")
         held.update(completedAt=None, startedAt=now - 90000)
         self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "interrupted")
+        # A failed turn carries the App Server's own words and error name; a missing model also gets a hint.
+        failed = dict(turn(10, status="failed", client="m10"), startedAt=now - 20, completedAt=now - 10, error={
+            "message": "The 'new-model' model is not supported. ", "codexErrorInfo": "modelNotFound",
+            "additionalDetails": None})
+        self.assertEqual(_turn_status(FakeReadState([failed], None), THREAD_ID, "m10"), {
+            "turn_id": "turn-10", "status": "failed", "error": {
+                "message": "The 'new-model' model is not supported.", "code": "modelNotFound",
+                "hint": "If the model should be available, the App Server that ran the turn may be older than the "
+                        "Codex CLI: compare cliVersion and appServerVersion in codex app-server daemon version."}})
+        failed["error"] = {"message": "stream disconnected", "codexErrorInfo": {"responseStreamDisconnected": {}}}
+        self.assertEqual(_turn_status(FakeReadState([failed], None), THREAD_ID, "m10")["error"],
+                         {"message": "stream disconnected", "code": "responseStreamDisconnected"})
+        failed["error"] = {"message": " "}
+        self.assertNotIn("error", _turn_status(FakeReadState([failed], None), THREAD_ID, "m10"))
         adapters = adapters_for(config(socket_path="/nonexistent/absent.sock"))
         self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_turn_status},
                          {"codex", "dsh"})

@@ -23,6 +23,9 @@ _SOURCE = "codex.app-server"
 _SOCKET = "app-server-control/app-server-control.sock"
 _MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex"
 _UPDATE_TIMEOUT = 300
+_DAEMON_VERSION_TIMEOUT = 10
+_MODEL_HINT = ("If the model should be available, the App Server that ran the turn may be older than the Codex "
+               "CLI: compare cliVersion and appServerVersion in codex app-server daemon version.")
 # Seconds a private App Server (CodexAdapter.create) may take to listen.
 _PRIVATE_START = 15
 # Every text session-dns delivers starts so, except a spawn's own first prompt.
@@ -137,7 +140,19 @@ def _turn_status(rpc, thread_id, client_id, since=None):
                         and isinstance(started, (int, float))
                         and time.time() - started < _ELSEWHERE_TURN_MAX_AGE):
                     status = "inProgress"
-                return {"turn_id": turn.get("id"), "status": status}
+                found = {"turn_id": turn.get("id"), "status": status}
+                error = turn.get("error")
+                if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+                    # codexErrorInfo is a name ("modelNotFound") or an object keyed by one.
+                    info = error.get("codexErrorInfo")
+                    if isinstance(info, dict) and len(info) == 1:
+                        info = next(iter(info))
+                    found["error"] = {"message": error["message"].strip(),
+                                      "code": info if isinstance(info, str) else None}
+                    if info == "modelNotFound":
+                        # An App Server older than the CLI does not know newer models (see app_server_report).
+                        found["error"]["hint"] = _MODEL_HINT
+                return found
             started = turn.get("startedAt")
             if since is not None and isinstance(started, (int, float)) and started < since - _TURN_SKEW:
                 return {"turn_id": None, "status": "absent"}
@@ -302,6 +317,68 @@ def _stale_advice(server_version, cli_version):
             "Re-pin it with: codex app-server daemon update --from-cli")
 
 
+def _older(version, than):
+    try:
+        return bool(version and than) and _release(version) < _release(than)
+    except (AttributeError, ValueError):
+        return False
+
+
+def _running(cli, codex_home, env):
+    """What `codex app-server daemon version` says of the App Server on the default socket, or None.
+
+    It reports the CLI, the managed package and the running App Server. A server that the daemon did not start
+    (another client ran `codex app-server --listen unix://` itself) is reported without a backend. None when
+    nothing listens, the CLI has no such command or its answer is not understood.
+    """
+    if not cli:
+        return None
+    try:
+        done = subprocess.run([cli, "app-server", "daemon", "version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", timeout=_DAEMON_VERSION_TIMEOUT, check=False,
+                              env={**env, "CODEX_HOME": str(codex_home)})
+        info = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(info, dict) or info.get("status") != "running":
+        return None
+    if not all(isinstance(info.get(key), str) and info[key] for key in ("cliVersion", "appServerVersion")):
+        return None
+    return {"cli_version": info["cliVersion"], "running_version": info["appServerVersion"],
+            "managed": isinstance(info.get("backend"), str) and bool(info["backend"]),
+            "managed_version": info.get("managedCodexVersion") if isinstance(info.get("managedCodexVersion"), str)
+            else None}
+
+
+def _unmanaged(cli, codex_home, socket_path):
+    """Whether a server that codex app-server daemon did not start listens on the default socket."""
+    if not _listening(socket_path):
+        return False
+    running = _running(cli, codex_home, os.environ)
+    return bool(running and not running["managed"])
+
+
+def _running_advice(path, running):
+    """Advice about the App Server that runs on the default socket, or None when it is managed and current."""
+    server, cli = running["running_version"], running["cli_version"]
+    older = _older(server, cli)
+    if not running["managed"]:
+        version = f"runs Codex {server}, older than the Codex CLI {cli}," if older else f"runs Codex {server}"
+        risk = (" Threads session-dns creates or messages run there and can fail, for example with "
+                "model_not_found for a model that version does not know." if older
+                else " It will not follow Codex CLI upgrades.")
+        return (f"The Codex App Server on {path} {version} and was not started by codex app-server daemon, "
+                f"so nothing updates it.{risk} session-dns does not stop it: another client may be attached. "
+                "Once no Codex session uses it, stop that process and run: codex app-server daemon start")
+    if not older:
+        return None
+    remedy = ("codex app-server daemon update --from-cli" if _older(running["managed_version"], cli)
+              else "codex app-server daemon restart")
+    return (f"The running Codex App Server is {server}, older than the Codex CLI {cli}. Threads session-dns "
+            "creates or messages run there and can fail, for example with model_not_found. "
+            f"When no Codex turn is running, run: {remedy}")
+
+
 def app_server_report(codex_home, env=None):
     """Describe the App Server that queued Codex delivery depends on, with advice when it needs attention."""
     env = os.environ if env is None else env
@@ -313,10 +390,17 @@ def app_server_report(codex_home, env=None):
             report["advice"].append("Nothing is listening on SESSION_DNS_CODEX_SOCKET. "
                                     "Start that app-server before send or spawn.")
         return report
-    _cli, cli_version, server_version, stale = _versions(codex_home, env)
+    cli, cli_version, server_version, stale = _versions(codex_home, env)
     report["cli_version"], report["app_server_version"] = cli_version, server_version
-    if stale:
+    running = _running(cli, codex_home, env) if report["listening"] else None
+    if running:
+        report["running_version"], report["managed"] = running["running_version"], running["managed"]
+    advice = _running_advice(path, running) if running else None
+    if stale and not (advice and running["managed"]):
+        # The running server's own advice names the same repair and more, so it replaces this one.
         report["advice"].append(_stale_advice(server_version, cli_version))
+    if advice:
+        report["advice"].append(advice)
     return report
 
 
@@ -373,8 +457,32 @@ class CodexAdapter(HarnessAdapter):
         self.socket_path = config.socket_path
         # Set when socket_path is the managed daemon's default socket, not a socket the user selected.
         self.codex_home = getattr(config, "codex_home", None)
+        # Whether this command talked to the App Server on the default socket, and what advice() found once.
+        self.used = False
+        self._advice = None
+
+    def _use(self):
+        if self.codex_home:
+            self.used = True
+
+    def advice(self):
+        """What the person running the command should know about the App Server it used, as sentences.
+
+        Only after the command talked to the App Server on the default socket, and checked once per command:
+        a server older than the Codex CLI, or one that codex app-server daemon did not start. Empty when there
+        is nothing to say or it cannot be checked. It never raises, and never stops or restarts a server.
+        """
+        if not self.used:
+            return []
+        if self._advice is None:
+            try:
+                self._advice = app_server_report(self.codex_home, os.environ)["advice"]
+            except Exception:  # Best effort: advice must never fail the command around it.
+                self._advice = []
+        return list(self._advice)
 
     def probe(self, native_id: str) -> dict:
+        self._use()
         thread_id = _thread_id(native_id)
         if not thread_id:
             state, reason = "unknown", "A full Codex thread UUID is required."
@@ -404,6 +512,7 @@ class CodexAdapter(HarnessAdapter):
         thread_id = _thread_id(native_id)
         if not thread_id or not self.socket_path or not client_id:
             return None
+        self._use()
         try:
             with AppServerRpc(self.socket_path, timeout=timeout) as rpc:
                 return _turn_status(rpc, thread_id, client_id, since)
@@ -501,9 +610,11 @@ class CodexAdapter(HarnessAdapter):
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
     ) -> dict:
+        self._use()
         return self._managed(lambda: self._spawn(cwd, model, effort, name))
 
     def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
+        self._use()
         return self._managed(lambda: self._send(native_id, text, routing_fd))
 
     def _managed(self, call):
@@ -520,6 +631,8 @@ class CodexAdapter(HarnessAdapter):
                 raise
             if exc.details.get("unconfirmed"):
                 why = "the failed call may already have taken effect"
+            elif _unmanaged(cli, self.codex_home, self.socket_path):
+                why = "the App Server on the socket was not started by codex app-server daemon"
             else:
                 why = _update_daemon(cli, self.codex_home, self.socket_path, server_version)
                 if why is None:
