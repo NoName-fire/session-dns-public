@@ -1,0 +1,67 @@
+{
+  "manifestVersion": 2,
+  "id": "session-dns-board",
+  "name": "session-dns board",
+  "version": "0.1.0",
+  "description": "Read-only board of the owner's multi-agent teams, from the local session-dns CLI.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "session-dns board",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "command",
+        "title": "session-dns 路径",
+        "description": "留空则依次使用 ~/.local/bin/session-dns 和 PATH 中的 session-dns。",
+        "type": "string",
+        "default": "",
+        "placeholder": "/path/to/session-dns"
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "本机刷新间隔（秒）",
+        "type": "integer",
+        "default": 30,
+        "minimum": 10
+      },
+      {
+        "key": "remoteRefreshSeconds",
+        "title": "远端刷新间隔（秒）",
+        "type": "integer",
+        "default": 90,
+        "minimum": 10
+      },
+      {
+        "key": "includeMachines",
+        "title": "包含其他机器",
+        "description": "通过 session-dns machine list 读取其他机器。",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "unread",
+        "text": "DNS ● - 未读 · - 卡住",
+        "tooltip": "session-dns board"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
