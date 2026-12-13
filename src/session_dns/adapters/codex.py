@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Optional
 
@@ -22,6 +23,8 @@ _SOURCE = "codex.app-server"
 _SOCKET = "app-server-control/app-server-control.sock"
 _MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex"
 _UPDATE_TIMEOUT = 300
+# Seconds a private App Server (CodexAdapter.create) may take to listen.
+_PRIVATE_START = 15
 # Every text session-dns delivers starts so, except a spawn's own first prompt.
 _PREFIX = "[session-dns] "
 # Turns per page when checking unread turns: full items can be large.
@@ -527,17 +530,54 @@ class CodexAdapter(HarnessAdapter):
             raise Error(exc.code, f"{exc.message} {_stale_advice(server_version, cli_version)} "
                         f"It was not repaired automatically because {why}.", **exc.details) from exc
 
-    def _spawn(self, cwd, model, effort, name):
+    def create(
+        self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
+    ) -> dict:
+        """Create a thread that no process keeps loaded, for a Codex CLI to resume in a terminal (spawn --front).
+
+        The managed daemon keeps a thread it created loaded, and a Codex CLI does not resume a thread another
+        process has loaded ("open in another app") until the daemon unloads it, about a minute after its last
+        client leaves. So a private App Server of the Codex CLI creates the thread and stops right after.
+        """
+        cli = shutil.which("codex")
+        if not cli:
+            raise Error("bridge_unavailable", "The codex CLI is not on PATH.")
+        folder = tempfile.mkdtemp(prefix="sdns-codex-")
+        path = os.path.join(folder, "app-server.sock")
+        try:
+            server = subprocess.Popen([cli, "app-server", "--listen", f"unix://{path}"], cwd=cwd,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        except OSError as exc:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise Error("bridge_unavailable", "Could not start a private Codex App Server.") from exc
+        try:
+            deadline = time.monotonic() + _PRIVATE_START
+            while not _listening(path):
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    raise Error("bridge_unavailable", "A private Codex App Server did not start listening.")
+                time.sleep(0.1)
+            return self._spawn(cwd, model, effort, name, socket=path)
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def _spawn(self, cwd, model, effort, name, socket=None):
         args = ["new", "--cwd", cwd]
         if model is not None:
             args.append(f"--model={model}")
         if effort is not None:
             args.append(f"--effort={effort}")
         if name is None:
-            receipt = self._call_bridge(args)
+            receipt = self._call_bridge(args, socket=socket)
         else:
             name_args = [f"--name={name}"] if name.startswith("-") else ["--name", name]
-            receipt = self._call_bridge([*args, *name_args], legacy_new_args=args)
+            receipt = self._call_bridge([*args, *name_args], legacy_new_args=args, socket=socket)
         if receipt.get("status") != "created" or not _thread_id(receipt.get("threadId")):
             raise self._invalid_receipt("new", receipt)
         return receipt
@@ -560,12 +600,14 @@ class CodexAdapter(HarnessAdapter):
             raise self._invalid_receipt("send", receipt)
         return receipt
 
-    def _call_bridge(self, args, text=None, routing_fd=None, *, legacy_new_args=None):
+    def _call_bridge(self, args, text=None, routing_fd=None, *, legacy_new_args=None, socket=None):
         if not self.executable:
             raise Error("bridge_unavailable", "codex-bridge executable is unavailable.")
         argv = [self.executable, *args, "--json", "--no-wait", "--timeout", str(_BRIDGE_TIMEOUT)]
         # The bridge starts the managed daemon only when it selects the default socket itself.
-        if self.socket_path and not self.codex_home:
+        if socket:
+            argv.extend(("--socket", socket))
+        elif self.socket_path and not self.codex_home:
             argv.extend(("--socket", self.socket_path))
         stdin_options = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
         try:
@@ -589,7 +631,7 @@ class CodexAdapter(HarnessAdapter):
                 and receipt is not None and receipt.keys() == {"status", "error"}
                 and receipt["status"] == "error" and receipt["error"] in _LEGACY_NAME_ERRORS
             ):
-                return self._call_bridge(legacy_new_args)
+                return self._call_bridge(legacy_new_args, socket=socket)
             if receipt is None:
                 receipt = _receipt_from(result.stdout)
             stderr_excerpt = (result.stderr or "").strip()[:300]

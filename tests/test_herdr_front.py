@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -72,18 +73,62 @@ elif argv[:2] == ["agent", "get"]:
     found = [item for item in agents if item["name"] == argv[2]]
     if not found:
         fail("agent_not_found")
-    if state.get("report_session", True) and found[0]["argv"][:1] == ["--session-id"]:
-        found[0]["agent_session"] = {"agent": found[0]["agent"], "kind": "id", "source": "herdr:claude",
+    # Claude Code reports its ID as it starts; Codex once its first turn starts.
+    if state.get("report_session", True) and (found[0]["argv"][:1] == ["--session-id"] or
+                                              (found[0]["argv"][:1] == ["resume"] and found[0].get("prompted"))):
+        found[0]["agent_session"] = {"agent": found[0]["agent"], "kind": "id", "source": "herdr:" + found[0]["agent"],
                                      "value": found[0]["argv"][1]}
         save()
     out("agent_info", agent=found[0])
 elif argv[:2] == ["agent", "prompt"]:
+    for item in agents:
+        if item["pane_id"] == argv[2]:
+            item["prompted"] = True
+    save()
     out("agent_prompt")
 elif argv[:2] == ["pane", "report-metadata"]:
     out("ok")
 else:
     fail("unknown_command")
 '''
+
+THREAD = "0190aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+# A fake codex-bridge: new creates THREAD, send queues.
+FAKE_BRIDGE = '''
+import json, sys
+from pathlib import Path
+argv = sys.argv[1:]
+with open(Path(__file__).resolve().parent / "bridge-calls.jsonl", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+if argv[0] == "new":
+    print(json.dumps({"status": "created", "threadId": "%s", "delivery": "app-server"}))
+else:
+    sys.stdin.read()
+    print(json.dumps({"status": "queued", "threadId": argv[1], "queue_id": "q1", "clientUserMessageId": "c1",
+                      "delivery": "app-server"}))
+''' % THREAD
+# A fake codex CLI whose app-server listens on the unix socket it is given until it is stopped.
+FAKE_CODEX = '''
+import json, socket, sys, time
+from pathlib import Path
+argv = sys.argv[1:]
+with open(Path(__file__).resolve().parent / "codex-calls.jsonl", "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(argv[argv.index("--listen") + 1].removeprefix("unix://"))
+server.listen(4)
+while True:
+    time.sleep(1)
+'''
+
+
+def _nodes(roots):
+    """Tree nodes by ref."""
+    found = {}
+    for node in roots:
+        found[node.get("ref")] = node
+        found.update(_nodes(node.get("children") or []))
+    return found
 
 
 class HerdrFrontTests(HostCase):
@@ -157,7 +202,7 @@ class HerdrFrontTests(HostCase):
 
     def test_harnesses_without_a_known_id_and_missing_sessions_are_refused_before_anything_is_created(self):
         self.calls("herdr")
-        for harness in ("codex", "agy"):
+        for harness in ("agy",):
             with self.assertRaises(Error) as ctx:
                 self.lead.spawn(f"room/{harness}", harness=harness, cwd=str(self.path), prompt="x", front="herdr")
             self.assertEqual(ctx.exception.code, "unsupported_front")
@@ -198,6 +243,77 @@ class HerdrFrontTests(HostCase):
                                  front="herdr")
         self.assertFalse(result["front"]["session_reported"])
         self.assertEqual(result["dispatch"]["notice"]["route"], "host:herdr")
+
+    def test_codex_thread_is_created_first_resumed_in_a_pane_and_mailed_through_it_until_the_pane_closes(self):
+        os.environ["PATH"] = f"{self.path}{os.pathsep}{os.environ.get('PATH', '')}"
+        self.executable("codex", FAKE_CODEX)
+        codex = self.lead.adapters["codex"]
+        codex.executable = self.executable("codex-bridge", FAKE_BRIDGE)
+        result = self.lead.spawn("room/cx", harness="codex", model="m1", effort="low", cwd=str(self.path),
+                                 prompt="Fix the test.", notify=False, front="herdr")
+        member = result["member"]
+        self.assertEqual((member["harness"], member["native_id"]), ("codex", THREAD))
+        # The thread comes from a private App Server of the codex CLI, which is gone once it is created.
+        [new] = self.calls("bridge")
+        self.assertEqual(new[:7], ["new", "--cwd", str(self.path), "--model=m1", "--effort=low", "--name", "room/cx"])
+        socket = new[new.index("--socket") + 1]
+        self.assertEqual(self.calls("codex"), [["app-server", "--listen", f"unix://{socket}"]])
+        self.assertFalse(Path(socket).parent.exists())
+        # The pane resumes it with the CLI's own App Server, so the daemon never holds it.
+        calls = self.calls("herdr")
+        start = next(argv for argv in calls if argv[2:4] == ["agent", "start"])
+        self.assertEqual(start[5:9], ["--kind", "codex", "--pane", "w1:p1"])
+        self.assertEqual(start[start.index("--") + 1:], ["resume", THREAD, "--no-daemon", "-m", "m1",
+                                                         "-c", "model_reasoning_effort=low"])
+        # Herdr learns a Codex session's ID when its first turn starts: the notice goes first, then spawn looks.
+        prompt = next(argv for argv in calls if argv[2:4] == ["agent", "prompt"])
+        self.assertFalse(any(argv[2:4] == ["agent", "get"] for argv in calls[:calls.index(prompt)]))
+        self.assertTrue(result["front"]["session_reported"])
+        self.assertEqual((result["dispatch"]["form"], result["dispatch"]["notice"]["route"]), ("wake", "host:herdr"))
+        recorded = json.loads(self.lead.store.db.execute("SELECT data FROM locations WHERE native_id=?",
+                                                         (THREAD,)).fetchone()["data"])
+        self.assertEqual(recorded, {"opened": True, "pane_id": "w1:p1", "session": "main"})
+        # Later mail is stored and announced in the pane: no turn through the adapter.
+        later = self.lead.send("room/cx", "One more thing.")
+        self.assertEqual(later["form"], "wake")
+        self.assertEqual(self.calls("bridge"), [])
+        # The session's own commands in that pane keep the mark; in another pane it is gone.
+        for pane, kept in (("w1:p1", True), ("w9:p9", False)):
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": THREAD, "HERDR_PANE_ID": pane, "HERDR_SESSION": "main"}):
+                inside = Service(self.config)
+                inside.group_list()
+                inside.close()
+            data = json.loads(self.lead.store.db.execute("SELECT data FROM locations WHERE native_id=?",
+                                                         (THREAD,)).fetchone()["data"])
+            self.assertEqual(data.get("opened"), True if kept else None)
+            if kept:
+                self.assertEqual(data["pane_id"], "w1:p1")
+        with self.lead.store.write() as db:
+            db.execute("UPDATE locations SET data=? WHERE native_id=?", (json.dumps(recorded), THREAD))
+        # The daemon has not loaded a thread the pane's CLI holds; tree --live shows what the pane shows.
+        with patch.object(codex, "probe", return_value={"state": "offline", "source": "codex.app-server"}):
+            nodes = _nodes(self.lead.tree("@room", live=True)["roots"])
+        self.assertEqual((nodes["room/cx"]["state"], nodes["room/cx"]["source"]), ("live:idle", "herdr"))
+        # The pane closed: an ordinary Codex thread again, whose mail is a turn the adapter queues.
+        self.update(agents={})
+        reader = Service(self.config, self_ref=f"codex:{THREAD}")
+        self.addCleanup(reader.close)
+        self.assertEqual(len(reader.check()["messages"]), 2)
+        self.assertEqual(self.lead.send("room/cx", "After the pane.")["form"], "inline")
+        self.assertEqual([argv[:2] for argv in self.calls("bridge")], [["send", THREAD]])
+
+    def test_codex_thread_creation_failure_opens_nothing(self):
+        codex = self.lead.adapters["codex"]
+        codex.create = MagicMock(side_effect=Error("bridge_unavailable", "The codex CLI is not on PATH."))
+        self.calls("herdr")
+        with self.assertRaises(Error) as ctx:
+            self.lead.spawn("room/cx", harness="codex", cwd=str(self.path), prompt="x", front="herdr")
+        self.assertEqual(ctx.exception.code, "front_failed")
+        self.assertFalse(any(argv[2:3] in (["workspace"], ["tab"], ["agent"]) and argv[3] != "list"
+                             for argv in self.calls("herdr")))
+        show = self.lead.group_show("room")
+        self.assertEqual([m["alias"] for m in show["members"]], ["lead"])
+        self.assertFalse(show.get("reservations"))
 
     def test_cli_options(self):
         with patch.object(sys, "stderr"):

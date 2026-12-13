@@ -1389,6 +1389,10 @@ class Service:
                 key = (self.config.host, caller.harness, caller.native_id, frontend)
                 row = db.execute("SELECT data FROM locations WHERE host=? AND harness=? AND native_id=? "
                                  "AND frontend=?", key).fetchone()
+                old = json.loads(row["data"]) if row else {}
+                if old.get(herdr_front.OPENED) and old.get("pane_id") == values.get("pane_id"):
+                    # Still the pane spawn --front opened for it.
+                    data = json.dumps({**values, herdr_front.OPENED: old[herdr_front.OPENED]}, sort_keys=True)
                 if row and row["data"] == data:
                     continue
                 with self._store.write():
@@ -1400,10 +1404,26 @@ class Service:
 
     def _route(self, adapter, native):
         """Routes that can show a notice: the native queue, else every host that locates the session."""
-        if _can(adapter, native.native_id, "send"):
+        if self._takes_turns(adapter, native):
             return "adapter", None
         found = self._showing(native)
         return ("host", found) if found else (None, None)
+
+    def _takes_turns(self, adapter, native):
+        """Whether the harness may start a turn in this session now: it can (_can "send"), and no pane that
+        spawn --front opened still shows the session. There the CLI in the pane drives it, so its mail is stored
+        and the pane is told; once the pane no longer shows it, it is an ordinary session of its harness again."""
+        if not _can(adapter, native.native_id, "send"):
+            return False
+        for host in self._hosts_for(native):
+            recorded = self._recorded(native, host.name)
+            if (recorded or {}).get(herdr_front.OPENED):
+                try:
+                    if host.locate(native, recorded=recorded):
+                        return False
+                except Exception:  # A host is best effort.
+                    continue
+        return True
 
     def _hosts_for(self, native):
         """The front-ends that may show native. None shows an application mailbox, so none is asked."""
@@ -1649,13 +1669,14 @@ class Service:
         # Every host that located the session turned out unable to reach it: the mail waits for check.
         return "stored", {"route": None, "unlocated": skipped}, None
 
-    def _record_location(self, native, host, where):
+    def _record_location(self, native, host, where, **extra):
         """Record where a host just delivered a notice. Refreshed on every delivered notice, merged into what
         the session's own environment recorded. Best effort."""
         try:
             fields = host.location(where)
             if not fields:
                 return
+            fields.update(extra)
             with self.store.write() as db:
                 row = db.execute("SELECT data FROM locations WHERE host=? AND harness=? AND native_id=? AND frontend=?",
                                  (self.config.host, native.harness, native.native_id, host.name)).fetchone()
@@ -1803,7 +1824,8 @@ class Service:
             raise Error("invalid_target", "A session cannot ask itself.")
         expected = str(identity.native(expect_native)) if expect_native is not None else None
         adapter = self.adapters[member["harness"]]
-        form = "inline" if _can(adapter, member["native_id"], "send") and len(text) <= _INLINE_LIMIT else "auto"
+        form = "inline" if self._takes_turns(adapter, Native(member["harness"], member["native_id"])) \
+            and len(text) <= _INLINE_LIMIT else "auto"
         try:
             saved = self._send(ref, text, idempotency_key, cross_group, None, mark=False, kind="question",
                                form=form, answer_in_turn=True, expect_native=expected)
@@ -2320,6 +2342,7 @@ class Service:
             # An application reads its mailbox itself: whatever form was asked, the mail is only stored.
             form = "wake"
         route = (None, None) if mailbox or kind == "note" or form == "inline" else self._route(adapter, target)
+        turns = route[0] == "adapter" if route[0] is not None else self._takes_turns(adapter, target)
         coalesced = False
         with self.store.write() as db:
             # origin sends on behalf of another session, as the supervisor does for the session that settled.
@@ -2339,7 +2362,7 @@ class Service:
                 self._cross_guard(sender, member["group_id"], cross_group)
             unread = self._unread(target.harness, target.native_id)
             if form == "auto":
-                if _can(adapter, target.native_id, "send") and len(text) <= _INLINE_LIMIT and not unread:
+                if turns and len(text) <= _INLINE_LIMIT and not unread:
                     form = "inline"
                 else:
                     form = "wake"
@@ -2349,7 +2372,7 @@ class Service:
                                     "no front-end shows this one, so nothing can start it now. Use --form wake to "
                                     "leave the message: the session reads it at its next session-dns check (a "
                                     "Claude Code session is told when its current turn ends).")
-            if form == "inline" and not _can(adapter, target.native_id, "send"):
+            if form == "inline" and not turns:
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
             target_key = member["id"] if member["id"] is not None else _target(member)
             who = (f"{origin_host}:{caller}" if origin_host else str(caller)) if caller else origin_host
@@ -2765,6 +2788,10 @@ class Service:
                 at_rest = probe.get("state") in ("live:idle", "live:loaded")
                 if probe.get("state", "unknown") == "unknown":
                     probe = _observed(adapter, m["native_id"], scan) or _host_state(located) or probe
+                elif probe["state"] == "offline":
+                    # Not loaded where the harness looks (a Codex CLI in a terminal runs its own App Server),
+                    # while a front-end shows it live.
+                    probe = _host_state(located) or probe
                 nodes[m["id"]]["state"] = probe.get("state", "unknown")
                 # What reported the state; a harness that could not say leaves it to the transcript's time.
                 nodes[m["id"]]["source"] = probe.get("source") or m["harness"]
@@ -4045,7 +4072,7 @@ class Service:
         try:
             if shown:
                 receipt = herdr_front.start(*shown, group_name, alias, directory, harness, model=model, effort=effort,
-                                            name=name, workspace=herdr_workspace)
+                                            name=name, workspace=herdr_workspace, adapter=adapter)
             else:
                 receipt = adapter.spawn(directory, model=model, effort=effort, name=name)
         except Error as exc:
@@ -4068,7 +4095,7 @@ class Service:
         result = {"member": member, "spawn": "created"}
         if shown:
             # The pane is where the member is shown: delivery, wait and tree find it there.
-            self._record_location(native, shown[0], receipt["where"])
+            self._record_location(native, shown[0], receipt["where"], **{herdr_front.OPENED: True})
             result["front"] = {**receipt["where"], "agent": receipt["agent"],
                                "session_reported": receipt["session_reported"]}
         if prompt is not None:
@@ -4089,6 +4116,8 @@ class Service:
             except Error as exc:
                 watched = self._watching(exc, notify)
                 raise Error(exc.code, exc.message, **{**watched.details, "member": member}) from exc
+            if shown:
+                result["front"]["session_reported"] = herdr_front.confirm(*shown, receipt, harness)
             if wait:
                 result["wait"] = self.wait(
                     [ref], mode="all", timeout=timeout, interval=interval, start_grace=_WAIT_DISPATCH_START_GRACE,

@@ -78,7 +78,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 - **Herdr**（`herdr`，或 `SESSION_DNS_HERDR` 指定的路径）：在所有运行中的 Herdr 会话里按 agent 会话 ID 找到对应窗格。agent 空闲时用 `herdr agent prompt` 键入一行提示；agent 正在工作、状态未知或停在确认对话框时不键入。每次命令后还会给窗格写上 `dns`、`unread`（如 `2 new`）、`parent` 元数据。
 - **Orca**（`orca`，或 `SESSION_DNS_ORCA`）：Orca CLI 无法按会话 ID 查找终端，只能使用会话自己记录的 `ORCA_TERMINAL_HANDLE`。先等终端空闲最多 3 秒，再发送提示并等待提交；Orca 只确认收到输入时结果为 `unknown`，session-dns 不会自行重发。
 
-`spawn --harness claude --front herdr` 不建无界面会话，而在 Herdr 里开一个窗格运行交互的 Claude Code，人可以看着并随时接手：每个房间一个工作区（标签为房间名），每个成员一个标签页（标签为别名），都不抢焦点。session-dns 用 `--session-id` 预先定下会话 ID，登记成员并把窗格记为它的位置，之后首条任务和其他信件都按上面的 Herdr 规则送达。Codex 和 agy 新会话的 ID 无法预定，Herdr 也不能可靠地报出，因此拒绝（`unsupported_front`）。启动停在文件夹信任等提示时报 `front_not_ready` 并指出窗格，不替人确认，也不登记。
+`spawn --harness claude|codex --front herdr` 不建无界面会话，而在 Herdr 里开一个窗格运行交互的 Claude Code 或 Codex，人可以看着并随时接手：每个房间一个工作区（标签为房间名），每个成员一个标签页（标签为别名），都不抢焦点。Claude Code 用 `--session-id` 预先定下会话 ID；Codex 不能预定，session-dns 先建好线程（Codex CLI 的一个临时 App Server，建完即停），再在窗格里 `codex resume <ID> --no-daemon` 续上。登记成员并把窗格记为它的位置（标为 spawn 打开），之后首条任务和其他信件都按上面的 Herdr 规则送达；窗格还显示该会话时，Codex 线程也不经适配器排队回合，窗格关掉后才回到普通 Codex 线程的投递。agy 新会话的 ID 无法预定，Herdr 也不能可靠地报出，因此拒绝（`unsupported_front`）。启动停在文件夹信任等提示时报 `front_not_ready` 并指出窗格，不替人确认，也不登记。
 
 提示只在 agent 空闲时键入终端。所有能定位目标的宿主都回答忙时，信件保持 `stored`，并为该目标启动一个后台唤醒进程：每隔几秒重试，送达一次提示后退出；目标已没有待提示的未读信件或等满 6 小时也会退出。同一目标只有一个唤醒进程，日志在注册库同目录的 `watch/` 下。
 
