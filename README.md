@@ -101,7 +101,8 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 另一台机器上需要有本版本的 `session-dns`，以及 `machine add` 给出的启动命令（默认 `session-dns`，可用 `--command` 指定）。用 `machine check NAME` 确认可达，它记录对方报告的主机名、schema 版本，并列出对方缺少的功能。
 
 - **地址**：`MACHINE:房间/别名` 和 `MACHINE:harness:原生ID`。第一段是已登记的机器名时为远程地址，本地地址不变。
-- **发出**：`send MACHINE:REF` 先在本地记一行，再在对方运行 `send`，正文经 stdin 传递，幂等键相同。对方以外来身份（本机主机名加会话）存信并按自己的路由投递。ssh 没能运行命令时状态为 `failed`，命令开始后超时为 `unknown`；用同一个 `--idempotency-key` 重试两边都只投递一次。远程目标不支持 `--wait`。`spawn` 只在本机创建会话。
+- **发出**：`send MACHINE:REF` 先在本地记一行，再在对方运行 `send`，正文经 stdin 传递，幂等键相同。对方以外来身份（本机主机名加会话）存信并按自己的路由投递。ssh 没能运行命令时状态为 `failed`，命令开始后超时为 `unknown`；用同一个 `--idempotency-key` 重试两边都只投递一次。远程目标不支持 `--wait`。
+- **在那里新建**：`spawn MACHINE:房间/别名 --harness H --prompt|--task-file ...` 请那台机器的 `session-dns spawn` 新建、登记会话并存首条任务（含 `--front herdr`，用那里的 Herdr），那台机器按自己的房间范围、`--cwd` 和信任提示决定。首条任务的发件人是本机调用者，所以新会话的 `reply` 和不带 `--to` 的 `report` 经发件箱和跟进进程回到本机；本机按远程 `send` 记录和跟进这条投递，必须给首条任务，不支持 `--wait`。用同一个 `--idempotency-key` 重试只建一个会话。
 - **收信显示**：对方把外来发件人显示为 `机器名:别名`（来源主机是对方登记的机器时），否则显示为 `来源主机:harness:原生ID`，`check` 照常给出回复命令。
 - **发起方拉取**：能开 ssh 的一方才主动连接。发给外来身份的信件（回复、`report --to 来源主机:harness:原生ID`）在对方存为 `stored`，等在发件箱里；对方登记了本机时先经 ssh 直接送回，ssh 连不上时同样留在发件箱。发起方用 `sync [MACHINE...]`（默认所有登记的机器）取回，导入为本机收件人的 `wake` 信件并按本机路由提示，然后确认；重复导入不产生新信件。回复导入的信件会自动经 ssh 送回。
 - **跟进**：调用者有身份时，远程 `send` 默认启动后台跟进进程（`--no-notify` 关闭）。每台机器一个，每 15 秒用一次 ssh 拉取对方发件箱并读取目标实时状态。目标汇报 `done`/`failed`、连续两轮处于停止状态（此时在本机写一封 `settled` 信件）、超过 24 小时或连续 20 次 ssh 失败（写一封状态为 `unreachable` 的 `settled` 信件）时结束该投递。日志在 `watch/machine-<名称>.log`。

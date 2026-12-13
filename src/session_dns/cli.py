@@ -233,6 +233,13 @@ def _build_parser():
                        help="Herdr session for --front herdr (default: the caller's, else Herdr's default)")
     spawn.add_argument("--herdr-workspace", metavar="LABEL",
                        help="Herdr workspace label for --front herdr (default: the room name)")
+    spawn.add_argument("--idempotency-key", metavar="KEY",
+                       help="for MACHINE:GROUP/ALIAS: retrying with the same key creates the session there once")
+    # Plumbing that another machine's session-dns uses to spawn for one of its sessions.
+    spawn.add_argument("--from-host", help=argparse.SUPPRESS)
+    spawn.add_argument("--from", dest="from_ref", help=argparse.SUPPRESS)
+    spawn.add_argument("--from-label", help=argparse.SUPPRESS)
+    spawn.add_argument("--from-dispatch", help=argparse.SUPPRESS)
 
     spawn_cancel = command(commands, "spawn-cancel", "Release an interrupted spawn reservation", "spawn_cancel")
     spawn_cancel.add_argument("ref", metavar="GROUP/ALIAS")
@@ -463,7 +470,7 @@ def _prepare_arguments(parser, args):
         if args.operation == "send":
             task = vars(args).pop("task")
         if task_file is not None:
-            text = Path(task_file).read_bytes().decode("utf-8")
+            text = sys.stdin.read() if task_file == "-" else Path(task_file).read_bytes().decode("utf-8")
             if args.operation == "send":
                 args.text = text
             else:
@@ -1077,6 +1084,8 @@ def _mark_read_result(result):
 
 
 def _spawn_result(result):
+    if result.get("machine"):
+        return _remote_spawn_result(result)
     lines = [_binding_result(result)]
     if result.get("spawn") == "reused":
         return lines[0] + " | reused, nothing sent"
@@ -1095,6 +1104,28 @@ def _spawn_result(result):
     elif not result.get("wait"):
         lines.append(f"Next: session-dns wait {ref}, or carry on: it reports with session-dns report, "
                      "which arrives as mail (session-dns check).")
+    return "\n".join(lines)
+
+
+def _remote_spawn_result(result):
+    """A session another machine created: its reference there, then the first task as a remote dispatch."""
+    member = result["member"]
+    head = [member["ref"], f"{member['harness']}:{member['native_id']}"]
+    if member.get("role"):
+        head.append(_one_line(member["role"]))
+    lines = [" | ".join([" ".join(head), result.get("spawn") or "created"])]
+    if result.get("spawn") == "reused":
+        return lines[0] + ", nothing sent"
+    if result.get("front"):
+        front = result["front"]
+        lines.append(f"Herdr session {front['session']} | pane {front['pane_id']} | agent {front['agent']} "
+                     f"| on {result['machine']}")
+    if result.get("dispatch"):
+        lines.append(_receipt(result["dispatch"], next_line=False))
+    if result.get("watch"):
+        lines.append(_watch_line(result["watch"]))
+    lines.append(f"Next: carry on: it reports with session-dns report, which arrives as mail (session-dns check). "
+                 f"Read it with session-dns read {member['ref']}.")
     return "\n".join(lines)
 
 

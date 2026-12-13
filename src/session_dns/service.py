@@ -196,10 +196,12 @@ _FOLLOWER = ("import sys; sys.path.insert(0, sys.argv[1]); "
 _MARKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
            "from session_dns.service import _mark_main; sys.exit(_mark_main())")
 # What this build understands, as `version` reports it. Another machine needs the remote features.
-FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox")
-_REMOTE_FEATURES = ("remote-send", "outbox")
+FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox", "remote-spawn")
+_REMOTE_FEATURES = ("remote-send", "outbox", "remote-spawn")
 # Commands `on MACHINE --` may run there.
 _REMOTE_READABLE = ("status", "tree", "read", "search", "resolve", "whoami", "dispatches", "inbox")
+# A harness name another machine is asked to spawn; that machine decides whether it has it.
+_REMOTE_HARNESS = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _MACHINE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A remote dispatch is followed by pulling that machine's outbox this often, for at most a day.
 _FOLLOW_INTERVAL = 15.0
@@ -3768,6 +3770,190 @@ class Service:
                "interval": _helper_interval(_FOLLOW_INTERVAL)}
         return {**record, **self._detach(_FOLLOWER, job, log_path, "the follower")}
 
+    # spawn on another machine. The machine that runs the session creates it, with its own registry, harness CLIs,
+    # Herdr and rules; the origin asks with one request and follows the first task like a remote send.
+
+    def _spawn_away(self, away, harness, prompt, idempotency_key, notify, wait, parent, options):
+        """spawn MACHINE:room/alias: run spawn there for the caller and record its first task as a remote dispatch."""
+        if away[0] != "remote":
+            raise Error("unsupported_spawn", f"{away[1]} is not a registered machine. Register it with machine add "
+                        "to create sessions there.", machine=away[1])
+        _, machine, ref = away
+        identity.qualified(ref)
+        if wait:
+            raise Error("unsupported_wait", "--wait is unavailable for another machine. The sender is told when the "
+                        "target reports or stops unless --no-notify is given.")
+        if parent is not None:
+            raise Error("invalid_argument", "--parent names a member on this machine. A session spawned on another "
+                        "machine reports to the caller here.")
+        if prompt is None:
+            raise Error("invalid_argument", "spawn on another machine needs --prompt or --task-file: the first task "
+                        "is how the new session knows whom to answer and report to.")
+        _require_text(prompt, "Prompt")
+        if options["if_absent"] and options["replace"]:
+            raise Error("invalid_argument", "--if-absent keeps an existing member; --replace retires it. Pick one.")
+        if not isinstance(harness, str) or not _REMOTE_HARNESS.fullmatch(harness):
+            raise Error("invalid_argument", "--harness must be a harness name.")
+        if notify is None:
+            notify = self._caller() is not None
+        elif notify:
+            self._require_caller("spawn --notify")
+        # Only spawn runs there, and every value travels as --option=value, so none can become another option.
+        args = ["spawn", ref, f"--harness={harness}"]
+        for option in ("cwd", "model", "effort", "role", "name", "front", "herdr_session", "herdr_workspace"):
+            if options[option]:
+                args.append(f"--{option.replace('_', '-')}={options[option]}")
+        args += [f"--scope={path}" for path in options["scopes"] or []]
+        args += [flag for flag, on in (("--no-preamble", not options["preamble"]), ("--replace", options["replace"]),
+                                       ("--if-absent", options["if_absent"])) if on]
+        try:
+            result = self._spawn_remote(machine, ref, args, prompt, idempotency_key, notify)
+        except Error as exc:
+            raise self._watching(exc, notify) from exc
+        dispatch = result.get("dispatch") or {}
+        if notify and dispatch.get("form") == "remote" and not dispatch.get("deduplicated"):
+            result["watch"] = self._start_follower(machine["name"])
+        return result
+
+    def _spawn_remote(self, machine, ref, args, prompt, idempotency_key, follow):
+        """Record the first task once, then run spawn there with the task on stdin and this caller as its sender."""
+        name = machine["name"]
+        caller = self._caller()
+        key = str(uuid.uuid4()) if idempotency_key is None else _require_text(idempotency_key, "Idempotency key")
+        request = [str(caller) if caller else None, f"{name}:{ref}", prompt, "spawn", args]
+        digest = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
+        with self.store.write() as db:
+            sender = self.store.member_by_native(caller.harness, caller.native_id) if caller else None
+            previous = db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
+                                  (self.config.host, key)).fetchone()
+            if previous:
+                if previous["payload_hash"] != digest:
+                    raise Error("idempotency_conflict", "This key identifies a different sender, target or request.",
+                                dispatch_id=previous["dispatch_id"])
+                if previous["delivery_status"] in ("queued", "completed", "stored"):
+                    member = {"ref": f"{name}:{ref}", "machine": name, "harness": previous["target_harness"],
+                              "native_id": previous["target_native_id"]}
+                    return {"machine": name, "member": member, "spawn": "deduplicated",
+                            "dispatch": {**dict(previous), "deduplicated": True}}
+                # The other machine keeps the same key, so a retry cannot create a second session.
+                dispatch_id = previous["dispatch_id"]
+            else:
+                dispatch_id = str(uuid.uuid4())
+                db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,from_member_id,"
+                           "delivery_status,target_harness,target_native_id,kind,form,body,from_harness,"
+                           "from_native_id,target_machine,target_ref,follow)"
+                           " VALUES(?,?,?,?,?,'pending','','','task','remote',?,?,?,?,?,?)",
+                           (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None, prompt,
+                            caller.harness if caller else None, caller.native_id if caller else None, name, ref,
+                            int(bool(follow))))
+        args = [*args, "--task-file=-", f"--idempotency-key={key}", f"--from-host={self.config.host}",
+                f"--from-dispatch={dispatch_id}"]
+        if caller:
+            args.append(f"--from={caller}")
+        if sender:
+            args.append(f"--from-label={sender['group_name']}/{sender['alias']}")
+        document, member, receipt, failure, refused, there = {}, None, {}, None, False, None
+        try:
+            reply = remote.run(self.config, machine, [*args, "--json"], stdin=prompt)
+        except Error as exc:
+            status, failure = "failed", Error(exc.code, f"{exc.message} Retry with --idempotency-key {key}; "
+                                              f"{name} creates the session once.")
+        else:
+            document, error = reply.document if isinstance(reply.document, dict) else {}, reply.error
+            if reply.code is None:
+                status = "unknown"
+                failure = Error("remote_unconfirmed", f"{name} did not answer in time. Retry with --idempotency-key "
+                                f"{key}; {name} creates the session once.")
+            elif error is not None:
+                details = there = error.get("details") or {}
+                member, receipt = details.get("member"), details.get("dispatch") or {}
+                status = receipt.get("delivery_status") or "failed"
+                message = error.get("message", "")
+                if error.get("code") == "usage_error":
+                    # A build from before remote spawn rejects the request's options before doing anything.
+                    failure = Error("remote_spawn_unsupported", f"{name} runs a session-dns that cannot create "
+                                    f"sessions for another machine ({message}). Update session-dns there.")
+                else:
+                    failure = Error(error.get("code", "remote_error"), f"{name}: {message}")
+                # Without a member there, nothing was created: no dispatch is kept here either.
+                refused = member is None
+            elif isinstance(document.get("member"), dict):
+                member, receipt = document["member"], document.get("dispatch") or {}
+                status = receipt.get("delivery_status") or "unknown"
+                refused = document.get("spawn") == "reused"  # It sent nothing; neither did this side.
+                if not refused and status not in ("queued", "completed", "stored"):
+                    failure = Error("remote_delivery_failed", f"{name} created the session; its first task's "
+                                    f"delivery status is {status}. {receipt.get('error') or ''}".strip())
+            else:
+                status = "unknown"
+                detail = (reply.stderr or reply.stdout).strip()
+                failure = Error("remote_unconfirmed", f"{name}: unexpected answer (exit {reply.code})."
+                                + (f" {detail}" if detail else "") + f" Retry with --idempotency-key {key}.")
+        shown = None
+        if member:
+            shown = {"ref": f"{name}:{member.get('group_name')}/{member.get('alias')}", "machine": name,
+                     **{field: member.get(field) for field in ("id", "harness", "native_id", "role", "model",
+                                                               "scopes")}}
+        with self.store.write() as db:
+            if refused:
+                db.execute("DELETE FROM dispatches WHERE dispatch_id=?", (dispatch_id,))
+                saved = None
+            else:
+                db.execute(f"UPDATE dispatches SET delivery_status=?,remote_status=?,remote_dispatch_id="
+                           f"COALESCE(?,remote_dispatch_id),target_harness=COALESCE(?,target_harness),"
+                           f"target_native_id=COALESCE(?,target_native_id),error=?,updated_at=({NOW}) "
+                           "WHERE dispatch_id=?",
+                           (status, receipt.get("delivery_status"), receipt.get("dispatch_id"),
+                            (member or {}).get("harness"), (member or {}).get("native_id"),
+                            failure.message if failure else None, dispatch_id))
+                saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+                saved["notice"] = {"route": f"machine:{name}", "remote": receipt.get("notice")}
+            if receipt.get("host"):
+                db.execute(f"UPDATE machines SET remote_host=?,updated_at=({NOW}) WHERE host=? AND name=? "
+                           "AND remote_host IS NOT ?", (receipt["host"], self.config.host, name, receipt["host"]))
+        if failure:
+            extra = {**({"dispatch": saved} if saved else {}), **({"member": shown} if shown else {}),
+                     **({"remote": there} if there else {})}
+            raise Error(failure.code, failure.message, machine=name, **extra) from failure
+        result = {"machine": name, "member": shown, "spawn": document.get("spawn")}
+        if document.get("front"):
+            result["front"] = document["front"]
+        if saved:
+            result["dispatch"] = saved
+        return result
+
+    def _spawn_for(self, ref, prompt, wait, notify, parent, idempotency_key, from_host, from_ref, from_label,
+                   from_dispatch):
+        """Check a spawn another machine asks for. Returns the first task's key, the sender options for its
+        delivery, and the earlier answer when the same request already created the session here."""
+        if from_host is None:
+            raise Error("invalid_argument", "--idempotency-key is for spawn on another machine. Use --if-absent "
+                        "to keep a member that exists.")
+        if not isinstance(from_host, str) or not from_host.strip() or ":" in from_host:
+            raise Error("invalid_argument", "--from-host must be a host name.")
+        if from_host == self.config.host:
+            raise Error("invalid_argument", "--from-host names this host. Spawn without it.")
+        if wait or notify or parent is not None:
+            raise Error("invalid_argument", "--wait, --notify and --parent are unavailable with --from-host.")
+        if prompt is None:
+            raise Error("invalid_argument", "spawn --from-host needs the first task.")
+        _require_text(idempotency_key, "Idempotency key")
+        origin = identity.native(from_ref) if from_ref else None
+        group_name, alias = identity.qualified(ref)
+        # Not spawn-: report treats the first task as work given by its sender, the only parent it has here.
+        key = f"from:{from_host}:{idempotency_key}"
+        with self.store.snapshot():
+            row = self.store.db.execute("SELECT * FROM dispatches WHERE host=? AND idempotency_key=?",
+                                        (self.config.host, key)).fetchone()
+            member = self.store.member_by_native(row["target_harness"], row["target_native_id"]) if row else None
+        options = dict(origin=origin, origin_host=from_host, from_label=from_label, remote_dispatch_id=from_dispatch)
+        if row is None:
+            return key, options, None
+        if not member or (member["group_name"], member["alias"]) != (group_name, alias):
+            raise Error("idempotency_conflict", "This key already created another session, or one that is gone.",
+                        dispatch_id=row["dispatch_id"])
+        return key, options, {"member": member, "spawn": "deduplicated", "dispatch": {**dict(row), "deduplicated": True}}
+
     def spawn_cancel(self, ref, token):
         name, alias = identity.qualified(ref)
         with self.store.write() as db:
@@ -3781,10 +3967,26 @@ class Service:
     def spawn(self, ref, harness="codex", cwd=None, model=None, effort=None, role="", scopes=None,
               prompt=None, preamble=True, replace=False, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
               *, name=None, notify=None, parent=None, if_absent=False, front=None, herdr_session=None,
-              herdr_workspace=None):
+              herdr_workspace=None,
+              idempotency_key=None, from_host=None, from_ref=None, from_label=None, from_dispatch=None):
         with self.store.snapshot():
-            self._refuse_remote(ref, "spawn creates sessions on this machine only. Send a task to a session there.",
-                                code="unsupported_spawn")
+            away = self._destination(ref) if from_host is None else None
+        if away is not None:
+            # MACHINE:room/alias: that machine's session-dns creates the session; see _spawn_away.
+            return self._spawn_away(away, harness, prompt, idempotency_key, notify, wait, parent, dict(
+                cwd=cwd, model=model, effort=effort, role=role, name=name, front=front, herdr_session=herdr_session,
+                herdr_workspace=herdr_workspace, scopes=scopes, preamble=preamble, replace=replace,
+                if_absent=if_absent))
+        sent_for, first_key = {}, None
+        if from_host is not None or idempotency_key is not None:
+            # Another machine asks for this spawn for one of its sessions; a retry returns what it created.
+            first_key, sent_for, done = self._spawn_for(ref, prompt, wait, notify, parent, idempotency_key,
+                                                        from_host, from_ref, from_label, from_dispatch)
+            if done is not None:
+                return done
+            notify, cross_group = False, True
+        elif any(value is not None for value in (from_ref, from_label, from_dispatch)):
+            raise Error("invalid_argument", "--from, --from-label and --from-dispatch need --from-host.")
         group_name, alias = identity.qualified(ref)
         if if_absent and replace:
             raise Error("invalid_argument", "--if-absent keeps an existing member; --replace retires it. Pick one.")
@@ -3882,8 +4084,8 @@ class Service:
                               "(or --failed). ")
                            + "When a [session-dns] notice line arrives, run session-dns check.")
             try:
-                result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"],
-                                                preamble=framing, mark=False)
+                result["dispatch"] = self._send(str(native), prompt, first_key or "spawn-" + token, cross_group,
+                                                expected=member["id"], preamble=framing, mark=False, **sent_for)
             except Error as exc:
                 watched = self._watching(exc, notify)
                 raise Error(exc.code, exc.message, **{**watched.details, "member": member}) from exc

@@ -23,6 +23,7 @@ from session_dns.service import Service, _backoff, _helper
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude import write_dialogue  # noqa: E402
 from test_hosts import FAKE_HERDR, agent  # noqa: E402
+from test_herdr_front import FAKE_HERDR as FRONT_HERDR  # noqa: E402
 
 CLI = [sys.executable, str(ROOT / "bin/session-dns")]
 IDENTITY = ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
@@ -63,6 +64,11 @@ here = Path(__file__).resolve().parent
 if sys.argv[1] == "send":
     sys.stdin.read()
     print(json.dumps({"status": "queued", "sessionId": sys.argv[2], "requestId": "req-1"}))
+elif sys.argv[1] == "new":
+    count = here / "dsh-created"
+    number = int(count.read_text()) + 1 if count.exists() else 1
+    count.write_text(str(number))
+    print(json.dumps({"status": "created", "sessionId": f"session-new-{number}"}))
 else:
     state = (here / "dsh-state").read_text().strip() if (here / "dsh-state").exists() else "live:running"
     print(json.dumps({"sessionId": sys.argv[2], "state": state, "reason": "fixture"}))
@@ -175,7 +181,7 @@ class MachineTests(RemoteCase):
         old = self.executable("old-session-dns", "import sys\nprint('usage: session-dns', file=sys.stderr)\n"
                                                   "sys.exit(2)\n")
         self.lead.machine_add("old", "beta-dest", old)
-        self.assertEqual(self.lead.machine_check("old")["missing"], ["remote-send", "outbox"])
+        self.assertEqual(self.lead.machine_check("old")["missing"], ["remote-send", "outbox", "remote-spawn"])
         self.lead.machine_add("bare", "beta-dest", str(self.path / "absent" / "session-dns"))
         self.error("remote_command_missing", self.lead.machine_check, "bare")
         self.lead.machine_add("down", "down-dest")
@@ -292,7 +298,7 @@ class MailTests(RemoteCase):
         refused = self.error("member_not_found", self.lead.send, "beta:room/nobody", "x", notify=False)
         self.assertEqual(refused.details["dispatch"]["delivery_status"], "failed")
         self.error("unsupported_wait", self.lead.send, "beta:room/worker", "x", wait=True)
-        self.error("unsupported_spawn", self.lead.spawn, "beta:room/child", prompt="x")
+        self.error("unsupported_wait", self.lead.spawn, "beta:room/child", prompt="x", wait=True)
         self.error("remote_ref", self.lead.status, "beta:room/worker")
         # nudge and wait do not reach another machine at all; on would not help.
         for method in (self.lead.nudge, self.lead.wait):
@@ -383,6 +389,151 @@ class MailTests(RemoteCase):
         self.assertIn("not_remote_readable", self.alpha_cli("on", "beta", "--", "join", "x/y", expected=1).stderr)
         self.alpha_cli("machine", "add", "down", "--ssh", "down-dest")
         self.assertIn("Connection refused", self.alpha_cli("on", "down", "--", "tree", expected=1).stderr)
+
+
+class RemoteSpawnTests(RemoteCase):
+    """spawn MACHINE:room/alias: the other machine's session-dns creates the session and stores its first task."""
+
+    def spawn(self, ref="beta:room/helper", **options):
+        options.setdefault("harness", "dsh")
+        options.setdefault("prompt", "check the logs")
+        with patch.object(Service, "_start_follower", return_value={"status": "patched"}) as follower:
+            result = self.lead.spawn(ref, **options)
+        return result, follower
+
+    def created(self):
+        path = self.path / "dsh-created"
+        return int(path.read_text()) if path.exists() else 0
+
+    def test_spawn_there_and_hear_the_reply_and_the_report_here(self):
+        self.ssh_calls()
+        result, follower = self.spawn(role="helper", idempotency_key="s1")
+        follower.assert_called_once_with("beta")
+        member, dispatch = result["member"], result["dispatch"]
+        self.assertEqual((result["machine"], result["spawn"], result["watch"]), ("beta", "created", {"status": "patched"}))
+        self.assertEqual((member["ref"], member["harness"], member["native_id"], member["role"]),
+                         ("beta:room/helper", "dsh", "session-new-1", "helper"))
+        self.assertEqual((dispatch["form"], dispatch["delivery_status"], dispatch["target_machine"],
+                          dispatch["target_ref"], dispatch["target_native_id"], dispatch["follow"]),
+                         ("remote", "queued", "beta", "room/helper", "session-new-1", 1))
+        # One ssh call runs spawn there; the task travels on stdin, every value as --option=value.
+        call, = [c[-1] for c in self.ssh_calls()]
+        self.assertTrue(call.startswith(f"{self.command} spawn room/helper --harness=dsh --role=helper "), call)
+        for part in ("--task-file=-", "--idempotency-key=s1", "--from-host=alpha-host", "--from=dsh:session-lead",
+                     f"--from-dispatch={dispatch['dispatch_id']}", "--from-label=home/lead"):
+            self.assertIn(part, call)
+        self.assertNotIn("check the logs", call)
+
+        # The member lives in that machine's registry, a root there, its first task in flight from the caller here.
+        node = next(node for node in self.beta("tree")["roots"] if node["ref"] == "room/helper")
+        self.assertEqual((node["native"], node["role"], node["parent"]), ("dsh:session-new-1", "helper", None))
+        self.assertEqual(node["in_flight"][0]["from"], "alpha-host:dsh:session-lead")
+        task, = self.beta("inbox", identity="session-new-1")["messages"]
+        self.assertEqual((task["kind"], task["from"], task["id"]), ("task", "alpha-host:dsh:session-lead",
+                                                                    dispatch["remote_dispatch_id"]))
+        self.assertIn("check the logs", task["body"])
+        # The caller here shows it as a leaf, as for a remote send.
+        lead = next(node for node in self.lead.tree()["roots"] if node["ref"] == "home/lead")
+        leaf, = lead["children"]
+        self.assertEqual((leaf["ref"], leaf["native"], leaf["remote"]),
+                         ("beta:room/helper", "beta:dsh:session-new-1", True))
+
+        # Its reply and its report without --to wait in that machine's outbox; the follower brings them here.
+        self.beta("reply", task["id"], "found it", identity="session-new-1")
+        report = self.beta("report", "--done", "logs checked", identity="session-new-1")
+        self.assertEqual((report["dispatch"]["form"], report["dispatch"]["target_host"]), ("outbox", "alpha-host"))
+        self.assertEqual(self.lead.follow("beta", interval=0.01)["status"], "done")
+        answers = [(m["kind"], m["from"], m["body"], m["reply_to"]) for m in self.lead.check()["messages"]]
+        self.assertEqual(answers, [("reply", "beta:room/helper", "found it", dispatch["dispatch_id"]),
+                                   ("done", "beta:room/helper", "logs checked", dispatch["dispatch_id"])])
+        self.assertIsNotNone(self.lead.store.db.execute("SELECT closed_at FROM dispatches WHERE dispatch_id=?",
+                                                        (dispatch["dispatch_id"],)).fetchone()["closed_at"])
+        sent, = self.lead.inbox(sent=True)["messages"]
+        self.assertEqual(sent["id"], dispatch["dispatch_id"])
+
+    def test_a_retry_with_the_same_key_returns_the_session_created_there(self):
+        # The answer is lost after the other machine acted.
+        self.machines({"beta-dest": {"hang": 8}})
+        with patch.object(remote, "TIMEOUT", 4):
+            error = self.error("remote_unconfirmed", self.lead.spawn, "beta:room/helper", harness="dsh",
+                               prompt="check the logs", idempotency_key="s2", notify=False)
+        first = error.details["dispatch"]
+        self.assertEqual(first["delivery_status"], "unknown")
+        self.assertIn("--idempotency-key s2", error.message)
+        self.machines({})
+        for _ in range(100):  # The command there may still be finishing.
+            rows = self.beta("dispatches")["dispatches"]
+            if any(row["idempotency_key"] == "from:alpha-host:s2" for row in rows):
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.created(), 1)
+        again, _ = self.spawn(idempotency_key="s2", notify=False)
+        self.assertEqual((again["spawn"], again["member"]["native_id"], again["dispatch"]["dispatch_id"],
+                          again["dispatch"]["delivery_status"]), ("deduplicated", "session-new-1",
+                                                                  first["dispatch_id"], "queued"))
+        # Once delivered, a retry is answered here without asking again.
+        self.ssh_calls()
+        third, _ = self.spawn(idempotency_key="s2", notify=False)
+        self.assertEqual((third["spawn"], third["dispatch"]["deduplicated"]), ("deduplicated", True))
+        self.assertEqual(self.ssh_calls(), [])
+        self.assertEqual(self.created(), 1)
+        self.assertEqual(len(self.beta("inbox", identity="session-new-1")["messages"]), 1)
+        self.error("idempotency_conflict", self.lead.spawn, "beta:room/helper", harness="dsh", prompt="other",
+                   idempotency_key="s2", notify=False)
+
+    def test_refusals_there_leave_nothing_behind(self):
+        for code, ref, options in (("alias_exists", "beta:room/worker", {}),
+                                   ("unsupported_spawn", "beta:room/other", {"harness": "nosuch"}),
+                                   ("group_not_found", "beta:nowhere/x", {}),
+                                   ("front_unavailable", "beta:room/pane", {"harness": "claude", "front": "herdr"})):
+            error = self.error(code, self.lead.spawn, ref, **{"harness": "dsh", "prompt": "x", **options})
+            self.assertTrue(error.message.startswith("beta: "), error.message)
+            self.assertEqual((error.details["machine"], error.details.get("dispatch")), ("beta", None))
+        self.assertEqual(self.lead.dispatches()["dispatches"], [])
+        self.assertEqual(self.created(), 0)
+        self.assertEqual([m["alias"] for m in self.beta("group", "show", "room")["members"]], ["worker"])
+        # Refused here before anything is asked.
+        self.ssh_calls()
+        self.error("unsupported_wait", self.lead.spawn, "beta:room/x", harness="dsh", prompt="x", wait=True)
+        self.error("invalid_argument", self.lead.spawn, "beta:room/x", harness="dsh")
+        self.error("invalid_argument", self.lead.spawn, "beta:room/x", harness="dsh", prompt="x", parent="home/lead")
+        self.error("invalid_argument", self.lead.spawn, "beta:room/x", harness="--rm", prompt="x")
+        self.assertEqual(self.ssh_calls(), [])
+        # The plumbing is not for a local spawn.
+        self.error("invalid_argument", self.lead.spawn, "home/x", harness="dsh", prompt="x", idempotency_key="k")
+        self.beta("spawn", "room/x", "--harness", "dsh", "--prompt", "x", "--from-host", "beta-host", expected=1)
+
+    def test_an_older_session_dns_there_is_named_not_a_traceback(self):
+        old = self.executable("old-session-dns", "import json, sys\nif any(a.startswith('--from-host') for a in "
+                                                  "sys.argv):\n    print(json.dumps({'error': {'code': 'usage_error', "
+                                                  "'message': 'unrecognized arguments: --from-host=alpha-host'}}))\n"
+                                                  "    sys.exit(2)\n")
+        self.lead.machine_add("old", "beta-dest", old)
+        error = self.error("remote_spawn_unsupported", self.lead.spawn, "old:room/helper", harness="dsh",
+                           prompt="x", notify=False)
+        self.assertIn("old runs a session-dns that cannot create sessions for another machine", error.message)
+        self.assertEqual(self.lead.dispatches()["dispatches"], [])
+
+    def test_front_herdr_is_asked_of_the_herdr_there(self):
+        self.beta_env.update(SESSION_DNS_HOSTS="herdr", SESSION_DNS_HERDR=self.executable("herdr", FRONT_HERDR),
+                             SESSION_DNS_CLAUDE=str(self.path / "absent-claude"),
+                             CLAUDE_CONFIG_DIR=str(self.path / "claude-config"))
+        self.machines({})
+        (self.path / "herdr-state.json").write_text(json.dumps({"sessions": [{"name": "main", "running": True,
+                                                                              "default": True}]}))
+        self.ssh_calls()
+        result, _ = self.spawn("beta:room/pair", harness="claude", front="herdr", herdr_session="main", notify=False)
+        call = self.ssh_calls()[-1][-1]
+        self.assertIn("--harness=claude --front=herdr --herdr-session=main", call)
+        self.assertEqual((result["front"]["session"], result["front"]["pane_id"]), ("main", "w1:p1"))
+        self.assertEqual((result["member"]["harness"], result["dispatch"]["delivery_status"]), ("claude", "queued"))
+        self.assertEqual(result["dispatch"]["notice"]["remote"]["route"], "host:herdr")
+        node = next(node for node in self.beta("tree")["roots"] if node["ref"] == "room/pair")
+        self.assertEqual(node["native"], f"claude:{result['member']['native_id']}")
+        self.assertIn("herdr w1:p1", node["shown"])
+        error = self.error("front_unavailable", self.lead.spawn, "beta:room/other", harness="claude", prompt="x",
+                           front="herdr", herdr_session="nope", notify=False)
+        self.assertIn("No running Herdr session nope", error.message)
 
 
 class FollowTests(RemoteCase):
