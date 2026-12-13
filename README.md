@@ -90,6 +90,8 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 `tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --outline` 看某个节点的提纲，再用 `--first N` 或 `--from INDEX` 读。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
 
+`tree --subagents` 在每个本机成员下列出它拉起的子代理（Claude Code 的 `subagents/agent-*.jsonl`，Codex 状态库里的派生线程），只读宿主自己的记录：名称、类型、模型、`running`/`done`/`unknown` 状态和最后一段文字，最多 20 个。子代理不是成员，不能发消息。不加这个选项时不读任何额外记录。
+
 ## 其他机器
 
 session-dns 没有服务器，也没有常驻进程。每台机器保留自己的注册库，用自己的路由（harness 队列、宿主）投递给本机会话。到另一台机器的方式是经系统 `ssh` 在那里运行 `session-dns`，因此 `~/.ssh/config` 里的用户、密钥、`ProxyJump` 跳板链和连接复用原样生效，多跳只是 ssh 配置，不需要 session-dns 做任何事。ssh 以 `BatchMode=yes` 运行，从不提示输入，session-dns 也从不修改 ssh 配置。
@@ -117,7 +119,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
 | 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
-| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--watch [SECONDS]]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
+| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 已读 | `mark-read REF [REF ...]`、`mark-read @GROUP`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读 |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |

@@ -250,6 +250,22 @@ def _page(budget, offset, snapshot):
     return {key: value for key, value in page.items() if value is not None}
 
 
+def _attach_subagents(roots, members, nodes):
+    """Add the subagents of each member shown in roots, read only from the harness's own records."""
+    from . import subagents
+
+    shown, pending = set(), list(roots)
+    while pending:
+        node = pending.pop()
+        shown.add(node.get("id"))
+        pending.extend(node["children"])
+    for m in members:
+        if m["id"] in shown:
+            found = subagents.subagents(m["harness"], m["native_id"])
+            if found is not None:
+                nodes[m["id"]].update(found)
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -2621,8 +2637,9 @@ class Service:
         self._annotate(caller)
         return {"member": card, "dispatch": dispatch}
 
-    def tree(self, ref=None, live=False):
-        """The forest of active members by spawner. Roots have no active parent in the selection."""
+    def tree(self, ref=None, live=False, subagents=False):
+        """The forest of active members by spawner. Roots have no active parent in the selection. With subagents,
+        each member row also lists the subagents its harness records show (see the subagents module)."""
         with self.store.snapshot():
             members = [dict(row) for row in self.store.db.execute(
                 ACTIVE_MEMBER + " ORDER BY g.name, m.alias", (self.config.host,))]
@@ -2713,6 +2730,8 @@ class Service:
                         found.append(_shown(host.name, where))
                 if found:
                     nodes[m["id"]]["shown"] = ", ".join(found)
+        if subagents:
+            _attach_subagents(roots, members, nodes)
         return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots}
 
     def _work(self, member):

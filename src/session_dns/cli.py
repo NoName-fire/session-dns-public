@@ -347,6 +347,8 @@ def _build_parser():
     tree = command(commands, "tree", "Show active members by who spawned them", "tree")
     tree.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="subtree root or group")
     tree.add_argument("--live", action="store_true", help="probe the harness for live state")
+    tree.add_argument("--subagents", action="store_true",
+                      help="also list each member's subagents from its harness's records (read-only)")
     tree.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS",
                       help="redraw every SECONDS (default: 3) until interrupted")
 
@@ -936,6 +938,7 @@ def _tree_result(result):
         if node.get("blocked"):
             parts.append(f"blocked {node['blocked']['reason_code']}")
         lines.append("  " * depth + " | ".join(_one_line(part) for part in parts if part))
+        lines.extend(_subagent_lines(node, depth + 1))
         for child in node["children"]:
             walk(child, depth + 1)
 
@@ -945,6 +948,21 @@ def _tree_result(result):
         return "No active members"
     lines.append("History of a node: session-dns read <ref> --outline, then --first N or --from INDEX")
     return "\n".join(lines)
+
+
+def _subagent_lines(node, depth):
+    """One line per subagent under its member, marked so it is not taken for a member."""
+    rows = node.get("subagents") or []
+    lines = []
+    for row in rows:
+        parts = [row.get("name") or row["id"], row.get("type"), row.get("model"), row.get("state"),
+                 row.get("summary")]
+        line = "  " * depth + "~ subagent " + " | ".join(_one_line(part) for part in parts if part)
+        lines.append(line if len(line) <= 160 else line[:159] + "\u2026")
+    more = (node.get("subagents_total") or 0) - len(rows)
+    if more > 0:
+        lines.append("  " * depth + f"~ {more} more subagent(s)")
+    return lines
 
 
 def _watch_tree(config, self_ref, arguments, interval, json_output):
