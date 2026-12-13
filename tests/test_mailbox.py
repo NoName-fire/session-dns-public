@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from session_dns import hosts
+from session_dns.adapters import SessionView
 from session_dns.config import Config
 from session_dns.models import Error, Native
 from session_dns.service import Service, _ANOTHER, _helper
@@ -1420,6 +1421,96 @@ class MailboxTests(unittest.TestCase):
         os.environ["HERDR_PANE_ID"] = "w3:p1"
         self.anonymous().group_list()
         self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 2)
+
+    def test_an_application_mailbox_stores_its_mail_and_members_answer_it_as_any_sender(self):
+        asked = []
+        host = FakeHost(located={"codex:worker"})
+        host.locate = lambda native, recorded=None: asked.append(str(native)) or None
+        host.state = lambda native, recorded=None: asked.append(str(native)) or None
+        self.lead.join("a/ui", "app:hud", role="front-end")
+        app = self.open("app:hud")
+        for service in (app, self.worker, self.lead):
+            service.hosts = [host]
+        self.assertEqual(app.whoami()["self"]["alias"], "ui")
+        # What a member is shown is the ordinary header, with the application's room reference as sender.
+        task = app.send("worker", "status please")
+        dispatch = task["dispatch_id"]
+        self.bridge.send.assert_called_once_with("worker", (
+            f"[session-dns] task {dispatch} from a/ui. Answer: session-dns reply {dispatch} '<text>'. "
+            "When finished: session-dns report --done '<summary>'.\n\nstatus please"), routing_fd=ANY)
+        self.bridge.send.reset_mock()
+        # Its mail is only stored, whatever form was asked: no harness, notice or front-end takes part.
+        reply = self.worker.reply(dispatch, "all green")
+        self.assertEqual((reply["form"], reply["delivery_status"], reply["wake_count"]), ("wake", "stored", 0))
+        self.assertEqual(reply["notice"], {"route": None, "text": None, "coalesced": False, "mailbox": True})
+        inline = self.lead.send("ui", "short", form="inline")
+        self.assertEqual((inline["form"], inline["delivery_status"]), ("wake", "stored"))
+        report = self.worker.report("finished", to="a/ui")["dispatch"]
+        self.assertEqual((report["kind"], report["delivery_status"], report["target_native_id"]),
+                         ("done", "stored", "hud"))
+        self.bridge.send.assert_not_called()
+        self.lead_bridge.send.assert_not_called()
+        self.assertEqual((host.woken, asked), ([], []))
+        self.assertNotIn("app:hud", [native for native, _ in host.annotations])
+        # inbox lists without marking and counts what is unread; --since gives what came after, oldest first.
+        listed = app.inbox()
+        self.assertEqual((listed["unread"], [m["kind"] for m in listed["messages"]]), (3, ["done", "task", "reply"]))
+        answer = listed["messages"][-1]
+        self.assertEqual({key: answer[key] for key in ("id", "kind", "from", "from_native", "from_ref", "to_native",
+                                                        "to_ref", "room", "reply_to", "body", "read_at")},
+                         {"id": reply["dispatch_id"], "kind": "reply", "from": "a/worker", "from_native": "codex:worker",
+                          "from_ref": "a/worker", "to_native": "app:hud", "to_ref": "a/ui", "room": "a",
+                          "reply_to": dispatch,
+                          "body": "all green", "read_at": None})
+        self.assertEqual([m["id"] for m in app.inbox(since=reply["dispatch_id"])["messages"]],
+                         [inline["dispatch_id"], report["dispatch_id"]])
+        self.assertEqual(app.inbox(since=report["dispatch_id"])["messages"], [])
+        self.error("dispatch_not_found", app.inbox, since="missing")
+        sent, = app.inbox(sent=True)["messages"]
+        self.assertEqual((sent["to"], sent["to_native"], sent["from_native"]), ("a/worker", "codex:worker", "app:hud"))
+        # check reads and marks it, as for any session.
+        self.assertEqual(len(app.check()["messages"]), 3)
+        self.assertEqual((app.inbox()["unread"], app.inbox()["messages"]), (0, []))
+        self.assertEqual(len(app.inbox(all=True)["messages"]), 3)
+        self.assertEqual(asked, [])
+
+        # Nothing about it is a session: no notice, no turn to wait for or watch, no transcript, nothing to spawn.
+        self.error("mailbox_target", self.lead.nudge, "ui")
+        waited = self.lead.wait(["ui"], timeout=5, interval=0.01)
+        self.assertEqual((waited["timed_out"], waited["settled"], waited["members"][0]["state"]),
+                         (False, ["a/ui"], "mailbox"))
+        watched = self.lead.supervise(inline["dispatch_id"], timeout=5, interval=0.01)
+        self.assertEqual(watched["status"], "mailbox")
+        self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM dispatches WHERE kind='settled'")
+                         .fetchone()[0], 0)
+        node = self.lead.tree("ui", live=True)["roots"][0]
+        self.assertEqual((node["state"], node["source"], node["blocked"]), ("mailbox", "app", None))
+        self.assertEqual(self.lead.status("ui", live=True)["members"][0]["state"], "mailbox")
+        # tree --live looks at every member; front-ends are asked about the sessions only.
+        self.assertNotIn("app:hud", asked)
+        refused = self.error("unsupported_spawn", self.lead.spawn, "a/other", harness="app")
+        self.assertEqual(refused, {})
+        self.lead.view = SessionView(self.config)
+        self.error("no_transcript", self.lead.read, "ui")
+        self.error("no_transcript", self.lead.search, "ui", "green")
+        found = {item["alias"]: item for item in self.lead.search("@a", "green")["results"]}
+        self.assertEqual(found["ui"]["error"]["code"], "no_transcript")
+        # app: is never another machine's name.
+        self.error("invalid_name", self.lead.machine_add, "app", "somewhere")
+
+        # The application spawns a session and is its spawner: the report and the supervisor's letter reach it.
+        with patch.object(Service, "_start_supervisor") as supervisor:
+            spawned = app.spawn("a/child", prompt="build it")
+        supervisor.assert_called_once_with(spawned["dispatch"]["dispatch_id"])
+        self.assertEqual(spawned["member"]["spawned_by"], app.whoami()["self"]["id"])
+        done = self.open("codex:child").report("built")["dispatch"]
+        self.assertEqual((done["target_native_id"], done["delivery_status"]), ("hud", "stored"))
+        again = app.send("worker", "one more")["dispatch_id"]
+        states = iter([{"state": "live:running"}, {"state": "live:idle"}])
+        self.bridge.probe.side_effect = lambda _: next(states)
+        letter = app.supervise(again, timeout=5, interval=0.01, start_grace=0)["settled"]
+        self.assertEqual((letter["kind"], letter["target_native_id"], letter["delivery_status"]),
+                         ("settled", "hud", "stored"))
 
 
 class FakeQueue:

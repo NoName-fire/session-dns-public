@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from .config import Config, discovery_timeout
+from .identity import APP
 from .models import Error
 
 _READONLY_OPERATIONS = frozenset({
@@ -323,6 +324,7 @@ def _build_parser():
     inbox.add_argument("--sent", action="store_true", help="list messages the caller sent")
     inbox.add_argument("--all", action="store_true", help="include mail already read with check")
     inbox.add_argument("--limit", type=int, default=20, metavar="N", help="maximum number of messages (default: 20)")
+    inbox.add_argument("--since", metavar="ID", help="only messages written after this one, oldest first")
 
     reply = command(commands, "reply", "Answer a message addressed to the caller", "reply")
     reply.add_argument("message_id", metavar="ID", help="message ID from check or inbox")
@@ -772,6 +774,9 @@ def _next_after_send(result):
     if result.get("kind") == "question":
         return "Next: the answer arrives as mail; run session-dns check when its notice comes." if sender else None
     mail = "its report arrives as mail (session-dns check)"
+    if (result.get("notice") or {}).get("mailbox"):
+        # An application has no turn to wait for: it answers, if at all, by mail.
+        return "Next: an answer arrives as mail (session-dns check)." if sender else None
     if result.get("form") in ("remote", "outbox"):
         return f"Next: {mail}." if sender else None
     target = f"{result['target_harness']}:{result['target_native_id']}"
@@ -802,6 +807,9 @@ def _receipt(result, next_line=True):
         waker = notice.get("waker") or {}
         parts.append(_deferred(notice.get("refused") or result.get("refused"))
                      + (f" (log {waker['log']})" if waker.get("log") else ""))
+    elif notice.get("mailbox") or result.get("target_harness") == APP:
+        # A listed row carries no notice: its target says it is a mailbox.
+        parts.append("stored in the application's mailbox")
     elif result.get("form") == "wake":
         if notice.get("route"):
             parts.append(f"notice via {notice['route']}")
@@ -969,7 +977,9 @@ def _wait_result(result):
             cards += f"\n  {ref}: {member.get('state')}, observed in {member['observed']}"
         if member.get("read"):
             cards += f"\n  {ref}: {_read_text(member['read'])}"
-    blocked = {_member_ref(m) or _native_ref(m) for m in result.get("members", []) if m.get("state") == "blocked"}
+    # Neither a member waiting for an answer nor an application mailbox has a turn to read.
+    blocked = {_member_ref(m) or _native_ref(m) for m in result.get("members", [])
+               if m.get("state") in ("blocked", "mailbox")}
     readable = [ref for ref in settled if ref not in blocked]
     if result.get("timed_out") and pending:
         following = f"Next: session-dns wait {' '.join(pending)}, or session-dns read {pending[0]} --last 3"

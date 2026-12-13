@@ -7,7 +7,7 @@ description: 在 Codex、Claude Code、Antigravity（agy）和 DSH 会话之间�
 
 session-dns 给每个会话一个地址，把消息送到对方的回合边界，并记下谁在等谁的答复。
 
-地址有三种写法：`HARNESS:ID`（`codex:<线程 ID>`、`claude:<会话 ID>`、`agy:<会话 ID>`、`dsh:<ID>`）、房间别名 `<room>/<alias>`、其他机器上的会话 `<机器>:<地址>`。
+地址有三种写法：`HARNESS:ID`（`codex:<线程 ID>`、`claude:<会话 ID>`、`agy:<会话 ID>`、`dsh:<ID>`）、房间别名 `<room>/<alias>`、其他机器上的会话 `<机器>:<地址>`。`app:<名字>` 是应用信箱，信只存入（见[宿主与模型](references/harnesses.md)）。
 
 ## 基本流程
 

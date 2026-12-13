@@ -11,6 +11,7 @@
 | Antigravity（agy） | `agy:<会话 ID>` | 可以 | 后台运行一轮 `agy --conversation` | 可以 | 可以 |
 | DSH | `dsh:<ID>` | 可以 | 需要宿主的插件在线 | 可以 | 可以 |
 | Kimi | `kimi:<ID>` | 不可以 | 不可以 | 可以 | 不可以 |
+| 应用信箱 | `app:<名字>` | 不可以 | 只存入信箱，由应用自己读 | 不可以 | 状态固定为 `mailbox` |
 
 新建会话时省略 `--model` 和 `--effort` 就沿用该宿主在本机的配置。用户或项目规则指定了型号时，以它为准。
 
@@ -68,6 +69,23 @@
 - DSH 需要本机正在运行的桌面或 Web 宿主，并启用 Cordis 插件。新建时沿用宿主的默认 preset、模型和推理设置。显式传 `--model` 或 `--effort` 可能改掉宿主的默认配置。
 - DSH 的提示由宿主排队。桥接插件新增 `queue`、`queue-update`、`queue-delete`（`dsh-bridge queue SESSION`、`queue-update SESSION REQUEST_ID TEXT`、`queue-delete SESSION REQUEST_ID`），只列出和改动 `placement` 为 `queued` 且带请求 ID 的项，每次先重新读 `state`；队列为空值（会话没有在线 agent）视为未知，不调用 `updateQueue`，也从不用 `cancel`。有了它，DSH 和 Codex 一样改写、撤回提示。宿主若已加载旧版插件，需要重新加载插件才有这三个动作；在那之前读不到队列，行为和以前一样，被读完的信可能留下一条过期提示。
 - Kimi 会话只能登记和读历史。
+
+## 应用信箱
+
+核对：2026-12-13，实测。
+
+- 是什么。`app:<名字>`（1 到 64 个小写字母、数字、`-` 或 `_`）是一个应用的信箱，例如前端界面，不是会话。它像会话一样加入房间：`session-dns join <room>/<alias> app:<名字> --role <角色>`，之后可以用房间别名或 `app:<名字>` 指称。
+- 送达。发给它的信一律存入信箱，回执状态为 `stored`。session-dns 不提示它、不唤醒任何前端、不排进任何宿主，也不把它计入提示合并或催促的计数。
+- 不适用的命令。`nudge` 和 `spawn --harness app` 被拒绝；`read`、`search` 报 `no_transcript`；`wait`、`status --live`、`tree --live` 直接给出状态 `mailbox`，不调用任何宿主或前端。
+- 成员看到的。应用发来的信和其他信一样，信头写应用的房间别名，未加入房间时写 `app:<名字>`；成员照常用 `reply` 回复、用 `report` 汇报。
+
+### 给前端作者
+
+- 应用只用 `--self app:<名字>` 表明身份，没有环境变量。应用先加入房间，信头和 `tree` 里才显示别名。
+- 以应用身份发信、派任务或新建会话：`session-dns send <地址> '<文本>' --self app:<名字> --json`；`session-dns spawn <room>/<alias> --cwd <目录> --prompt '<任务>' --self app:<名字>`，应用就是新会话的派活方，对方的 `report` 回到应用的信箱。
+- 读信：`session-dns inbox --self app:<名字> --json` 列出未读信，不标记已读；`session-dns check --self app:<名字> --json` 取出未读信并标为已读。只想知道有没有新信，用 `inbox --json` 的 `unread`（未读数），或 `inbox --since <上次见到的信 ID> --json`，按时间先后列出那封之后的信；`--all` 连已读的也列。
+- 每封信的 JSON 字段：`id`、`kind`（`task`、`question`、`note`、`reply`、`done`、`failed`、`settled`）、`from_native` 和 `from_ref`（发件人的地址和房间别名）、`to_native` 和 `to_ref`、`room`、`reply_to`（回复的是哪封）、`body`、`created_at`、`read_at`、`delivery_status`。
+- 回复某封信：`session-dns reply <信 ID> '<文本>' --self app:<名字>`。
 
 ## 前端
 

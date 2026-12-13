@@ -32,6 +32,18 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(child, identity.native("kimi:abc"))
         self.assertRegex(identity.reader_scope(child), r"^manual:dns-[0-9a-f]{64}$")
 
+    def test_an_application_mailbox_is_named_only_explicitly(self):
+        app = identity.native("app:agent-hud")
+        self.assertEqual((app.harness, app.native_id, str(app)), ("app", "agent-hud", "app:agent-hud"))
+        self.assertEqual(identity.caller("app:agent-hud", env={}), app)
+        for bad in ("app:", "app:Agent-HUD", "app:a/b", "app:-x"):
+            with self.assertRaises(Error):
+                identity.native(bad)
+        # session-view takes its own harness names or a manual scope.
+        self.assertEqual(identity.reader_scope(app), "manual:dns-app-agent-hud")
+        self.assertIn("app", identity.PREFIXES)
+        self.assertNotIn("app", identity.HARNESSES)
+
     def test_claude_code_caller_and_reference(self):
         raw = "02345678-1234-1234-1234-123456789abc"
         caller = identity.caller(env={"CLAUDE_CODE_SESSION_ID": raw.upper()})

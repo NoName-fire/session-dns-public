@@ -3,7 +3,7 @@ import re
 import subprocess
 from typing import Optional
 
-from ..identity import HARNESSES, native
+from ..identity import APP, HARNESSES, native
 from ..models import Error
 from . import claude
 
@@ -45,6 +45,14 @@ def _valid_parent_session(parent):
     # Discovered parent IDs can use source identifiers that DNS cannot register.
     return (harness in HARNESSES and (len(parts) == 1 or (harness == "kimi" and len(parts) == 2))
             and all(_PARENT_ID_PART.fullmatch(part) for part in parts))
+
+
+def _transcript(ref):
+    """The session ref names, refused when it is an application mailbox: that has no transcript to read."""
+    target = native(ref)
+    if target.harness == APP:
+        raise Error("no_transcript", f"{target} is an application mailbox, not a session: it has no transcript.")
+    return target
 
 
 def _unknown_include_subagents(exc):
@@ -130,7 +138,7 @@ class SessionView:
                 options += [flag, str(value)]
         if cursor is None:
             return self._target("read", ref, options=tuple(options), scope=scope)
-        target = native(ref)
+        target = _transcript(ref)
         result = self._run("read", options=("--cursor", cursor, *options), scope=scope)
         if _descriptor_native(result) != target:
             raise Error("session_view_target_mismatch", f"This cursor belongs to another session than {ref}.",
@@ -144,7 +152,7 @@ class SessionView:
         return self._target("search", ref, query, scope=scope, **page)
 
     def _target(self, action, ref, *values, options=(), scope=None, **page):
-        target = native(ref)
+        target = _transcript(ref)
         if target.harness == "claude":
             # session-view has no Claude Code reader. The transcript is read in this
             # process on every call, without a cursor scope or a cache.

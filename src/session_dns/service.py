@@ -128,6 +128,9 @@ class _Watch:
             host = state = None
         if adapter in _LIVE:
             self.live = True
+        if adapter == "mailbox":
+            # An application mailbox never runs a turn: it is at rest from the start.
+            return "mailbox", None
         if adapter == "live:blocked":
             # Waiting at an approval or question inside a turn: not an end, and the turn was seen working.
             self.working, self.idle, self.settled = True, 0, 0
@@ -283,6 +286,12 @@ def _can(adapter, native_id, capability):
     if isinstance(adapter, HarnessAdapter):
         return adapter.session_supports(native_id, capability)
     return getattr(adapter, f"supports_{capability}", False)
+
+
+def _mailbox(adapter):
+    """Whether the adapter stands for an application mailbox: mail to it is stored for its application to
+    read, and nothing about it is a session (no turn, notice, front-end or transcript)."""
+    return getattr(adapter, "mailbox", False) is True
 
 
 def _accepts_due(function):
@@ -1238,14 +1247,31 @@ class Service:
             return f"{row['target_host']}:{row['target_harness']}:{row['target_native_id']}"
         return self._label(Native(row["target_harness"], row["target_native_id"]))
 
+    def _member_ref(self, native):
+        """group/alias of the active member bound to native, or None."""
+        member = self.store.member_by_native(native.harness, native.native_id)
+        return f"{member['group_name']}/{member['alias']}" if member else None
+
     def _message(self, row):
         sender = self._sender(row)
+        foreign = _col(row, "from_host")
+        away = _col(row, "form") in ("remote", "outbox")
+        addressee = Native(row["target_harness"], row["target_native_id"])
         message = {"id": row["dispatch_id"], "dispatch_id": row["dispatch_id"], "kind": row["kind"],
                    "form": row["form"],
                    "from": self._sender_label(row), "to": self._addressee_label(row),
+                   # Identities a program can match on, whatever the labels say: the native address and,
+                   # for an active member here, its group/alias.
+                   "from_native": (f"{foreign}:{sender}" if foreign else str(sender)) if sender else None,
+                   "from_ref": self._member_ref(sender) if sender and not foreign else None,
+                   "to_native": self._addressee_label(row) if away else str(addressee),
+                   "to_ref": None if away else self._member_ref(addressee),
                    "created_at": row["created_at"], "body": row["body"], "reply_to": row["reply_to"],
                    "read_at": row["read_at"], "delivery_status": row["delivery_status"],
                    "reply_command": _reply_command(row["dispatch_id"]) if sender else None}
+        # The room the message belongs to, for a program that groups mail by room: the addressee's, else the sender's.
+        ref = message["to_ref"] or message["from_ref"]
+        message["room"] = ref.split("/", 1)[0] if ref else None
         if _col(row, "remote_dispatch_id"):
             message["remote_dispatch_id"] = row["remote_dispatch_id"]
         return message
@@ -1304,10 +1330,14 @@ class Service:
         found = self._showing(native)
         return ("host", found) if found else (None, None)
 
+    def _hosts_for(self, native):
+        """The front-ends that may show native. None shows an application mailbox, so none is asked."""
+        return [] if _mailbox(self.adapters.get(native.harness)) else self.hosts
+
     def _showing(self, native):
         """(host, location) of every front-end that locates the session now."""
         found = []
-        for host in self.hosts:
+        for host in self._hosts_for(native):
             try:
                 where = host.locate(native, recorded=self._recorded(native, host.name))
             except Exception:  # A host is best effort; an unusable one is skipped.
@@ -1577,6 +1607,8 @@ class Service:
         if not self.hosts:
             return
         for native in natives:
+            if not self._hosts_for(native):
+                continue
             try:
                 with self.store.snapshot():
                     member = self.store.member_by_native(native.harness, native.native_id)
@@ -2002,7 +2034,7 @@ class Service:
     def _refuse_remote(self, ref, hint, code="remote_ref", command=None):
         """Commands other than send and reply work on this machine only."""
         prefix = ref.partition(":")[0]
-        if ":" in ref and prefix not in identity.HARNESSES and self.store.version >= 4 and self.store.db.execute(
+        if ":" in ref and prefix not in identity.PREFIXES and self.store.version >= 4 and self.store.db.execute(
                 "SELECT 1 FROM machines WHERE host=? AND name=?", (self.config.host, prefix)).fetchone():
             if command:
                 # Not a lookup that `on` could answer: the command itself does not reach other machines.
@@ -2014,7 +2046,7 @@ class Service:
         """("remote", machine, ref) for MACHINE:ref, ("foreign", host, native) for a known foreign identity
         written host:harness:native-id, or None for a local reference."""
         prefix, sep, rest = ref.partition(":")
-        if not sep or prefix in identity.HARNESSES or self.store.version < 4:
+        if not sep or prefix in identity.PREFIXES or self.store.version < 4:
             return None
         row = self.store.db.execute("SELECT * FROM machines WHERE host=? AND name=?",
                                     (self.config.host, prefix)).fetchone()
@@ -2201,7 +2233,11 @@ class Service:
         with self.store.snapshot():
             target = Native(*_target(self.resolve(ref)).split(":", 1))
         adapter = self.adapters[target.harness]
-        route = (None, None) if kind == "note" or form == "inline" else self._route(adapter, target)
+        mailbox = _mailbox(adapter)
+        if mailbox:
+            # An application reads its mailbox itself: whatever form was asked, the mail is only stored.
+            form = "wake"
+        route = (None, None) if mailbox or kind == "note" or form == "inline" else self._route(adapter, target)
         coalesced = False
         with self.store.write() as db:
             # origin sends on behalf of another session, as the supervisor does for the session that settled.
@@ -2294,7 +2330,9 @@ class Service:
         if not delivering:
             name = f"host:{route[1][0][0].name}" if route[0] == "host" else route[0]
             notice = {"route": name, "text": payload, "coalesced": coalesced}
-            if kind == "note":
+            if mailbox:
+                notice.update(text=None, mailbox=True)
+            elif kind == "note":
                 notice["quiet"] = True
             elif coalesced and route[0] == "adapter" and _edits_queue(adapter):
                 # A notice still waiting in the queue says how much mail there is and from whom.
@@ -2370,6 +2408,10 @@ class Service:
                 self._refuse_remote(ref, None, command="nudge")
                 member = self.resolve(ref)
                 target = Native(member["harness"], member["native_id"])
+                if _mailbox(self.adapters.get(target.harness)):
+                    raise Error("mailbox_target", f"{self._label(target)} is an application mailbox: its "
+                                "application reads it with session-dns inbox or check. There is no session to "
+                                "notify.")
                 rows = [] if self.store.version < 3 else self.store.db.execute(
                     f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
                     (self.config.host, target.harness, target.native_id)).fetchall()
@@ -2424,14 +2466,18 @@ class Service:
             self._annotate(caller)
         return {"self": label, "messages": messages, "scope": _scope(any(_col(row, "from_host") for row in rows))}
 
-    def inbox(self, sent=False, all=False, limit=20):
-        """List the caller's mail without marking it. Read wake mail is hidden unless all is set."""
+    def inbox(self, sent=False, all=False, limit=20, since=None):
+        """List the caller's mail without marking it. Read wake mail is hidden unless all is set.
+
+        Newest first; with since (a message ID), only what was written after that message, oldest first, so
+        that a program can poll with the last ID it saw instead of reading everything again.
+        """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise Error("invalid_limit", "--limit must be a positive integer.")
         caller = self._require_caller("inbox")
         version = self.store.version
         if version < 2:
-            return {"self": str(caller), "sent": sent, "messages": []}
+            return {"self": str(caller), "sent": sent, "messages": [], "unread": 0}
         # Older registries are read as they are, with the defaults version 3 gives existing rows.
         columns = "*" if version >= 3 else ("*, 'task' AS kind, 'inline' AS form, NULL AS body, NULL AS reply_to, "
                                             "NULL AS read_at, NULL AS from_harness, NULL AS from_native_id")
@@ -2448,10 +2494,18 @@ class Service:
             if not all and version >= 3:
                 where += " AND NOT (form='wake' AND read_at IS NOT NULL)"
             args = [host, caller.harness, caller.native_id]
+        order = "DESC"
         with self.store.snapshot():
-            rows = self.store.db.execute(f"SELECT {columns} FROM dispatches WHERE {where} ORDER BY rowid DESC LIMIT ?",
-                                         [*args, limit]).fetchall()
-            return {"self": self._label(caller), "sent": sent, "messages": [self._message(row) for row in rows]}
+            if since is not None:
+                after = self.store.db.execute("SELECT rowid FROM dispatches WHERE host=? AND dispatch_id=?",
+                                              (host, since)).fetchone()
+                if after is None:
+                    raise Error("dispatch_not_found", f"No message {since} on this host.")
+                where, args, order = f"({where}) AND rowid>?", [*args, after[0]], "ASC"
+            rows = self.store.db.execute(f"SELECT {columns} FROM dispatches WHERE {where} "
+                                         f"ORDER BY rowid {order} LIMIT ?", [*args, limit]).fetchall()
+            return {"self": self._label(caller), "sent": sent, "messages": [self._message(row) for row in rows],
+                    "unread": self._unread(caller.harness, caller.native_id)}
 
     def reply(self, message_id, text, notify=None):
         """Answer a message addressed to the caller. The reply goes to the original sender.
@@ -2620,7 +2674,7 @@ class Service:
                 nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"])
                 native = Native(m["harness"], m["native_id"])
                 found = []
-                for host in self.hosts:
+                for host in self._hosts_for(native):
                     try:
                         where = host.locate(native, recorded=self._recorded(native, host.name))
                     except Exception:
@@ -2737,6 +2791,9 @@ class Service:
                 result.update(status="unobserved", error={"code": exc.code, "message": exc.message})
             else:
                 result["state"] = state
+                if state == "mailbox":
+                    # An application mailbox has no turn to end: there is nothing to tell its sender.
+                    return {**result, "status": "mailbox"}
                 if shown:
                     result["observed"] = shown.name
                 if state in _READ_ENDS:
@@ -2792,7 +2849,7 @@ class Service:
                 probe = {"state": "unknown", "reason": exc.message, "source": target.harness}
             seen["adapter"], seen["reason"], seen["probe"] = probe.get("state", "unknown"), probe.get("reason"), probe
         if seen["adapter"] not in _LIVE:
-            for host in self.hosts:
+            for host in self._hosts_for(target):
                 try:
                     state = host.state(target, recorded.get(host.name))
                 except Exception:  # A host is best effort.
@@ -3104,10 +3161,10 @@ class Service:
 
     def machine_add(self, name, ssh, remote_command="session-dns"):
         command = remote_command
-        if not isinstance(name, str) or not _MACHINE_NAME.fullmatch(name) or name in identity.HARNESSES \
+        if not isinstance(name, str) or not _MACHINE_NAME.fullmatch(name) or name in identity.PREFIXES \
                 or name == "self":
             raise Error("invalid_name", "A machine name uses lowercase letters, digits and dashes, starts with a "
-                        "letter or digit, and is neither a harness name nor self.")
+                        "letter or digit, and is neither a harness name, app nor self.")
         if not isinstance(ssh, str) or not ssh.strip() or ssh.startswith("-") or any(c.isspace() for c in ssh):
             raise Error("invalid_argument", "--ssh must be one ssh destination, such as a Host alias.")
         _require_text(command, "Command")
@@ -3484,8 +3541,10 @@ class Service:
             raise Error("invalid_argument", "--if-absent keeps an existing member; --replace retires it. Pick one.")
         adapter = self.adapters.get(harness)
         if not adapter or not adapter.supports_spawn:
-            raise Error("unsupported_spawn", f"Session creation is unavailable for {harness}. Start the session in "
-                        f"{harness} itself and register it with session-dns join <room>/<alias> {harness}:<ID>.")
+            refusal = getattr(adapter, "spawn_refusal", None)
+            raise Error("unsupported_spawn", refusal if isinstance(refusal, str) else (
+                f"Session creation is unavailable for {harness}. Start the session in {harness} itself and "
+                f"register it with session-dns join <room>/<alias> {harness}:<ID>."))
         if name is not None:
             _require_text(name, "Session name")
         elif harness == "codex":
