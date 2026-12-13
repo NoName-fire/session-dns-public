@@ -79,7 +79,8 @@ function nodeRow(node, depth, now) {
   const report = remote ? reportText(null, now) : reportText(node.last_report, now)
   return {
     ref: typeof node.ref === 'string' ? node.ref : '',
-    alias: aliasOf(node.ref),
+    // Its address on the other machine is the only name it has here.
+    alias: remote && typeof node.ref === 'string' ? node.ref : aliasOf(node.ref),
     depth,
     host: typeof node.host === 'string' ? node.host : '',
     harness: harnessOf(node.native),
@@ -104,15 +105,16 @@ function nodeRow(node, depth, now) {
 export function shapeSnapshot(snapshot, now = Date.now()) {
   const roots = snapshot && Array.isArray(snapshot.roots) ? snapshot.roots : []
   const rooms = new Map()
-  const visit = (node, depth, seen) => {
+  const visit = (node, depth, seen, parentRoom) => {
     if (!node || typeof node !== 'object' || seen > 64) return
-    const room = roomOf(node.ref)
+    // A member on another machine is listed under the member that works with it, not as a room of its own.
+    const room = node.remote === true && parentRoom !== null ? parentRoom : roomOf(node.ref)
     if (!rooms.has(room)) rooms.set(room, [])
     rooms.get(room).push(nodeRow(node, depth, now))
     const kids = Array.isArray(node.children) ? node.children : []
-    for (const kid of kids) visit(kid, depth + 1, seen + 1)
+    for (const kid of kids) visit(kid, depth + 1, seen + 1, room)
   }
-  for (const root of roots) visit(root, 0, 0)
+  for (const root of roots) visit(root, 0, 0, null)
   return [...rooms].map(([room, members]) => ({ room, members }))
 }
 

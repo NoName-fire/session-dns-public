@@ -45,7 +45,7 @@ export const localTree = {
           last_report: { id: 'r2', kind: 'failed', at: '2030-01-01T09:00:00.000Z', handoff: 'x' },
           children: [node('demo/leaf', { parent: 'demo/helper', state: 'offline' })]
         }),
-        { ref: 'demo/far', native: 'codex:33333333-3333-3333-3333-333333333333', remote: true, unread: 9, last_dispatch: null, children: [] }
+        { ref: 'beta:demo/far', native: 'beta:codex:33333333-3333-3333-3333-333333333333', remote: true, unread: 9, last_dispatch: null, children: [] }
       ]
     }),
     node('solo/one', { state: 'live:loaded', unread: 0 })

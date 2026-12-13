@@ -15,7 +15,7 @@ test('humanizeSeconds', () => {
 test('nested children keep tree order and depth, grouped by room', () => {
   const rooms = shapeSnapshot(localTree, NOW)
   assert.deepEqual(rooms.map((r) => r.room), ['demo', 'solo'])
-  assert.deepEqual(rooms[0].members.map((m) => [m.alias, m.depth]), [['lead', 0], ['helper', 1], ['leaf', 2], ['far', 1]])
+  assert.deepEqual(rooms[0].members.map((m) => [m.alias, m.depth]), [['lead', 0], ['helper', 1], ['leaf', 2], ['beta:demo/far', 1]])
   const lead = rooms[0].members[0]
   assert.equal(lead.harness, 'codex')
   assert.equal(lead.inFlight, 2)

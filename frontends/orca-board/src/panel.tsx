@@ -26,7 +26,7 @@ const refreshing = atom(false)
 
 const COLUMNS: TableColumn[] = [
   { key: 'member', label: '成员', minWidth: 'md' },
-  { key: 'host', label: '宿主', hideBelow: 'md' },
+  { key: 'harness', label: '宿主', width: 'xs' },
   { key: 'role', label: '角色', hideBelow: 'md' },
   { key: 'state', label: '状态', minWidth: 'sm' },
   { key: 'unread', label: '未读', align: 'end', width: 'xs' },
@@ -46,8 +46,7 @@ const STATE_MARK: Record<string, string> = {
 
 function memberCell(row: BoardRow): string {
   const indent = row.depth > 0 ? `${'  '.repeat(row.depth - 1)}└ ` : ''
-  const harness = row.harness ? ` (${row.harness})` : ''
-  return `${indent}${row.alias}${harness}`
+  return `${indent}${row.alias}`
 }
 
 function toRow(machine: string, room: string, row: BoardRow, index: number): TableRow {
@@ -56,7 +55,7 @@ function toRow(machine: string, room: string, row: BoardRow, index: number): Tab
     key: `${machine}/${room}/${index}`,
     cells: {
       member: memberCell(row),
-      host: row.host,
+      harness: row.remote ? '' : row.harness || '-',
       role: row.role,
       state: `${STATE_MARK[row.state] ?? '?'} ${row.stateLabel}`,
       unread: row.unread > 0 ? row.unread : '-',
