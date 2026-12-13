@@ -20,15 +20,18 @@ CLI_ID = "11111111-2222-4333-8444-555555555555"
 OTHER_ID = "66666666-7777-4888-8999-000000000000"
 LOCAL = "local_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 THREAD = "01a00000-0000-7000-8000-000000000001"
-APPS = {CLAUDE_BUNDLE: "Claude", CODEX_BUNDLE: "Codex"}
+# The Codex Desktop bundle is named ChatGPT; its plans still say Codex.
+APPS = {CLAUDE_BUNDLE: "Claude", CODEX_BUNDLE: "ChatGPT"}
 
 
 class FakeGit:
-    def __init__(self, status=0, out="main\n/work/repo\n"):
-        self.status, self.out, self.calls = status, out, []
+    def __init__(self, status=0, out="main\n/work/repo\n", folders=None):
+        self.status, self.out, self.calls, self.folders = status, out, [], folders or {}
 
     def __call__(self, argv, timeout):
         self.calls.append(argv)
+        if argv[2] in self.folders:
+            return self.folders[argv[2]]
         return self.status, self.out
 
 
@@ -58,11 +61,19 @@ class Scratch(unittest.TestCase):
         data = {"sessionId": stem, "cliSessionId": cli_id, "cwd": str(self.work), **fields}
         (self.records / f"{stem}.json").write_text(json.dumps(data), encoding="utf-8")
 
-    def rollout(self, source, originator="Codex Desktop"):
+    def rollout(self, source, originator="Codex Desktop", cwd=None):
         path = self.path / f"rollout-{THREAD}.jsonl"
         meta = {"type": "session_meta", "payload": {"id": THREAD, "source": source, "originator": originator,
-                                                    "cwd": str(self.work)}}
+                                                    "cwd": cwd or str(self.work)}}
         path.write_text(json.dumps(meta) + "\n{}\n", encoding="utf-8")
+        return str(path)
+
+    def transcript(self, *cwds, padding=0):
+        """A Claude Code transcript whose rows record cwds in order, after padding bytes of rows without one."""
+        path = self.path / f"{CLI_ID}.jsonl"
+        rows = [json.dumps({"type": "file-history-snapshot", "note": "x" * padding})] if padding else []
+        rows += [json.dumps({"type": "summary"})] + [json.dumps({"type": "user", "cwd": cwd}) for cwd in cwds]
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
         return str(path)
 
     def opening(self, **options):
@@ -76,7 +87,8 @@ class OpeningTests(Scratch):
     def test_project_asks_git_once_per_folder_and_reads_branch_and_repo(self):
         git = FakeGit(out=f"feature/x\n{self.work}\n")
         opening = self.opening(git=git)
-        self.assertEqual(opening.project(str(self.work)), {"cwd": str(self.work), "branch": "feature/x", "repo": "work"})
+        self.assertEqual(opening.project(str(self.work)), {"cwd": str(self.work), "branch": "feature/x", "repo": "work",
+                                                           "home": str(self.work), "home_repo": "work"})
         opening.project(str(self.work))
         self.assertEqual(len(git.calls), 1)
         self.assertEqual(git.calls[0][:3], ["git", "-C", str(self.work)])
@@ -85,12 +97,48 @@ class OpeningTests(Scratch):
 
     def test_project_without_git_answer_or_on_detached_head(self):
         self.assertEqual(self.opening(git=FakeGit(status=128, out="")).project(str(self.work)),
-                         {"cwd": str(self.work), "branch": None, "repo": None})
+                         {"cwd": str(self.work), "branch": None, "repo": None, "home": str(self.work), "home_repo": None})
         self.assertEqual(self.opening(git=FakeGit(out=f"HEAD\n{self.work}\n")).project(str(self.work))["branch"], None)
         missing = str(self.path / "gone")
         git = FakeGit()
-        self.assertEqual(self.opening(git=git).project(missing), {"cwd": missing, "branch": None, "repo": None})
+        self.assertEqual(self.opening(git=git).project(missing),
+                         {"cwd": missing, "branch": None, "repo": None, "home": missing, "home_repo": None})
         self.assertEqual(git.calls, [])
+
+    def test_project_home_is_the_start_folder_with_its_own_repository(self):
+        clone = self.work / "temp" / "clone"
+        clone.mkdir(parents=True)
+        outside = self.path / "outside"
+        outside.mkdir()
+        git = FakeGit(folders={str(self.work): (0, f"main\n{self.work}\n"), str(clone): (0, f"topic\n{clone}\n"),
+                               str(outside): (128, "")})
+        opening = self.opening(git=git)
+        self.assertEqual(opening.project(str(clone), str(self.work)),
+                         {"cwd": str(clone), "branch": "topic", "repo": "clone", "home": str(self.work),
+                          "home_repo": "work"})
+        # The same folders again cost no git call; a start folder outside a repository has no home_repo.
+        opening.project(str(self.work), str(self.work))
+        opening.project(str(clone), str(self.work))
+        self.assertEqual(len(git.calls), 2)
+        self.assertIsNone(opening.project(str(clone), str(outside))["home_repo"])
+        # An unknown or relative start folder is the latest one.
+        for home in (None, "relative", 7):
+            self.assertEqual(opening.project(str(clone), home)["home"], str(clone))
+            self.assertEqual(opening.project(str(clone), home)["home_repo"], "clone")
+
+    def test_first_cwd_reads_only_the_head_of_a_transcript(self):
+        opening = self.opening()
+        path = self.transcript(str(self.work), str(self.path / "later"))
+        self.assertEqual(opening.first_cwd(path), str(self.work))
+        # Answered once per run.
+        Path(path).unlink()
+        self.assertEqual(opening.first_cwd(path), str(self.work))
+        self.assertIsNone(self.opening().first_cwd(path))
+        self.assertIsNone(self.opening().first_cwd(self.transcript("relative", padding=10)))
+        far = self.opening().first_cwd(self.transcript(str(self.work), padding=70 << 10))
+        self.assertIsNone(far)
+        self.assertIsNone(opening.first_cwd(None))
+        self.assertIsNone(opening.first_cwd(str(self.path / "notes.txt")))
 
     def test_claude_desktop_record_maps_session_to_desktop_link(self):
         self.record(LOCAL, CLI_ID)
@@ -128,16 +176,22 @@ class OpeningTests(Scratch):
     def test_codex_thread_opens_in_desktop_only_when_an_app_client_started_it(self):
         opening = self.opening()
         plan = opening.plan("codex", THREAD, {"path": self.rollout("vscode")})
+        # Labelled Codex although the installed bundle is named ChatGPT; opened by its bundle identifier.
         self.assertEqual(plan, {"kind": "url", "app": "Codex", "url": f"codex://threads/{THREAD}", "reason": None})
         self.assertEqual(opening.action(plan), ["open", "-b", CODEX_BUNDLE, f"codex://threads/{THREAD}"])
-        plan = opening.plan("codex", THREAD, {"path": self.rollout("exec", "codex_exec")})
+        # The first line of a rollout is read once per run, so each rewrite below gets a new run.
+        plan = self.opening().plan("codex", THREAD, {"path": self.rollout("exec", "codex_exec")})
         self.assertEqual(plan["kind"], "none")
         self.assertIn("exec", plan["reason"])
         self.assertEqual(opening.plan("codex", THREAD, {})["kind"], "none")
         self.assertEqual(Opening.codex_origin(self.rollout("cli", "codex_cli_rs")), ("cli", "codex_cli_rs"))
         self.assertEqual(Opening.codex_origin(str(self.path / "missing.jsonl")), (None, None))
-        self.assertEqual(self.opening(apps={CODEX_BUNDLE: None}).plan(
-            "codex", THREAD, {"path": self.rollout("vscode")})["kind"], "none")
+        missing = self.opening(apps={CODEX_BUNDLE: None}).plan("codex", THREAD, {"path": self.rollout("vscode")})
+        self.assertEqual((missing["kind"], missing["app"]), ("none", None))
+        self.assertIn("Codex Desktop", missing["reason"])
+        self.assertEqual(Opening.codex_start(self.rollout("cli", "codex_cli_rs", cwd=str(self.path))),
+                         ("cli", "codex_cli_rs", str(self.path)))
+        self.assertEqual(Opening.codex_start(self.rollout("cli", cwd="relative"))[2], None)
 
     def test_herdr_comes_first_and_other_harnesses_have_reasons(self):
         self.record(LOCAL, CLI_ID)
@@ -202,7 +256,7 @@ class ServiceOpenTests(Scratch):
 
     def test_tree_live_adds_project_and_open(self):
         roots = {node["ref"]: node for node in self.service.tree(live=True)["roots"]}
-        project = {"cwd": str(self.work), "branch": "main", "repo": "work"}
+        project = {"cwd": str(self.work), "branch": "main", "repo": "work", "home": str(self.work), "home_repo": "work"}
         self.assertEqual(roots["a/desk"]["project"], project)
         self.assertEqual(roots["a/desk"]["open"]["url"], f"claude://claude.ai/epitaxy/{LOCAL}")
         self.assertEqual(roots["a/thread"]["project"], project)
@@ -212,6 +266,37 @@ class ServiceOpenTests(Scratch):
         self.assertEqual(len(self.git.calls), 1)
         self.assertEqual(self.opener.calls, [])
         self.assertNotIn("open", self.service.tree()["roots"][0])
+
+    def test_home_stays_where_each_session_started(self):
+        clone = self.work / "temp" / "clone"
+        clone.mkdir(parents=True)
+        start = self.path / "start"
+        start.mkdir()
+        self.git.folders = {str(self.work): (0, f"main\n{self.work}\n"), str(clone): (0, f"topic\n{clone}\n"),
+                            str(start): (0, f"main\n{start}\n")}
+        # Claude desktop: its record holds the start folder while the transcript has moved into a clone.
+        self.service.view.read.return_value = {"messages": [], "last_time": None, "cwd": str(clone),
+                                               "path": self.transcript(str(start), str(clone))}
+        # Codex: the rollout's session_meta holds the start folder; session-view reports a later one.
+        self.service.view.info.return_value = {"cwd": str(clone), "path": self.rollout("vscode", cwd=str(start)),
+                                               "last_time": None}
+        roots = {node["ref"]: node for node in self.service.tree(live=True)["roots"]}
+        self.assertEqual(roots["a/desk"]["project"], {"cwd": str(clone), "branch": "topic", "repo": "clone",
+                                                      "home": str(self.work), "home_repo": "work"})
+        self.assertEqual(roots["a/thread"]["project"], {"cwd": str(clone), "branch": "topic", "repo": "clone",
+                                                        "home": str(start), "home_repo": "start"})
+        self.assertEqual(roots["a/thread"]["open"]["app"], "Codex")
+        # open --json gives the same project.
+        self.assertEqual(self.service.open_session("a/desk", print_only=True)["project"], roots["a/desk"]["project"])
+        # Claude without a desktop record: the transcript's first folder.
+        (self.records / f"{LOCAL}.json").unlink()
+        self.service._opening = self.opening(git=self.git)
+        project = self.service.open_session("a/desk", print_only=True)["project"]
+        self.assertEqual((project["cwd"], project["home"], project["home_repo"]), (str(clone), str(start), "start"))
+        # A session session-dns spawned: the folder spawn recorded.
+        self.service.adapters["claude"]._record = MagicMock(return_value={"cwd": str(self.work)})
+        self.service._opening = self.opening(git=self.git)
+        self.assertEqual(self.service.open_session("a/desk", print_only=True)["project"]["home"], str(self.work))
 
     def test_open_prints_then_performs(self):
         printed = self.service.open_session("a/desk", print_only=True)

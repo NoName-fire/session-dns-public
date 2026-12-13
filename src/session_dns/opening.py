@@ -1,16 +1,25 @@
 """Where a session works and how to bring it back in front of the person.
 
-`tree --live` gives each local member a `project` ({cwd, branch, repo}) and an `open` plan
+`tree --live` gives each local member a `project` ({cwd, branch, repo, home, home_repo}) and an `open` plan
 ({kind, app, url, reason}); `session-dns open REF` carries the plan out. Everything here is read-only
 except that one final step: it reads the registry, the harness's own session records and one local
 `git rev-parse` per folder, and never runs a network command.
+
+cwd is the latest folder the session's record shows; home is the folder it was started in, which does not move
+when the session changes directory, so a consumer can group sessions by home_repo:
+- a session session-dns spawned: the folder spawn recorded (--cwd);
+- Claude Code: the desktop app's record of the session (its cwd), else the first cwd in the first 64 KiB of the
+  transcript;
+- Codex: the cwd of the rollout's first line (session_meta);
+- otherwise, and whenever the start folder is not known, home and home_repo equal cwd and repo.
 
 A plan is offered only where this machine shows how to reach that exact session:
 - herdr: a Herdr pane shows the session; `herdr agent focus PANE` focuses it.
 - url, Claude desktop app: the app's own record (claude-code-sessions/<org>/<account>/local_<id>.json) pairs
   its session ID with the Claude Code session ID (cliSessionId); the app opens claude://claude.ai/epitaxy/local_<id>.
 - url, Codex Desktop: a thread whose rollout was started by an App Server client (source "vscode", which the
-  desktop app is) opens with codex://threads/<id>, the link the desktop app registers (scheme codex).
+  desktop app is) opens with codex://threads/<id>, the link the desktop app registers (scheme codex). Its app is
+  "Codex", the name people know it by, whatever the installed bundle is called (it ships as ChatGPT.app).
 - none: anything else, with the reason.
 """
 
@@ -30,10 +39,14 @@ OPEN_TIMEOUT = 10
 _MAX_RECORD = 1 << 20
 # A rollout's first line (session_meta) holds the base instructions, so it can be long.
 _MAX_META_LINE = 4 << 20
+# A Claude Code transcript records its first cwd within its first few rows.
+_MAX_HEAD = 64 << 10
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 CLAUDE_BUNDLE = "com.anthropic.claudefordesktop"
 CODEX_BUNDLE = "com.openai.codex"
+# The label of a Codex Desktop plan: the bundle is named ChatGPT, but the link opens a Codex thread.
+CODEX_APP = "Codex"
 # Where macOS keeps applications; an app is looked up by bundle identifier in these folders.
 _APP_FOLDERS = ("/Applications", "~/Applications")
 # Codex rollout sources whose threads the desktop app shows: it is an App Server client ("vscode").
@@ -85,29 +98,66 @@ class Opening:
         self._apps = dict(apps) if apps is not None else {}
         self._branches = {}
         self._claude = None
+        self._starts = {}
+        self._codex = {}
 
     def _home(self):
         return self.home or Path(os.environ.get("HOME") or Path.home())
 
     # Project
 
-    def project(self, cwd):
-        """{cwd, branch, repo} for an absolute folder, or None. One git call per folder per run."""
+    def project(self, cwd, home=None):
+        """{cwd, branch, repo, home, home_repo} for an absolute folder, or None. One git call per folder per run.
+
+        home is the folder the session started in; when it is not a known absolute folder it is cwd."""
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             return None
-        if cwd not in self._branches:
+        branch, repo = self._git_answer(cwd)
+        if not isinstance(home, str) or not os.path.isabs(home):
+            home = cwd
+        return {"cwd": cwd, "branch": branch, "repo": repo, "home": home,
+                "home_repo": repo if home == cwd else self._git_answer(home)[1]}
+
+    def _git_answer(self, folder):
+        """(branch, repo) of a folder, each None when git cannot say."""
+        if folder not in self._branches:
             branch = repo = None
-            if os.path.isdir(cwd):
-                status, out = self.git(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel"],
+            if os.path.isdir(folder):
+                status, out = self.git(["git", "-C", folder, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel"],
                                        GIT_TIMEOUT)
                 lines = out.splitlines() if status == 0 else []
                 if len(lines) >= 2:
                     # A detached HEAD has no branch.
                     branch = lines[0].strip() if lines[0].strip() not in ("", "HEAD") else None
                     repo = os.path.basename(lines[1].strip().rstrip("/")) or None
-            self._branches[cwd] = (branch, repo)
-        branch, repo = self._branches[cwd]
-        return {"cwd": cwd, "branch": branch, "repo": repo}
+            self._branches[folder] = (branch, repo)
+        return self._branches[folder]
+
+    def first_cwd(self, path):
+        """The first absolute cwd a Claude Code transcript records, read from its first 64 KiB only, or None."""
+        if not isinstance(path, str) or not path.endswith(".jsonl"):
+            return None
+        if path not in self._starts:
+            found = None
+            try:
+                with open(path, "rb") as file:
+                    head = file.read(_MAX_HEAD)
+            except OSError:
+                head = b""
+            # Complete rows only: the last one may be cut by the limit or still being written.
+            for line in head.split(b"\n")[:-1]:
+                if b'"cwd"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                cwd = row.get("cwd") if isinstance(row, dict) else None
+                if isinstance(cwd, str) and os.path.isabs(cwd):
+                    found = cwd
+                    break
+            self._starts[path] = found
+        return self._starts[path]
 
     # Claude desktop app
 
@@ -219,11 +269,11 @@ class Opening:
                             "reason": None}
                 return _none("The Claude desktop app holds this session but is not installed here.")
         elif harness == "codex":
-            source, originator = self.codex_origin((metadata or {}).get("path"))
+            source, originator, _ = self.codex_meta((metadata or {}).get("path"))
             if source in _CODEX_APP_SOURCES and _UUID.fullmatch(native_id or ""):
-                app = self.app(CODEX_BUNDLE)
-                if app:
-                    return {"kind": "url", "app": app, "url": f"codex://threads/{native_id}", "reason": None}
+                # Installed under any name; the plan names it Codex.
+                if self.app(CODEX_BUNDLE):
+                    return {"kind": "url", "app": CODEX_APP, "url": f"codex://threads/{native_id}", "reason": None}
                 return _none("Codex Desktop is not installed here.")
             if source is not None:
                 return self._elsewhere(located, f"The thread ran as Codex {source} ({originator or 'unknown client'}), "
@@ -245,23 +295,37 @@ class Opening:
                         "reason": f"Shown in {name} {place or ''}".rstrip() + "; session-dns cannot focus it."}
         return _none(reason)
 
+    def codex_meta(self, path):
+        """codex_start of a rollout, read once per run."""
+        if path not in self._codex:
+            self._codex[path] = self.codex_start(path)
+        return self._codex[path]
+
     @staticmethod
     def codex_origin(path):
         """(source, originator) from the first line (session_meta) of a Codex rollout, or (None, None)."""
+        return Opening.codex_start(path)[:2]
+
+    @staticmethod
+    def codex_start(path):
+        """(source, originator, cwd) from the first line (session_meta) of a Codex rollout, each None if unknown.
+
+        cwd is the folder the thread started in; later turns may record another."""
         if not isinstance(path, str) or not path.endswith(".jsonl"):
-            return None, None
+            return None, None, None
         try:
             with open(path, "rb") as file:
                 line = file.readline(_MAX_META_LINE)
             meta = json.loads(line)
         except (OSError, ValueError):
-            return None, None
+            return None, None, None
         payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
         if not isinstance(payload, dict):
-            return None, None
-        source, originator = payload.get("source"), payload.get("originator")
+            return None, None, None
+        source, originator, cwd = payload.get("source"), payload.get("originator"), payload.get("cwd")
         return (source if isinstance(source, str) else ("subagent" if source else None),
-                originator if isinstance(originator, str) else None)
+                originator if isinstance(originator, str) else None,
+                cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None)
 
     # Acting
 
@@ -314,13 +378,17 @@ def describe(service, member, metadata, located, opening):
             record = reader(member["native_id"])
         except Exception:  # noqa: BLE001 - a missing or unreadable spawn record says nothing.
             record = None
-    cwd = metadata.get("cwd")
-    if not cwd and member["harness"] == "claude":
-        cwd = (opening.claude_desktop(member["native_id"]) or {}).get("cwd")
-    if not cwd and isinstance(record, dict):
-        cwd = record.get("cwd")
+    desktop = opening.claude_desktop(member["native_id"]) if member["harness"] == "claude" else None
+    spawned = record.get("cwd") if isinstance(record, dict) else None
+    cwd = metadata.get("cwd") or (desktop or {}).get("cwd") or spawned
+    # Where the session started (see the module notes); project() falls back to cwd.
+    home = spawned
+    if not home and member["harness"] == "claude":
+        home = (desktop or {}).get("cwd") or opening.first_cwd(metadata.get("path"))
+    elif not home and member["harness"] == "codex":
+        home = opening.codex_meta(metadata.get("path"))[2]
     plan = opening.plan(member["harness"], member["native_id"], metadata, located, owned=isinstance(record, dict))
-    return opening.project(cwd), plan
+    return opening.project(cwd or home, home), plan
 
 
 def open_member(service, ref, print_only=False):

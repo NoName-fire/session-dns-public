@@ -109,7 +109,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 
 限制：对方不能主动推送，信件只在发起方 `sync` 或跟进进程拉取时到达。需要交互登录的跳板机，要先有一条已打开的复用连接（`ControlMaster`）。
 
-`tree --live` 的每个本机节点还带 `project`（文件夹、git 分支、仓库名）和 `open`（怎样回到这个会话：Claude 桌面 App 或 Codex Desktop 的链接、Herdr 窗格，或说明为什么不能）。`session-dns open REF` 照此把会话带到眼前，`--print` 只说要做什么。Claude 桌面 App 的会话由 App 自己的会话记录（`cliSessionId`）对应到 `claude://claude.ai/epitaxy/local_<ID>`，只读不写；Codex 线程只有由 App Server 客户端开出（rollout 的 `source` 为 `vscode`）时才给 `codex://threads/<ID>`。
+`tree --live` 的每个本机节点还带 `project`（最近的文件夹、git 分支、仓库名，以及会话开始时的文件夹 `home` 和它的仓库名 `home_repo`，换目录也不变，用来按项目分组）和 `open`（怎样回到这个会话：Claude 桌面 App 或 Codex Desktop 的链接、Herdr 窗格，或说明为什么不能）。`session-dns open REF` 照此把会话带到眼前，`--print` 只说要做什么。Claude 桌面 App 的会话由 App 自己的会话记录（`cliSessionId`）对应到 `claude://claude.ai/epitaxy/local_<ID>`，只读不写；Codex 线程只有由 App Server 客户端开出（rollout 的 `source` 为 `vscode`）时才给 `codex://threads/<ID>`。
 
 ## 命令速查
 
