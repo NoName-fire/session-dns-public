@@ -983,8 +983,13 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         bridge = self.read_log("bridge-calls.jsonl")
         self.assertEqual([call["argv"][0] for call in bridge], ["new", "send"])
         self.assertEqual(bridge[0]["argv"][3:5], ["--name", "room/worker · 实现与审阅"])
-        self.assertIn("room/worker", bridge[1]["text"])
-        self.assertIn("Initial fixture task\nSecond line\n", bridge[1]["text"])
+        # The first task is mail like any other: the header line with its ID, then the room, then the task.
+        first = spawned["dispatch"]["dispatch_id"]
+        self.assertTrue(bridge[1]["text"].startswith(
+            f"[session-dns] task {first} from room/lead. Answer: session-dns reply {first} '<text>'. "
+            "When finished: session-dns report --done '<summary>'.\n\nRoom room/worker."), bridge[1]["text"])
+        self.assertTrue(bridge[1]["text"].endswith("run session-dns check.\n\nInitial fixture task\nSecond line\n"))
+        self.assertEqual(spawned["dispatch"]["body"], "Initial fixture task\nSecond line\n")
 
         receipt = self.result("send", "worker", "-", "--idempotency-key", "fixture-key",
                               stdin="Via stdin\nSecond line\n")
@@ -1002,11 +1007,10 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         self.assertEqual(len(self.read_log("bridge-calls.jsonl")), original_count)
         self.result("send", "other/peer", "--task-file", task, "--cross-group")
         final = self.read_log("bridge-calls.jsonl")
-        # A task from a session says whom to answer; a spawn's first prompt has the preamble instead.
+        # A task from a session says whom to answer.
         self.assertTrue(final[-1]["text"].startswith("[session-dns] task "))
         self.assertIn(". Answer: session-dns reply ", final[-1]["text"])
         self.assertTrue(final[-1]["text"].endswith("\n\n" + task.read_text(encoding="utf-8")))
-        self.assertTrue(bridge[1]["text"].startswith("Room room/worker."))
         self.assertEqual(len(self.result("dispatches")["dispatches"]), 3)
         self.assertEqual(len(self.result("dispatches", "--limit", "1")["dispatches"]), 1)
 

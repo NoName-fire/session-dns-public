@@ -213,7 +213,8 @@ def _build_parser():
     initial_task = spawn.add_mutually_exclusive_group()
     initial_task.add_argument("--prompt", help="initial prompt to queue after registration")
     initial_task.add_argument("--task-file", metavar="FILE", help="read the initial prompt from a UTF-8 file")
-    spawn.add_argument("--no-preamble", dest="preamble", action="store_false", help="queue the original prompt")
+    spawn.add_argument("--no-preamble", dest="preamble", action="store_false",
+                       help="leave out the room and identity lines before the first task")
     spawn.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
     spawn.add_argument("--if-absent", action="store_true",
                        help="reuse a member already at this alias when its harness, role, scope and parent "

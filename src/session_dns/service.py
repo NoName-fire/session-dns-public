@@ -2222,8 +2222,11 @@ class Service:
 
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
                  kind="task", form="auto", reply_to=None, rewake=False, origin=None, origin_host=None,
-                 from_label=None, remote_dispatch_id=None, header=True, answer_in_turn=False, expect_native=None,
+                 from_label=None, remote_dispatch_id=None, preamble=None, answer_in_turn=False, expect_native=None,
                  merge=False, **_):
+        """Store a message and hand it over. preamble is framing for the session (a spawn's room and identity):
+        it follows the task's header line in the text the session is shown, and is kept with the body only when
+        the session reads the body from its mail."""
         _require_text(text, "Message")
         if kind not in _KINDS:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
@@ -2297,6 +2300,7 @@ class Service:
                 coalesced = bool(db.execute(f"SELECT 1 FROM dispatches WHERE {_UNREAD} AND wake_count > 0",
                                             (self.config.host, target.harness, target.native_id)).fetchone())
             delivering = form == "inline" or (route[0] is not None and not coalesced)
+            framed = f"{preamble}\n\n{text}" if preamble else text
             dispatch_id = str(uuid.uuid4())
             db.execute("INSERT INTO dispatches(dispatch_id,idempotency_key,host,payload_hash,"
                        "from_member_id,to_member_id,delivery_status,target_harness,target_native_id,"
@@ -2304,18 +2308,19 @@ class Service:
                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (dispatch_id, key, self.config.host, digest, sender["id"] if sender else None, member["id"],
                         "pending" if delivering else "stored", member["harness"], member["native_id"],
-                        kind, form, text, reply_to, caller.harness if caller else None,
-                        caller.native_id if caller else None, origin_host, from_label, remote_dispatch_id))
+                        kind, form, text if form == "inline" else framed, reply_to,
+                        caller.harness if caller else None, caller.native_id if caller else None, origin_host,
+                        from_label, remote_dispatch_id))
             if origin_host:
                 label = self._foreign_label(origin_host, caller, from_label)
             else:
                 label = self._label(caller) if caller else "terminal"
             if form == "inline":
-                payload = text
-                if kind == "task" and caller and header:
-                    # Whom to answer and how, as other mail has. A spawn's first prompt has its own preamble.
+                payload = framed
+                if kind == "task" and caller:
+                    # Whom to answer and how, as other mail has; a spawn's first task too.
                     payload = (f"[session-dns] task {dispatch_id} from {label}. Answer: {_reply_command(dispatch_id)}. "
-                               f"When finished: session-dns report --done '<summary>'.\n\n{text}")
+                               f"When finished: session-dns report --done '<summary>'.\n\n{framed}")
                 elif kind == "question" and answer_in_turn:
                     # ask reads the answer from the turn this message starts, so a target that cannot write
                     # mail still answers.
@@ -2370,8 +2375,9 @@ class Service:
             refused = {"route": "adapter", "status": status, "code": failure.code, "message": failure.message}
             form = "wake"
             with self.store.write() as db:
-                db.execute(f"UPDATE dispatches SET form='wake',error=?,updated_at=({NOW}) WHERE dispatch_id=?",
-                           (failure.message, dispatch_id))
+                # The session now reads the body from its mail, so the body carries the framing.
+                db.execute(f"UPDATE dispatches SET form='wake',body=?,error=?,updated_at=({NOW}) WHERE dispatch_id=?",
+                           (framed, failure.message, dispatch_id))
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
                                   (self.config.host, target.harness, target.native_id)).fetchall()
                 payload = _notice(len(rows), self._senders(rows), _notice_number(rows))
@@ -3741,15 +3747,20 @@ class Service:
             raise Error("spawn_registration_failed", str(exc), target=str(native), reservation=token, ref=ref) from exc
         result = {"member": member, "spawn": "created"}
         if prompt is not None:
+            framing = None
             if preamble:
-                prompt = (f"Room {ref}. Identity {native}. Role {role or 'unspecified'}.\n"
-                          f"Scopes: {', '.join(roots or group['scopes'])}. Teammates: {', '.join(teammates) or 'none'}.\n"
-                          "Use session-dns whoami, check-scope before work, and checkin at milestones.\n"
-                          "When finished, run session-dns report --done '<summary>' (or --failed). "
-                          "When a [session-dns] notice line arrives, run session-dns check.\n\n" + prompt)
+                # The first task is mail like any other: its header line names it, whom to answer and how to
+                # report. Only a spawn from no session has no header, so the preamble says how to report.
+                framing = (f"Room {ref}. Identity {native}. Role {role or 'unspecified'}.\n"
+                           f"Scopes: {', '.join(roots or group['scopes'])}. "
+                           f"Teammates: {', '.join(teammates) or 'none'}.\n"
+                           "Use session-dns whoami, check-scope before work, and checkin at milestones. "
+                           + ("" if self._caller() else "When finished, run session-dns report --done '<summary>' "
+                              "(or --failed). ")
+                           + "When a [session-dns] notice line arrives, run session-dns check.")
             try:
                 result["dispatch"] = self._send(str(native), prompt, "spawn-" + token, cross_group, expected=member["id"],
-                                                header=False, mark=False)
+                                                preamble=framing, mark=False)
             except Error as exc:
                 watched = self._watching(exc, notify)
                 raise Error(exc.code, exc.message, **{**watched.details, "member": member}) from exc

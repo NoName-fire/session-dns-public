@@ -278,6 +278,86 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.open("codex:grandchild").report("ok")["dispatch"]["target_native_id"], "child")
         self.assertEqual(child.report("again")["dispatch"]["target_native_id"], "lead")
 
+    def test_a_spawned_session_answers_its_first_task_as_any_other_message(self):
+        self.lead.join("a/ui", "app:hud", role="front-end")
+        app = self.open("app:hud")
+        with patch.object(Service, "_start_supervisor") as supervisor:
+            spawned = app.spawn("a/child", prompt="build it")
+        first = spawned["dispatch"]["dispatch_id"]
+        supervisor.assert_called_once_with(first)
+        # The ordinary header names the message; the room follows it, then the task. Nothing says report twice.
+        shown = self.bridge.send.call_args.args[1]
+        self.assertTrue(shown.startswith(
+            f"[session-dns] task {first} from a/ui. Answer: session-dns reply {first} '<text>'. "
+            "When finished: session-dns report --done '<summary>'.\n\nRoom a/child. Identity codex:child. "), shown)
+        self.assertTrue(shown.endswith("Use session-dns whoami, check-scope before work, and checkin at milestones. "
+                                       "When a [session-dns] notice line arrives, run session-dns check.\n\nbuild it"))
+        self.assertEqual(shown.count("report --done"), 1)
+        self.assertEqual((spawned["dispatch"]["kind"], spawned["dispatch"]["body"]), ("task", "build it"))
+        # The answer reaches the spawner's mailbox, bound to the first task, and ends its work.
+        child = self.open("codex:child")
+        self.assertEqual([m["id"] for m in child.inbox()["messages"]], [first])
+        node = lambda: self.lead.tree("child")["roots"][0]
+        self.assertEqual([item["dispatch_id"] for item in node()["in_flight"]], [first])
+        answer = child.reply(first, "built")
+        self.assertEqual((answer["kind"], answer["reply_to"], answer["target_native_id"], answer["delivery_status"]),
+                         ("reply", first, "hud", "stored"))
+        self.assertEqual(node()["in_flight"], [])
+        self.assertEqual([(m["kind"], m["reply_to"]) for m in app.inbox()["messages"]], [("reply", first)])
+        # One message, listed once wherever it appears.
+        sent, = app.inbox(sent=True)["messages"]
+        self.assertEqual((sent["id"], sent["body"], sent["to"]), (first, "build it", "a/child"))
+        self.assertEqual([d["dispatch_id"] for d in self.lead.dispatches()["dispatches"]
+                          if d["target_native_id"] == "child"], [first])
+        self.assertEqual(child.report("all built")["dispatch"]["target_native_id"], "hud")
+
+        # --no-preamble leaves out the room, not the header.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "bare"}
+        with patch.object(Service, "_start_supervisor"):
+            bare = self.lead.spawn("a/bare", prompt="just this", preamble=False)["dispatch"]["dispatch_id"]
+        self.assertEqual(self.bridge.send.call_args.args[1], (
+            f"[session-dns] task {bare} from a/lead. Answer: session-dns reply {bare} '<text>'. "
+            "When finished: session-dns report --done '<summary>'.\n\njust this"))
+        # Its header is what the session's history shows, so the turn that carried it ends its work there too.
+        history = {"messages": [{"role": "user", "text": self.bridge.send.call_args.args[1]},
+                                {"role": "assistant", "text": "done"}]}
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        with patch.object(Service, "read", return_value=history):
+            self.assertEqual(self.lead.tree("bare", live=True)["roots"][0]["in_flight"], [])
+        # Spawned from no session there is no one to answer: the room says how to report, to the parent.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "orphan"}
+        terminal = self.anonymous()
+        terminal.adapters["codex"] = self.bridge
+        terminal.spawn("a/orphan", prompt="alone", parent="a/lead")
+        shown = self.bridge.send.call_args.args[1]
+        self.assertTrue(shown.startswith("Room a/orphan. "), shown)
+        self.assertIn("When finished, run session-dns report --done '<summary>' (or --failed). ", shown)
+        self.assertEqual(self.open("codex:orphan").report("ok")["dispatch"]["target_native_id"], "lead")
+        # A first task too long for the queue is mail: the session reads the room with it, and can answer it.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "long"}
+        self.bridge.send_notice.return_value = {"status": "queued", "queue_id": "q", "clientUserMessageId": "n"}
+        long = "x" * 5000
+        with patch.object(Service, "_start_supervisor"):
+            mailed = self.lead.spawn("a/long", prompt=long)["dispatch"]
+        self.assertEqual(mailed["form"], "wake")
+        message, = self.open("codex:long").check()["messages"]
+        self.assertTrue(message["body"].startswith("Room a/long. "))
+        self.assertTrue(message["body"].endswith("\n\n" + long))
+        self.assertEqual(message["reply_command"], f"session-dns reply {mailed['dispatch_id']} '<text>'")
+        # So is a first task the queue refuses while a front-end shows the session.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "held"}
+        self.bridge.send.side_effect = Error("bridge_failed", "thread held already has an active writer")
+        self.lead.hosts = [FakeHost(located={"codex:held"})]
+        with patch.object(Service, "_start_supervisor"):
+            held = self.lead.spawn("a/held", prompt="short")["dispatch"]
+        self.assertEqual((held["form"], held["delivery_status"]), ("wake", "queued"))
+        message, = self.open("codex:held").check()["messages"]
+        self.assertTrue(message["body"].startswith("Room a/held. ") and message["body"].endswith("\n\nshort"))
+        self.bridge.send.side_effect = None
+        # Without a prompt nothing is sent.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "quiet"}
+        self.assertNotIn("dispatch", self.lead.spawn("a/quiet"))
+
     def test_registered_members_take_a_parent(self):
         def under(ref):
             lead = next(node for node in self.lead.tree("@a")["roots"] if node["ref"] == "a/lead")

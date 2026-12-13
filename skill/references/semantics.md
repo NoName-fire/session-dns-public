@@ -42,7 +42,7 @@
 - 同一发件人（同一 `from_harness`、`from_native_id` 和来源机器；没有身份的发件人从不合并）给同一目标连发 `inline` 全文时（`send`、`reply` 和 `report` 都算），若前一条还排在队列里，后一条（带自己的 `[session-dns]` 头）追加到那一队列项的文本后，中间隔一行 `[session-dns] Another message from the same sender follows. Handle each message, not only the last.`，免得对方只处理最后一条。新记录为 `queued`，`queue_id` 和 `client_user_message_id` 与前一条相同，回执带 `merged_into`（最先建立该队列项的那条消息的 ID）。因此按 `client_user_message_id` 找回合、`mark-read` 和 `dispatches` 对两条都有效。不合并的情形：任何一方是问题（`--kind question`，包括 `ask`）、`--wait`、`--notify`、合并后超过 4000 字符、队列项已开始或已不在、改写失败、其他机器代发的消息；这些都照常单独排队。
 - `note` 不提示、不开启回合，以 `wake`、`stored` 入库，计入 `unread`。
 - 结果为 `unknown` 的提示可能已送达，不会自动重发。
-- 有身份的会话发出的 `inline` 任务开头有一行 `[session-dns] task <ID> from <发件人>`，写明回复和汇报的命令。`spawn` 的首条任务用自己的前言，`--no-preamble` 时原样发送。
+- 有身份的会话发出的 `inline` 任务开头有一行 `[session-dns] task <ID> from <发件人>`，写明回复和汇报的命令。`spawn` 的首条任务也一样，可以 `reply`；头行之后是前言（房间、身份、范围、队友和签到约定），再是任务，`--no-preamble` 只去掉前言。记录的正文只有任务；首条任务改为存信时，正文带上前言。没有身份的调用者拉起的会话没有头行，前言里写明怎样 `report`。
 - `check` 写入 `read_at`，`--peek` 不写。它末尾说明信件来自本机注册库（和登记过的机器），`reply` 写回同一个注册库。
 
 ### 前端与唤醒
