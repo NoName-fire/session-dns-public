@@ -484,6 +484,38 @@ class CliTests(unittest.TestCase):
             "\nNext: session-dns wait room/worker, or session-dns read room/worker --last 3"))
         blocked = {**settled, "members": [{**member, "state": "blocked"}]}
         self.assertNotIn("Next:", _wait_result(blocked))
+        self.assertNotIn("Next:", _wait_result({**settled, "members": [{**member, "state": "mailbox"}]}))
+
+    def test_an_application_sends_and_reads_its_mailbox(self):
+        self.create_room_and_join()
+        self.result("join", "room/worker", OTHER)
+        self.result("join", "room/ui", "app:hud", "--role", "front-end")
+        sent = self.cli("send", "ui", "first line\nsecond line").stdout
+        self.assertIn("stored in the application's mailbox", sent)
+        self.assertTrue(sent.endswith("Next: an answer arrives as mail (session-dns check).\n"), sent)
+        self.cli("send", "worker", "x" * 300, "--self", "app:hud", "--kind", "note")
+        mail = self.result("inbox", "--self", "app:hud")
+        first, = mail["messages"]
+        self.assertEqual((mail["unread"], first["from_native"], first["from_ref"], first["to_ref"], first["body"]),
+                         (1, CALLER, "room/lead", "room/ui", "first line\nsecond line"))
+        self.assertEqual(self.result("inbox", "--self", "app:hud", "--since", first["id"])["messages"], [])
+        self.assertEqual(self.result("check", "--self", "app:hud")["messages"][0]["id"], first["id"])
+        self.assertEqual(self.result("inbox", "--self", "app:hud")["unread"], 0)
+        # Sent mail is listed a line each; --full and --json keep the whole body.
+        lines = self.cli("inbox", "--sent").stdout.splitlines()
+        self.assertEqual(lines[1], "first line …")
+        self.assertEqual(lines[-1], "Whole bodies: session-dns inbox --sent --full, or --json.")
+        preview = self.cli("inbox", "--sent", "--self", "app:hud").stdout.splitlines()[1]
+        self.assertEqual(preview, "x" * 99 + "…")
+        self.assertIn("x" * 300, self.cli("inbox", "--sent", "--self", "app:hud", "--full").stdout)
+        self.assertIn("second line", self.cli("inbox", "--sent", "--full").stdout)
+        # The application is no session.
+        refused = self.cli("nudge", "ui", expected=1).stderr
+        self.assertIn("application mailbox", refused)
+        self.assertIn("unsupported_spawn: app is an application mailbox, not a harness",
+                      self.cli("spawn", "room/new", "--harness", "app", expected=1).stderr)
+        # A room named without @ is pointed at.
+        self.assertIn("@room names the whole room", self.cli("tree", "room", expected=1).stderr)
 
     def test_common_options_and_readonly_suggest(self):
         suggestion = self.result("suggest", "room")

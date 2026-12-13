@@ -52,6 +52,8 @@ _ASK_HISTORY = (60, 20)
 _ASK_BUDGET = 64000
 _ASK_PAGES = 8
 _SUPERVISE_TIMEOUT = 86400.0
+# How long a supervisor that cannot observe its target looks for an answer before it says so to the sender.
+_UNOBSERVED_GRACE = 900.0
 # A target seen only through a front-end: idle this many polls in a row ends its turn, and without having
 # been seen working, only once this many seconds passed since delivery (a turn too short to catch).
 _HOST_IDLE_POLLS = 2
@@ -622,8 +624,12 @@ class Service:
                     "AND m.alias=? AND m.archived_at IS NULL AND g.archived_at IS NULL ORDER BY g.name",
                     (self.config.host, alias))
                 candidates = [f"{r['name']}/{alias}" for r in rows]
-                raise Error("ambiguous_alias" if len(candidates) > 1 else "alias_not_in_room",
-                            "Bare aliases resolve inside the caller's group. Use group/alias.", candidates=candidates)
+                message = "Bare aliases resolve inside the caller's group. Use group/alias."
+                if any(g["name"] == alias for g in self.store.groups()):
+                    # A room's name given where a member was expected, as in `tree ROOM`.
+                    message += f" {alias} is a room: @{alias} names the whole room."
+                raise Error("ambiguous_alias" if len(candidates) > 1 else "alias_not_in_room", message,
+                            candidates=candidates)
         if not member:
             raise Error("member_not_found", f"No active member at {ref}.")
         return member
@@ -1020,6 +1026,7 @@ class Service:
                     settled_keys.add(key)
                     if verdict[0] in _READ_ENDS:
                         entry["read"] = self._settle_read(native)
+                        self._settle_turns(native, verdict[0])
                     continue
                 if verdict != "unobservable":
                     entry["unknown"] = 0
@@ -2671,7 +2678,14 @@ class Service:
                     nodes[m["id"]]["last_active"] = self._metadata(m, reader).get("last_active")
                 except (Error, OSError, sqlite3.Error):
                     nodes[m["id"]]["last_active"] = None
-                nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"])
+                turns = {}
+                ended = self._ended_turns(m, probe.get("state") in ("live:idle", "live:loaded"),
+                                          nodes[m["id"]]["in_flight"], turns)
+                if ended:
+                    nodes[m["id"]]["in_flight"] = [item for item in nodes[m["id"]]["in_flight"]
+                                                   if item["dispatch_id"] not in ended]
+                    self._close(Native(m["harness"], m["native_id"]), ended)
+                nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"], turns)
                 native = Native(m["harness"], m["native_id"])
                 found = []
                 for host in self._hosts_for(native):
@@ -2718,8 +2732,107 @@ class Service:
                 "last_report": {"id": report["dispatch_id"], "kind": report["kind"], "at": report["created_at"],
                                 "handoff": "\n\nHandoff: " in (report["body"] or "")} if report else None}
 
-    def _blocked_at(self, member, probe, in_flight):
-        """Why a member is not getting on, when that can be shown: {"reason_code", "evidence", "observed_at"}."""
+    def _turn(self, adapter, member, item, turns):
+        """turn_status of the turn that carries an in-flight item, asked once per client message ID."""
+        client = item["client_user_message_id"]
+        if client not in turns:
+            asked = _activity(item["sent_at"])
+            turns[client] = adapter.turn_status(member["native_id"], client, since=asked.timestamp() if asked
+                                                else None, timeout=_QUEUED_PROBE_TIMEOUT)
+        return turns[client]
+
+    def _ended_turns(self, member, at_rest, in_flight, turns):
+        """The IDs of the full-text messages in flight to member (newest first) whose turn is over, newest first.
+
+        A queue runs in order, so once the turn that carries a message has ended, or a later queue entry's turn
+        has begun, every message queued before that entry is past too. The harness says so where it can
+        (turn_status), one queue entry at a time from the newest until it gives an answer; otherwise a session
+        at rest whose history holds the message has finished with it. Mail read by check is left to its reply
+        or report.
+        """
+        inline = [item for item in in_flight if item["form"] == "inline"]
+        if not inline:
+            return []
+        adapter = self.adapters.get(member["harness"])
+        if getattr(adapter, "supports_turn_status", False) is True:
+            for item in inline:
+                client = item["client_user_message_id"]
+                if not client:
+                    continue
+                status = (self._turn(adapter, member, item, turns) or {}).get("status")
+                if status is None:
+                    return []  # A look that failed says nothing, and the next would likely fail too.
+                if status == "absent":
+                    continue
+                # Messages merged into one queue entry share its turn; the entry took the place of its oldest.
+                entry = [other for other in inline if other["client_user_message_id"] == client]
+                before = inline[inline.index(entry[-1]) + 1:]
+                return [other["dispatch_id"] for other in (before if status == "inProgress" else entry + before)]
+            return []
+        if not at_rest:
+            return []
+        ids = [item["dispatch_id"] for item in inline]
+        found = self._newest_delivered(Native(member["harness"], member["native_id"]), ids)
+        return ids[ids.index(found):] if found else []
+
+    def _newest_delivered(self, target, ids):
+        """The first of ids whose message the target's recent history shows delivered, or None."""
+        try:
+            page = self.read(str(target), last=_ASK_HISTORY[0], budget=_ASK_BUDGET, pages=_ASK_PAGES)
+        except Exception:  # noqa: BLE001 - a history that cannot be read proves nothing.
+            return None
+        # Messages merged into one queue entry carry their headers further down its text.
+        delivered = [row.get("text") or "" for row in page.get("messages") or []
+                     if row.get("role") == "user" and _delivered_header(target.harness, row.get("text") or "")]
+        return next((dispatch_id for dispatch_id in ids if any(dispatch_id in text for text in delivered)), None)
+
+    def _close(self, target, ids):
+        """Close full-text tasks and questions to target whose turn is over, so that tree stops listing them in
+        flight, as ask does for a settled question. Best effort, from read-only commands too."""
+        if self.store.version < 4 or not ids:
+            return
+        writer = self
+        if self.readonly:
+            writer = Service(self.config, self_ref=self.self_ref)
+            writer.helper, writer.remember = True, False
+        try:
+            with writer.store.write() as db:
+                db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE host=? AND target_harness=? "
+                           "AND target_native_id=? AND form='inline' AND kind IN ('task','question') "
+                           f"AND closed_at IS NULL AND dispatch_id IN ({','.join('?' * len(ids))})",
+                           (self.config.host, target.harness, target.native_id, *ids))
+        except (Error, OSError, sqlite3.Error):
+            pass
+        finally:
+            if writer is not self:
+                writer.close()
+
+    def _settle_turns(self, target, state):
+        """After target was seen at the end of a turn: close the messages whose turns are over. Never raises."""
+        if state not in _READ_ENDS:
+            return
+        try:
+            looker = self
+            if self.readonly:
+                # A read-only helper keeps an old snapshot; the messages delivered since must count.
+                looker = Service(self.config, self_ref=self.self_ref, readonly=True)
+                looker.adapters, looker.view, looker.hosts, looker.helper = (self.adapters, self.view, self.hosts,
+                                                                             self.helper)
+            try:
+                with looker.store.snapshot():
+                    in_flight = looker._work({"harness": target.harness, "native_id": target.native_id})["in_flight"]
+                ended = looker._ended_turns({"harness": target.harness, "native_id": target.native_id},
+                                            state in ("idle", "loaded"), in_flight, {})
+                looker._close(target, ended)
+            finally:
+                if looker is not self:
+                    looker.close()
+        except Exception:  # noqa: BLE001 - tidying the ledger never fails the watch it follows.
+            pass
+
+    def _blocked_at(self, member, probe, in_flight, turns=None):
+        """Why a member is not getting on, when that can be shown: {"reason_code", "evidence", "observed_at"}.
+        turns holds the turn_status answers already asked in this look."""
         state = probe.get("state")
         if state == "live:blocked":
             return {"reason_code": "needs-input", "evidence": probe.get("reason"), "observed_at": _now()}
@@ -2729,9 +2842,7 @@ class Service:
                         and _QUEUED_GRACE <= (item["age_seconds"] or 0) <= _QUEUED_WINDOW), None)
         if waiting and state in ("live:idle", "live:loaded", "offline") \
                 and getattr(adapter, "supports_turn_status", False) is True:
-            asked = _activity(waiting["sent_at"])
-            turn = adapter.turn_status(member["native_id"], waiting["client_user_message_id"],
-                                       since=asked.timestamp() if asked else None, timeout=_QUEUED_PROBE_TIMEOUT)
+            turn = self._turn(adapter, member, waiting, {} if turns is None else turns)
             # Only a complete look that found no turn with the message counts; a failed look says nothing.
             if turn and turn.get("status") == "absent":
                 return {"reason_code": "queued-not-started", "observed_at": _now(),
@@ -2751,8 +2862,9 @@ class Service:
     def supervise(self, dispatch_id, timeout=_SUPERVISE_TIMEOUT, interval=5.0, start_grace=_WAIT_DISPATCH_START_GRACE):
         """Wait until a dispatch's target settles. Tell the sender unless the target already reported.
 
-        A target that cannot be observed is never reported as stopped: the sender is told once that no stop
-        notice will follow. A target waiting at an approval or question is reported once, and watched on.
+        A target that cannot be observed is never reported as stopped: unless it answers within a while, the
+        sender is told once that no stop notice will follow. A target waiting at an approval or question is
+        reported once, and watched on. An application mailbox has no turn, so its sender is told nothing.
         """
         with self.store.snapshot():
             row = self._dispatch(dispatch_id)
@@ -2801,6 +2913,12 @@ class Service:
                     if read:
                         result["read"] = read
                         self._log({"event": "read", "target": str(target), **read})
+                    self._settle_turns(target, state)
+            if unobserved:
+                # Its end cannot be seen, but its answer can. A session that is reached only through its mail
+                # (Claude Code) often answers soon after it reads: a letter saying it cannot be observed would
+                # then follow the answer it already gave.
+                self._await_answer(dispatch_id, target, sender, min(timeout, _UNOBSERVED_GRACE), interval)
             # The last visible message comes from the session's history, whoever observed the end.
             with self.store.snapshot():
                 member = self._wait_targets([str(target)])[0]
@@ -2904,10 +3022,22 @@ class Service:
                 return "timeout", host
             self.sleep(min(interval, max(0.0, deadline - now)))
 
-    def _answer(self, dispatch_id, target, sender):
+    def _await_answer(self, dispatch_id, target, sender, timeout, interval):
+        """Look for target's answer to dispatch_id (as _answer) until it comes or timeout seconds pass."""
+        deadline = self.clock() + timeout
+        while True:
+            with self._ledger() as db:
+                if self._answer(dispatch_id, target, sender, db) is not None:
+                    return True
+            now = self.clock()
+            if now >= deadline:
+                return False
+            self.sleep(min(interval, deadline - now))
+
+    def _answer(self, dispatch_id, target, sender, db=None):
         """The first report of target to sender, or answer to dispatch_id, written since that dispatch and able
         to reach the sender, or None. A report or reply that failed on the way does not count."""
-        return self.store.db.execute(
+        return (db or self.store.db).execute(
             "SELECT dispatch_id FROM dispatches WHERE host=? "
             "AND (kind IN ('done','failed') OR (reply_to=? AND kind!='settled')) "
             "AND rowid > (SELECT rowid FROM dispatches WHERE dispatch_id=?) "
@@ -3082,6 +3212,7 @@ class Service:
                     if state not in _READ_ENDS:
                         return {**result, "status": state}
                     read = self._settle_read(target) or {"status": "unsupported"}
+                    self._settle_turns(target, state)
                     result.update(rounds=result["rounds"] + 1, status=read["status"], read=read)
                     self._log({"event": "read", "target": str(target), **read})
                     again = self._delivered(target) != before

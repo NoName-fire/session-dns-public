@@ -325,6 +325,7 @@ def _build_parser():
     inbox.add_argument("--all", action="store_true", help="include mail already read with check")
     inbox.add_argument("--limit", type=int, default=20, metavar="N", help="maximum number of messages (default: 20)")
     inbox.add_argument("--since", metavar="ID", help="only messages written after this one, oldest first")
+    inbox.add_argument("--full", action="store_true", help="with --sent: whole bodies instead of one-line previews")
 
     reply = command(commands, "reply", "Answer a message addressed to the caller", "reply")
     reply.add_argument("message_id", metavar="ID", help="message ID from check or inbox")
@@ -840,7 +841,20 @@ def _watch_line(watch):
     return f"{name}: {watch.get('status') or 'started'}, log {watch['log']}"
 
 
-def _message_text(message, sent=False):
+# How much of a body a preview line of sent mail shows.
+_PREVIEW = 100
+
+
+def _preview(body):
+    """The first line of a body, shortened to one line of _PREVIEW characters at most."""
+    text = (body or "").strip()
+    line = _one_line(text.split("\n", 1)[0])
+    if len(line) > _PREVIEW:
+        return line[:_PREVIEW - 1] + "…"
+    return line + (" …" if "\n" in text else "")
+
+
+def _message_text(message, sent=False, full=True):
     peer = f"to {message['to']}" if sent else f"from {message.get('from') or 'terminal'}"
     heading = f"[{message['kind']}] {peer} at {message['created_at']} | id {message['id']}"
     if message.get("reply_to"):
@@ -849,7 +863,11 @@ def _message_text(message, sent=False):
         heading += f" | {message['form']}, {message['delivery_status']}"
     if message.get("read_at"):
         heading += f" | read {message['read_at']}"
-    lines = [heading, message.get("body") or "(body not stored)"]
+    if message.get("body") is None:
+        body = "(body not stored)"
+    else:
+        body = message["body"] if full else _preview(message["body"])
+    lines = [heading, body]
     if not sent and message.get("reply_command"):
         lines.append(f"Reply: {message['reply_command']}")
     return "\n".join(lines)
@@ -875,11 +893,15 @@ def _deferred(refused):
     return f"harness refused ({code}" + (f": {message}" if message else "") + "), notice deferred"
 
 
-def _inbox_result(result):
+def _inbox_result(result, full=False):
     messages = result["messages"]
     if not messages:
         return "No messages"
-    return "\n\n".join(_message_text(message, sent=result.get("sent")) for message in messages)
+    sent = result.get("sent")
+    # Sent mail is the caller's own text: one line each is enough to find a message again.
+    text = ("\n" if sent and not full else "\n\n").join(
+        _message_text(message, sent=sent, full=full or not sent) for message in messages)
+    return text + ("\n\nWhole bodies: session-dns inbox --sent --full, or --json." if sent and not full else "")
 
 
 def _nudge_result(result):
@@ -1034,7 +1056,8 @@ def _spawn_cancel_result(result):
 
 
 def _dispatches(result):
-    return "\n".join(_receipt(receipt) for receipt in result["dispatches"]) or "No dispatches"
+    # A listing is a record, not a send just made: no row gets a next step.
+    return "\n".join(_receipt(receipt, next_line=False) for receipt in result["dispatches"]) or "No dispatches"
 
 
 def _version_result(result):
@@ -1201,6 +1224,7 @@ def main(argv=None):
     if operation == "on":
         arguments["json_output"] = json_output
     watch = arguments.pop("watch", None)
+    full = arguments.pop("full", False)
     if watch is not None:
         try:
             config = Config.from_env(db=db, host=host)
@@ -1235,7 +1259,10 @@ def main(argv=None):
         print(_json(result))
     else:
         format_result = _FORMATTERS.get(operation)
-        print(format_result(result) if format_result else _json(result, indent=2))
+        if operation == "inbox":
+            print(_inbox_result(result, full=full))
+        else:
+            print(format_result(result) if format_result else _json(result, indent=2))
 
     if operation == "ask":
         return ASK_EXIT[result["status"]]

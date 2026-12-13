@@ -733,12 +733,20 @@ class MailboxTests(unittest.TestCase):
                                                     f"{third['dispatch_id']}.\nLast message: still compiling")
         self.bridge.probe.return_value = {"state": "unknown", "reason": "down"}
         fourth = self.lead.send("worker", "unreachable")
+        self.fake_clock(self.lead)
         self.assertEqual(self.lead.supervise(fourth["dispatch_id"], interval=0.01)["status"], "unobserved")
         anonymous = Service(self.config)
         self.addCleanup(anonymous.close)
         anonymous.adapters["codex"] = self.bridge
         fifth = anonymous.send("codex:worker", "anonymous")
         self.assertEqual(self.lead.supervise(fifth["dispatch_id"])["status"], "no_sender")
+
+    @staticmethod
+    def fake_clock(service):
+        """A clock that moves only when the service sleeps."""
+        clock = [0.0]
+        service.clock, service.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        return clock
 
     def test_offline_ends_a_turn_only_after_the_target_was_seen_live(self):
         self.lead.view = MagicMock()
@@ -747,8 +755,11 @@ class MailboxTests(unittest.TestCase):
         dispatch = self.lead.send("worker", "work")
         self.bridge.probe.side_effect = None
         self.bridge.probe.return_value = {"state": "offline", "reason": "not loaded"}
-        result = self.lead.supervise(dispatch["dispatch_id"], timeout=5, interval=0.01, start_grace=0)
+        clock = self.fake_clock(self.lead)
+        result = self.lead.supervise(dispatch["dispatch_id"], timeout=1800, interval=5, start_grace=0)
         self.assertEqual((result["status"], result["error"]["code"]), ("unobserved", "offline_unobserved"))
+        # It looked for an answer for a while before it said so.
+        self.assertEqual(clock[0], 900.0)
         # The sender is told once that no stop notice follows.
         self.assertEqual(result["settled"]["body"], (
             f"a/worker cannot be observed after message {dispatch['dispatch_id']}: codex reports codex:worker "
@@ -1511,6 +1522,81 @@ class MailboxTests(unittest.TestCase):
         letter = app.supervise(again, timeout=5, interval=0.01, start_grace=0)["settled"]
         self.assertEqual((letter["kind"], letter["target_native_id"], letter["delivery_status"]),
                          ("settled", "hud", "stored"))
+
+    def test_work_in_flight_ends_with_the_turn_that_carried_it(self):
+        self.bridge.supports_turn_status = True
+        clients = iter(["m1", "m2", "m3", "m4", "m5", "m4"])
+        self.bridge.send.side_effect = lambda *_, **__: {"status": "queued", "queue_id": "q",
+                                                          "clientUserMessageId": next(clients)}
+        first, second, third = (self.lead.send("worker", text)["dispatch_id"] for text in ("one", "two", "three"))
+
+        def flight():
+            return [item["dispatch_id"] for item in self.lead.tree("worker")["roots"][0]["in_flight"]]
+        self.assertEqual(flight(), [third, second, first])
+        # The newest never started; the one before ran to its end, so it and every message queued before it are
+        # past. Finding the stuck one still works, without asking about it twice.
+        turns = {"m3": {"turn_id": None, "status": "absent"}, "m2": {"turn_id": "t2", "status": "completed"}}
+        self.bridge.turn_status.side_effect = lambda native, client, **_: turns[client]
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        with patch("session_dns.service._QUEUED_GRACE", 0):
+            node = self.lead.tree("worker", live=True)["roots"][0]
+        self.assertEqual([item["dispatch_id"] for item in node["in_flight"]], [third])
+        self.assertEqual(node["blocked"]["reason_code"], "queued-not-started")
+        self.assertEqual([call.args[1] for call in self.bridge.turn_status.call_args_list], ["m3", "m2"])
+        # Recorded, so a plain tree, which asks no harness, agrees.
+        self.assertEqual(flight(), [third])
+        # A turn that is still running keeps its message in flight; a look that fails proves nothing.
+        turns["m3"] = {"turn_id": "t3", "status": "inProgress"}
+        self.lead.tree("worker", live=True)
+        turns["m3"] = None
+        self.lead.tree("worker", live=True)
+        self.assertEqual(flight(), [third])
+        # A wait that sees the turn end closes it too.
+        turns["m3"] = {"turn_id": "t3", "status": "completed"}
+        with patch("session_dns.service._WAIT_DISPATCH_START_GRACE", 0.0):
+            self.lead.wait(["worker"], timeout=5, interval=0.01)
+        self.assertEqual(flight(), [])
+        # A message merged into an older queue entry ends with that entry, not with what was queued after it.
+        fourth, fifth, merged = (self.lead.send("worker", text)["dispatch_id"] for text in ("four", "five", "six"))
+        turns.update(m4={"turn_id": "t4", "status": "completed"}, m5={"turn_id": None, "status": "absent"})
+        self.lead.tree("worker", live=True)
+        self.assertEqual(flight(), [fifth])
+
+    def test_without_turn_status_work_ends_once_the_idle_history_shows_it(self):
+        one, two = (self.lead.send("worker", text)["dispatch_id"] for text in ("one", "two"))
+        history = {"messages": [{"role": "user", "text": f"[session-dns] task {one} from a/lead.\n\none"},
+                                {"role": "assistant", "text": "done"}]}
+        with patch.object(Service, "read", return_value=history) as read:
+            self.bridge.probe.return_value = {"state": "live:running"}
+            node = self.lead.tree("worker", live=True)["roots"][0]
+            read.assert_not_called()
+            self.bridge.probe.return_value = {"state": "live:idle"}
+            node = self.lead.tree("worker", live=True)["roots"][0]
+        self.assertEqual([item["dispatch_id"] for item in node["in_flight"]], [two])
+        self.assertEqual([item["dispatch_id"] for item in self.lead.tree("worker")["roots"][0]["in_flight"]], [two])
+
+    def test_a_target_that_cannot_be_observed_has_time_to_answer_before_its_sender_is_told(self):
+        self.idle_view(self.lead)
+        claude = self.open(CLAUDE)
+        dispatch = self.lead.send("claude", "review it", form="wake")["dispatch_id"]
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if clock[0] == 60:
+                claude.reply(dispatch, "looks fine")
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), sleep
+        result = self.lead.supervise(dispatch, interval=5)
+        self.assertEqual((result["status"], result["error"]["code"], clock[0]), ("unobserved", "unsupported_wait", 60))
+        self.assertIn("report", result)
+        self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM dispatches WHERE kind='settled'")
+                         .fetchone()[0], 0)
+        # Without an answer the sender is told once, after the while.
+        second = self.lead.send("claude", "and this", form="wake")["dispatch_id"]
+        clock[0] = 0.0
+        result = self.lead.supervise(second, interval=5)
+        self.assertEqual(clock[0], 900)
+        self.assertTrue(result["settled"]["body"].startswith(f"a/claude cannot be observed after message {second}"))
 
 
 class FakeQueue:
