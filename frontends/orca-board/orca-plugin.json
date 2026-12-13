@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "session-dns-board",
   "name": "session-dns board",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Board of the owner's multi-agent teams, from the local session-dns CLI; can open a member's session.",
   "engines": {
     "orca": ">=1.4.248"

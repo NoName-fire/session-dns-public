@@ -40,6 +40,7 @@ test('board.open resolves from the worker snapshot and runs only the planned com
   writeFileSync(script, `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(tree)}\nEOF\n`)
   chmodSync(script, 0o755)
   const ran: unknown[] = []
+  main.opener.claudeSessions = () => new Map()
   main.opener.execute = async (plan) => {
     ran.push(plan)
     return { ok: true, message: 'ok' }
@@ -68,6 +69,7 @@ test('board.open resolves from the worker snapshot and runs only the planned com
     assert.deepEqual(worker.refusals, [])
   } finally {
     main.opener.execute = null
+    main.opener.claudeSessions = null
     await worker.deactivate()
     rmSync(dir, { recursive: true, force: true })
   }

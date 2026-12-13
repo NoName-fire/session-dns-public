@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildCodexUrl, discoveredCodexHosts, executePlan, findNode, parseCodexHosts, resolveExecutable, resolveOpen } from '../lib/open.mjs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { buildClaudeUrl, buildCodexUrl, claudeDesktopSessions, discoveredCodexHosts, executePlan, findNode, parseCodexHosts, resolveExecutable, resolveOpen } from '../lib/open.mjs'
 import { buildBoard } from '../lib/rows.mjs'
 
 const U1 = '11111111-1111-1111-1111-111111111111'
@@ -97,6 +100,8 @@ test('a host id in the settings is always percent-encoded', () => {
 
 test('3. everything else gives a short Chinese reason', () => {
   assert.match(resolveOpen(node({ native: 'claude:x' }), mac).reason, /Claude Code/)
+  assert.match(resolveOpen(node({ native: `claude:${U1}` }), mac).reason, /桌面应用里没有/)
+  assert.match(resolveOpen(node({ native: `claude:${U1}`, shown: 'herdr p1' }), mac).reason, /herdr/)
   assert.match(resolveOpen(node({ native: 'agy:x', shown: 'herdr p1' }), mac).reason, /herdr/)
   for (const h of ['agy', 'dsh', 'kimi', 'other']) {
     const plan = resolveOpen(node({ native: `${h}:x` }), mac)
@@ -241,4 +246,67 @@ test('discoveredCodexHosts: a machine with a plain SSH destination gets the disc
   ])
   assert.deepEqual([...hosts], [['beta', 'remote-ssh-discovered:beta-box']])
   assert.equal(discoveredCodexHosts(undefined).size, 0)
+})
+
+const L1 = 'local_aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+const L2 = 'local_bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+const L3 = 'local_cccccccc-cccc-cccc-cccc-cccccccccccc'
+
+test('buildClaudeUrl: only from a desktop session id', () => {
+  assert.equal(buildClaudeUrl(L1), `claude://claude.ai/epitaxy/${L1}`)
+  for (const bad of [U1, `local_${U1}/x`, `${L1}?a=b`, 'local_', '', null, undefined, 7]) assert.equal(buildClaudeUrl(bad), null)
+})
+
+test('claudeDesktopSessions: maps Claude Code ids to desktop ids, read-only and forgiving', () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-claude-'))
+  try {
+    const dir = join(root, 'acct', 'org')
+    mkdirSync(dir, { recursive: true })
+    const put = (name, data) => writeFileSync(join(dir, name), typeof data === 'string' ? data : JSON.stringify(data))
+    // L1 runs U1 now and ran U2 before; L2 runs U2 now; L3 is archived and also claims U1 as current, more recently.
+    put(`${L1}.json`, { cliSessionId: U1, priorCliSessionIds: [U2, 'not-an-id', 5], lastActivityAt: 100, isArchived: false })
+    put(`${L2}.json`, { cliSessionId: U2.toUpperCase(), lastActivityAt: '1970-01-01T00:00:00.050Z' })
+    put(`${L3}.json`, { cliSessionId: U1, lastActivityAt: 900, isArchived: true })
+    put('local_broken.json', '{')
+    put(`${L3.replace('c', 'd')}.json`, 'not json')
+    put('notes.json', { cliSessionId: U1 })
+    writeFileSync(join(root, 'acct', 'stray-file'), 'x')
+    const found = claudeDesktopSessions({ platform: 'darwin', root })
+    assert.deepEqual([...found].sort(), [[U1, L1], [U2, L2]])
+    assert.equal(claudeDesktopSessions({ platform: 'linux', root }).size, 0)
+    assert.equal(claudeDesktopSessions({ platform: 'darwin', root: join(root, 'missing') }).size, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('3. a local Claude Code session the desktop app shows opens with the app link', () => {
+  const claudeSessions = new Map([[U1, L1]])
+  const ctx = { ...mac, claudeSessions }
+  assert.deepEqual(resolveOpen(node({ native: `claude:${U1}` }), ctx), { kind: 'url', url: `claude://claude.ai/epitaxy/${L1}` })
+  assert.deepEqual(resolveOpen(node({ native: `claude:${U1.toUpperCase()}` }), ctx).kind, 'url')
+  // An Orca terminal still wins, another platform has no opener, another machine's session has no link.
+  assert.equal(resolveOpen(node({ native: `claude:${U1}`, shown: 'orca term_1' }), ctx).kind, 'orca-terminal')
+  assert.match(resolveOpen(node({ native: `claude:${U1}` }), { ...ctx, platform: 'linux' }).reason, /macOS/)
+  assert.equal(resolveOpen(node({ native: `claude:${U1}` }), { ...ctx, machine: betaSection }).kind, 'none')
+  assert.equal(resolveOpen(node({ ref: 'beta:a/b', native: `beta:claude:${U1}`, remote: true }), ctx).kind, 'none')
+  assert.equal(resolveOpen(node({ native: `claude:${U2}` }), ctx).kind, 'none')
+  // A map entry that is not a desktop id never becomes a URL.
+  assert.equal(resolveOpen(node({ native: `claude:${U1}` }), { ...mac, claudeSessions: new Map([[U1, 'x; rm -rf /']]) }).kind, 'none')
+  const entries = [{ name: 'local', kind: 'local', snapshot: { schema_version: 1, host: 'alpha', roots: [node({ ref: 'demo/cl', native: `claude:${U1}` })] }, fetchedAt: 1, error: null }]
+  assert.equal(buildBoard(entries, { claudeSessions, platform: 'darwin' }).machines[0].rooms[0].members[0].openable, true)
+  assert.equal(buildBoard(entries, { platform: 'darwin' }).machines[0].rooms[0].members[0].openable, false)
+})
+
+test('executePlan: a Claude link runs open, look-alikes run nothing', async () => {
+  const { calls, execFile } = fakeExec()
+  const url = `claude://claude.ai/epitaxy/${L1}`
+  const res = await executePlan({ kind: 'url', url }, { execFile, env: {} })
+  assert.equal(res.ok, true)
+  assert.match(res.message, /Claude/)
+  assert.deepEqual(calls.map((c) => [c.cmd, c.args]), [['/usr/bin/open', [url]]])
+  for (const bad of [`claude://claude.ai/epitaxy/${L1}?x=1`, `claude://example.com/epitaxy/${L1}`, `claude://claude.ai/other/${L1}`, `claude://claude.ai/epitaxy/${U1}`]) {
+    assert.equal((await executePlan({ kind: 'url', url: bad }, { execFile, env: {} })).ok, false)
+  }
+  assert.equal(calls.length, 1)
 })

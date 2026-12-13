@@ -10,11 +10,12 @@ Orca 右侧栏插件，显示 `session-dns` 的多 agent 团队：每台机器�
   - `session-dns machine list --json`
   - `session-dns on <name> -- tree --json --live`（对每台已登记机器）
 - 不显示 `status_note` 或任何消息正文。
-- 不再是严格只读：除刷新外，还有一个操作，打开成员的会话（选中成员行后按回车，或双击；名字后带 `›` 的行可以打开）。为此最多运行两条命令，且只在你操作时运行：
+- 不再是严格只读：除刷新外，还有一个操作，打开成员的会话（选中成员行后按回车，或双击；名字后带 `›` 的行可以打开）。为此只运行下面几种命令，且只在你操作时运行：
   - `orca terminal switch --terminal <句柄>`：该成员在本机 Orca 终端里显示时（`shown` 为 `orca <句柄>`），让 Orca 显示那个终端。
+  - `/usr/bin/open claude://claude.ai/epitaxy/local_<uuid>`（仅 macOS）：本机 Claude 桌面应用里显示的 Claude Code 会话。桌面应用自己的会话编号和 Claude Code 的会话 ID 不同，工作进程每次本机刷新时只读桌面应用的会话文件（`~/Library/Application Support/Claude/claude-code-sessions/*/*/local_<uuid>.json` 里的 `cliSessionId`）来对应，从不写入；这是应用的私有格式，读不懂的文件直接跳过。
   - `/usr/bin/open codex://threads/<uuid>`（仅 macOS）：Codex 会话。其他机器上的成员再加 `?hostId=<主机ID>`，主机 ID 默认按 `machine list` 里那台机器的 SSH 目的地推出（`remote-ssh-discovered:<目的地>`），设置 `codexHosts` 里有对应项时以设置为准。
 - 面板只告诉工作进程机器名和成员的 `ref`；工作进程在自己保存的快照里查出该成员，自己决定运行哪条命令。面板给的 ID 或 URL 一概不用。句柄和 UUID 先过严格格式检查，主机 ID 经 `encodeURIComponent`。
-- Claude Code、agy、DSH、kimi，以及显示在 Orca 以外前端的会话，暂时没有链接可打开；点击只会提示原因。Claude Code 的 `claude --desktop --resume` 只能在交互终端里用，并且拒绝正在运行的会话，所以没有采用。
+- 开在终端里或其他机器上的 Claude Code 会话、agy、DSH、kimi，以及显示在 Orca 以外前端的会话，暂时没有链接可打开；点击只会提示原因。Claude Code 的 `claude --desktop --resume` 只能在交互终端里用，并且拒绝正在运行的会话，所以没有采用。
 
 ## 设置
 

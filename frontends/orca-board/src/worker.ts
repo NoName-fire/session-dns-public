@@ -1,12 +1,13 @@
 // Worker: runs `session-dns tree --json --live` (and the same on each listed machine),
 // keeps the last good snapshot per machine and serves the shaped board to the panel and the
 // status bar. It sends nothing to any terminal or agent and uses no network of its own. Its only
-// action besides refreshing is opening a session: `orca terminal switch` or `open codex://threads/...`,
+// action besides refreshing is opening a session: `orca terminal switch`, or `open` with a Codex or Claude
+// desktop link (for Claude it reads, never writes, the desktop app's own session files to find the link),
 // chosen from its own snapshot (the panel sends only a machine name and a ref).
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Board, OpenResult } from './protocol'
 // @ts-ignore
-import { executePlan, findNode, resolveOpen } from '../lib/open.mjs'
+import { claudeDesktopSessions, executePlan, findNode, resolveOpen } from '../lib/open.mjs'
 // @ts-ignore plain ESM helpers without typings
 import { buildBoard, statusBarOf } from '../lib/rows.mjs'
 // @ts-ignore
@@ -17,7 +18,10 @@ import { clampSeconds, createCollector } from '../lib/collect.mjs'
 let stopper: (() => void) | null = null
 
 /** Test seam: replaces the command runner so no real command runs. */
-export const opener: { execute: ((plan: unknown) => Promise<OpenResult>) | null } = { execute: null }
+export const opener: { execute: ((plan: unknown) => Promise<OpenResult>) | null; claudeSessions: (() => Map<string, string>) | null } = {
+  execute: null,
+  claudeSessions: null
+}
 
 export default function activate(orca: OrcaWorkerApi): void {
   const store = createStore()
@@ -36,15 +40,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   let codexHosts: Map<string, string> = new Map()
+  let claudeSessions: Map<string, string> = new Map()
   const rebuild = (refreshedAt: number | null): void => {
-    board = buildBoard(store.list(), { refreshedAt, codexHosts })
+    board = buildBoard(store.list(), { refreshedAt, codexHosts, claudeSessions })
   }
 
   const collector = createCollector({
     store,
     getSettings: readSettings,
+    scanClaude: () => (opener.claudeSessions ?? claudeDesktopSessions)(),
     onChange: async () => {
-      codexHosts = (await collector.settings()).codexHosts
+      const cfg = await collector.settings()
+      codexHosts = cfg.codexHosts
+      claudeSessions = cfg.claudeSessions
       rebuild(Date.now())
       orca.panels.post('board.updated', board)
       const bar = statusBarOf(board)
@@ -90,8 +98,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const entry = store.list().find((e: { name: string; kind: string }) => e.name === name && e.kind === kind)
     const node = entry && entry.snapshot ? findNode(entry.snapshot, ref, occurrence) : null
     if (!entry || !node) return { ok: false, message: '快照里找不到这个成员，请先刷新' }
-    const hosts = (await collector.settings()).codexHosts
-    const plan = resolveOpen(node, { machine: { kind: entry.kind, name: entry.name }, codexHosts: hosts, platform: process.platform })
+    const cfg = await collector.settings()
+    const plan = resolveOpen(node, { machine: { kind: entry.kind, name: entry.name }, codexHosts: cfg.codexHosts, claudeSessions: cfg.claudeSessions, platform: process.platform })
     if (plan.kind === 'none') return { ok: false, message: plan.reason }
     const result = await (opener.execute ?? executePlan)(plan)
     if (!result.ok) orca.log(`open failed: ${plan.kind}`)
@@ -105,8 +113,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     // New cadence or command: restart both loops (an in-flight run finishes first).
     if (localTimer) clearTimeout(localTimer)
     if (remoteTimer) clearTimeout(remoteTimer)
-    void collector.settings().then((cfg: { codexHosts: Map<string, string> }) => {
+    void collector.settings().then((cfg: { codexHosts: Map<string, string>; claudeSessions: Map<string, string> }) => {
       codexHosts = cfg.codexHosts
+      claudeSessions = cfg.claudeSessions
       rebuild(board.refreshedAt)
       orca.panels.post('board.updated', board)
     })

@@ -1,9 +1,9 @@
 // Decides how to open a member's session and runs the one command that does it.
 // `resolveOpen` is pure; `executePlan` takes an injected `execFile`. No Orca imports.
 // Nothing here ever sends text to a session: the only commands are `orca terminal switch`
-// and macOS `open codex://threads/...`.
+// and macOS `open` with a `codex://threads/...` or `claude://claude.ai/epitaxy/local_...` link.
 import { execFile as nodeExecFile } from 'node:child_process'
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
 import { childEnv } from './collect.mjs'
@@ -18,7 +18,71 @@ const HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 // What buildCodexUrl can produce: a UUID and an optional percent-encoded host id.
 const CODEX_URL_RE = /^codex:\/\/threads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\?hostId=[A-Za-z0-9._%-]{1,400})?$/
 
+// The Claude desktop app's own link to one of its sessions.
+const LOCAL_ID_RE = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const CLAUDE_URL_RE = /^claude:\/\/claude\.ai\/epitaxy\/local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const CLAUDE_SCAN_FILES = 2000
+export const CLAUDE_SCAN_BYTES = 2 * 1024 * 1024
+
 const none = (reason) => ({ kind: 'none', reason })
+
+/** Only from a validated desktop session id. Null otherwise. */
+export function buildClaudeUrl(localId) {
+  return typeof localId === 'string' && LOCAL_ID_RE.test(localId) ? `claude://claude.ai/epitaxy/${localId}` : null
+}
+
+/**
+ * The Claude desktop app keeps one small JSON file per session it shows, named after its own session
+ * id (`local_<uuid>.json`) and holding the Claude Code session id it runs (`cliSessionId`, earlier ones
+ * in `priorCliSessionIds`). This reads those files and nothing else, never writes, and skips whatever
+ * it does not recognise: the format is the app's own and may change.
+ * Returns Map(Claude Code session id -> desktop session id). For an id found in several files the
+ * session that runs it now wins over one that ran it earlier, a live one over an archived one, then
+ * the most recently active.
+ */
+export function claudeDesktopSessions({ platform = process.platform, home = homedir(), root = null, fs = { readdirSync, readFileSync, statSync } } = {}) {
+  const sessions = new Map()
+  if (platform !== 'darwin') return sessions
+  const base = root || join(home, 'Library', 'Application Support', 'Claude', 'claude-code-sessions')
+  const list = (dir) => {
+    try {
+      return fs.readdirSync(dir).filter((n) => typeof n === 'string' && !n.startsWith('.'))
+    } catch {
+      return []
+    }
+  }
+  const files = []
+  for (const a of list(base)) {
+    for (const b of list(join(base, a))) {
+      for (const name of list(join(base, a, b))) {
+        if (name.endsWith('.json') && LOCAL_ID_RE.test(name.slice(0, -5))) files.push([join(base, a, b, name), name.slice(0, -5)])
+      }
+    }
+  }
+  const best = new Map()
+  for (const [file, local] of files.slice(0, CLAUDE_SCAN_FILES)) {
+    let data
+    try {
+      if (fs.statSync(file).size > CLAUDE_SCAN_BYTES) continue
+      data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch {
+      continue
+    }
+    if (!data || typeof data !== 'object') continue
+    const at = typeof data.lastActivityAt === 'number' ? data.lastActivityAt : Date.parse(String(data.lastActivityAt ?? ''))
+    const base_rank = (data.isArchived === true ? 0 : 1) * 1e15 + (Number.isFinite(at) ? at : 0)
+    const offer = (id, rank) => {
+      if (typeof id !== 'string' || !UUID_RE.test(id)) return
+      const key = id.toLowerCase()
+      const seen = best.get(key)
+      if (!seen || rank > seen.rank) best.set(key, { local, rank })
+    }
+    offer(data.cliSessionId, base_rank + 2e15)
+    for (const id of Array.isArray(data.priorCliSessionIds) ? data.priorCliSessionIds : []) offer(id, base_rank)
+  }
+  for (const [id, hit] of best) sessions.set(id, hit.local)
+  return sessions
+}
 
 /** `mini=remote-ssh-discovered:example-host`, separated by commas or newlines -> Map(machine -> host id). */
 export function parseCodexHosts(text) {
@@ -81,10 +145,11 @@ export function findNode(snapshot, ref, occurrence = 0) {
 
 /**
  * node: one tree node. machine: { kind: 'local' | 'remote', name } is the section it came from.
- * codexHosts: Map(machine -> host id). platform: process.platform.
+ * codexHosts: Map(machine -> host id). claudeSessions: Map(Claude Code session id -> desktop session id).
+ * platform: process.platform.
  * Returns { kind: 'orca-terminal', handle } | { kind: 'url', url } | { kind: 'none', reason }.
  */
-export function resolveOpen(node, { machine = { kind: 'local', name: 'local' }, codexHosts = new Map(), platform = process.platform } = {}) {
+export function resolveOpen(node, { machine = { kind: 'local', name: 'local' }, codexHosts = new Map(), claudeSessions = new Map(), platform = process.platform } = {}) {
   if (!node || typeof node !== 'object') return none('快照里找不到这个成员，请先刷新')
   const ref = typeof node.ref === 'string' ? node.ref : ''
   const remoteRow = node.remote === true
@@ -125,11 +190,19 @@ export function resolveOpen(node, { machine = { kind: 'local', name: 'local' }, 
     return url ? { kind: 'url', url } : none('Codex 链接无法生成')
   }
 
-  // 3. No link known yet. Claude Code's `claude --desktop --resume <id>` needs an interactive terminal and
-  // refuses a session that is running anywhere, so it cannot bring a live session to the front.
+  // 3. A Claude Code session that the Claude desktop app on this machine shows: the app's own link.
+  // (`claude --desktop --resume <id>` is no alternative: it needs an interactive terminal and refuses a
+  // session that is running anywhere.)
   const frontend = isLocal && shown ? shown.split(' ')[0] : ''
+  if (harness === 'claude' && isLocal) {
+    const url = UUID_RE.test(id) ? buildClaudeUrl(claudeSessions.get(id.toLowerCase())) : null
+    if (url) return platform === 'darwin' ? { kind: 'url', url } : none('只能在 macOS 上打开 Claude 桌面应用的链接')
+    if (!frontend) return none('Claude 桌面应用里没有这个 Claude Code 会话，开在终端里的会话没有链接可打开')
+  }
+
+  // 4. No link known.
   if (frontend) return none(`这个会话显示在 ${frontend}，暂时没有可打开的链接`)
-  if (harness === 'claude') return none('Claude Code 没有提供从外部切到指定会话的方式')
+  if (harness === 'claude') return none('其他机器上的 Claude Code 会话没有链接可打开')
   return none('这类会话暂时没有可打开的链接')
 }
 
@@ -168,15 +241,16 @@ function run(command, args, { execFile, env }) {
   })
 }
 
-/** Runs a plan from resolveOpen. Re-validates it, so only the two known commands can ever run. */
+/** Runs a plan from resolveOpen. Re-validates it, so only the known commands can ever run. */
 export async function executePlan(plan, { execFile = nodeExecFile, env = childEnv(), resolveExe = (n) => resolveExecutable(n, { env }) } = {}) {
   if (plan && plan.kind === 'orca-terminal' && typeof plan.handle === 'string' && HANDLE_RE.test(plan.handle)) {
     const res = await run(resolveExe('orca'), ['terminal', 'switch', '--terminal', plan.handle], { execFile, env })
     return res.ok ? { ok: true, message: '已请求 Orca 显示该终端' } : { ok: false, message: `切换终端失败: ${res.error}` }
   }
-  if (plan && plan.kind === 'url' && typeof plan.url === 'string' && CODEX_URL_RE.test(plan.url)) {
+  const app = plan && plan.kind === 'url' && typeof plan.url === 'string' ? (CODEX_URL_RE.test(plan.url) ? 'Codex' : CLAUDE_URL_RE.test(plan.url) ? 'Claude' : '') : ''
+  if (app) {
     const res = await run(MAC_OPEN, [plan.url], { execFile, env })
-    return res.ok ? { ok: true, message: '已请求 Codex 打开该会话' } : { ok: false, message: `打开 Codex 失败: ${res.error}` }
+    return res.ok ? { ok: true, message: `已请求 ${app} 打开该会话` } : { ok: false, message: `打开 ${app} 失败: ${res.error}` }
   }
   return { ok: false, message: plan && plan.kind === 'none' && plan.reason ? plan.reason : '没有可执行的打开方式' }
 }

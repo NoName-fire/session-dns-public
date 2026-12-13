@@ -118,12 +118,14 @@ export function clampSeconds(value, fallback, minimum = 10) {
  * One board refresher. `local` and `remote` loops each never overlap themselves; a caller that
  * arrives while one is running awaits the running one. `onChange(store)` fires after each loop.
  */
-export function createCollector({ store, getSettings, onChange, execFile, now = () => Date.now() }) {
+export function createCollector({ store, getSettings, onChange, execFile, now = () => Date.now(), scanClaude = () => new Map() }) {
   let localRun = null
   let remoteRun = null
   let lastRefresh = null
   // Codex host ids derived from the machine list; an entry in the codexHosts setting wins over them.
   let discovered = new Map()
+  // Claude Code session id -> Claude desktop session id, re-read with each local refresh.
+  let claudeSessions = new Map()
 
   const settings = async () => {
     const s = (await getSettings()) || {}
@@ -132,7 +134,8 @@ export function createCollector({ store, getSettings, onChange, execFile, now = 
       includeMachines: s.includeMachines !== false,
       refreshSeconds: clampSeconds(s.refreshSeconds, 30),
       remoteRefreshSeconds: clampSeconds(s.remoteRefreshSeconds, 90),
-      codexHosts: new Map([...discovered, ...parseCodexHosts(s.codexHosts)])
+      codexHosts: new Map([...discovered, ...parseCodexHosts(s.codexHosts)]),
+      claudeSessions
     }
   }
 
@@ -142,6 +145,12 @@ export function createCollector({ store, getSettings, onChange, execFile, now = 
       try {
         const cfg = await settings()
         const res = await collectLocal({ command: cfg.command, execFile })
+        try {
+          const found = scanClaude()
+          claudeSessions = found instanceof Map ? found : new Map()
+        } catch {
+          claudeSessions = new Map()
+        }
         store.record('local', 'local', res, now())
         lastRefresh = now()
       } catch (err) {

@@ -146,7 +146,7 @@ function sumTotals(rooms) {
  *   snapshot: last good parsed tree (or null); error: newest failure message (or null).
  * Returns the view model the panel renders and the status bar summarises.
  */
-export function buildBoard(entries, { now = Date.now(), refreshedAt = null, codexHosts = new Map(), platform = process.platform } = {}) {
+export function buildBoard(entries, { now = Date.now(), refreshedAt = null, codexHosts = new Map(), claudeSessions = new Map(), platform = process.platform } = {}) {
   const totals = { machines: 0, members: 0, unread: 0, blocked: 0, running: 0, errors: 0 }
   const machines = []
   let newerSchema = false
@@ -156,7 +156,7 @@ export function buildBoard(entries, { now = Date.now(), refreshedAt = null, code
     const snap = entry.snapshot && typeof entry.snapshot === 'object' ? entry.snapshot : null
     const newer = !!snap && typeof snap.schema_version === 'number' && snap.schema_version > SUPPORTED_SCHEMA
     if (newer) newerSchema = true
-    const rooms = snap ? shapeSnapshot(snap, now, { machine: { kind: entry.kind === 'local' ? 'local' : 'remote', name: String(entry.name ?? '?') }, codexHosts, platform }) : []
+    const rooms = snap ? shapeSnapshot(snap, now, { machine: { kind: entry.kind === 'local' ? 'local' : 'remote', name: String(entry.name ?? '?') }, codexHosts, claudeSessions, platform }) : []
     const t = sumTotals(rooms)
     totals.machines += 1
     totals.members += t.members
