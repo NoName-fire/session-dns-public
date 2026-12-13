@@ -1,6 +1,6 @@
 # 命令参考
 
-每条命令以 `session-dns` 开头。`--json`、`--self HARNESS:ID`、`--db FILE`、`--host HOST` 可放在命令前后。每条命令的 `--help` 列出全部参数，日常的八条（`send`、`check`、`reply`、`spawn`、`report`、`wait`、`read`、`whoami`）还附有例子。
+每条命令以 `session-dns` 开头。`--json`、`--self HARNESS:ID`、`--db FILE`、`--host HOST` 可放在命令前后。每条命令的 `--help` 列出全部参数，日常的九条（`send`、`ask`、`check`、`reply`、`spawn`、`report`、`wait`、`read`、`whoami`）还附有例子。
 
 地址：`<room>/<alias>`、所在房间里的裸别名、原生 ID（`codex:<UUID>` 或 `codex://threads/<UUID>`，`dsh:<ID>` 带不带 `session-` 都行，`agy:<UUID>`，`kimi:<ID>`，完整的 `claude:<UUID>`），其他机器上的 `<机器>:<地址>`。`@<room>` 表示房间里除自己外的活跃成员。未登记的会话可直接用原生 ID；已登记的仍按登记关系路由和校验。
 
@@ -9,7 +9,8 @@
 - `group create <room> --scope <目录> [--scope ...] [--description <文本>]`：建房间。
 - `group update <room> [--scope ...] [--description ...]`、`group show <room>`（成员和未释放的 spawn 预留）、`group list [--archived]`、`group archive <room>`（同时停用成员）。
 - `suggest [<查询>] [--cwd <目录>] [--include-subagents] [--timeout <秒>]`：只读发现匹配的房间和未登记会话。所有查找合计默认 15 秒，先按目录再按目录名。依赖缺失、超时或出错时仍以 0 返回已得到的结果；JSON 的 `discovery_complete`、`warnings`（`source`、`stage`、`code`、`message`）和 `truncated` 说明缺了什么。子代理默认隐藏（`--include-subagents` 包含），文本以 `[subagent]` 标记，JSON 有 `is_subagent` 和 `parent_session`。按完整 ID 查找总能命中。
-- `join <room>/<alias> [self|HARNESS:ID] [--role <角色>] [--scope <目录>] [--note <文本>] [--replace] [--move]`：登记。`self` 从 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_CODE_SESSION_ID` 识别自己。
+- `join <room>/<alias> [self|HARNESS:ID] [--role <角色>] [--scope <目录>] [--note <文本>] [--parent <上级>] [--replace] [--move]`：登记。`self` 从 `CODEX_THREAD_ID`、`DSH_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 或 `CLAUDE_CODE_SESSION_ID` 识别自己。
+- `parent <地址> <上级>|--none`：把已登记的成员放到另一个成员之下，或清除上级；不重建登记。`join --parent` 和 `spawn --parent` 在登记时指定。上级是汇报关系：`tree` 按它缩进，`report` 在没有来信可回时发给上级。拒绝把成员放到自己或自己下属之下（`parent_cycle`）；上级在别的房间时要加 `--cross-group`。用 `--replace` 或 `--move` 重新登记时，新登记沿用原来的上级，原来的下属跟到新登记之下。
 - `leave [<地址>]`：退房，只移出活跃名单，不删对话记录。
 - `checkin '<近况>' [--handoff '<交接>']`：更新自己的卡片；不传 `--handoff` 会清空旧交接。
 
@@ -36,8 +37,14 @@
   - `--form auto|inline|wake`：全文排队，或存信只送提示（默认自动选）；`--rewake` 在已有未读提示时再提示一次。
   - `--idempotency-key <键>`：重试不重复投递。`--cross-group`：发往其他房间。
   - `--wait [--timeout <秒>] [--interval <秒>]`：等这一轮结束。`--notify`：对方停下却没回复时给自己留信。
+- `ask <地址> '<问题>'|--task-file <文件>|- [--idempotency-key <键>] [--timeout <秒>] [--expect-native HARNESS:ID] [--cross-group]`：发一个问题，等这一轮结束，返回与这次投递绑定的回答。只对本机的其他会话（其他机器报 `unsupported_ask`，问自己报 `invalid_target`）；默认等 120 秒。
+  - 回答取对方对这条消息的 `reply` 或 `report`；没有时取这条消息所开启回合的最后一条消息（`answer_source` 为 `reply`、`report` 或 `turn`）。对方不必运行任何命令，写不了信箱的会话也能回答。
+  - `status`：`answered`；`settled-no-reply`（回合正常结束，没有回答）；`stalled`（还没结束：`turn-running`、`turn-end-missing`、`needs-input`、`queued-not-started`、`no-reply-yet`）；`failed`（`delivery-failed`、`reported-failed`、`turn-<状态>`、`target-gone`）；`unknown`（`unobserved`、`history-unreadable`、`question-not-in-recent-history`、`delivery-unconfirmed`：看不到状态、读不到记录，或宿主没有确认收下）。原因在 `reason_code`。回合没结束时已写出的文字放在 `partial_answer`，`answer` 保持为空。
+  - 同一个键再次运行不重发，只再看一次：`stalled` 之后可以变成 `answered`。`retryable` 为真表示再看可能有新结果。换了正文或目标报 `idempotency_conflict`。`ask --dispatch <ID>` 不发送，只查看之前那次提问；只有提问者自己查看才会把问题记为已了结。
+  - `--expect-native`：目标别名此刻绑定的不是这个会话就不发（`binding_mismatch`）。
+  - 退出码：`0` answered，`3` settled-no-reply，`4` stalled，`5` failed，`6` unknown，`1` 没有发出，`2` 用法错误。JSON 带 `schema_version`、`dispatch_id`、`target`、`delivery_status`、`turn_id`、`turn_state`、`turn_status`、`observed`。
 - `nudge <地址>`：给有未读信件的会话再送一次提示。
-- `spawn <room>/<alias> [--harness codex|dsh|agy] [--cwd <目录>] [--role <角色>] [--name <标题>] [--model <型号>] [--effort <档位>] [--scope <目录>] [--prompt <文本>|--task-file <文件>] [--no-preamble] [--replace] [--cross-group] [--wait] [--notify|--no-notify]`：新建、登记并派首条任务。`--cwd` 须在房间范围内。Codex 默认标题是 `<room>/<alias> · <角色>`；旧版 `codex-bridge` 拒绝 `--name` 时用它的默认标题。
+- `spawn <room>/<alias> [--harness codex|dsh|agy] [--cwd <目录>] [--role <角色>] [--name <标题>] [--model <型号>] [--effort <档位>] [--scope <目录>] [--prompt <文本>|--task-file <文件>] [--no-preamble] [--parent <上级>] [--if-absent|--replace] [--cross-group] [--wait] [--notify|--no-notify]`：新建、登记并派首条任务。`--if-absent`：别名上已有成员且宿主、角色、范围、上级与所要的一致时直接沿用（JSON 的 `spawn` 为 `reused`，不发任何消息），不一致报 `spawn_conflict` 并列出 `differs`；没有成员时照常新建（`created`）。`--cwd` 须在房间范围内。Codex 默认标题是 `<room>/<alias> · <角色>`；旧版 `codex-bridge` 拒绝 `--name` 时用它的默认标题。
 - `spawn-cancel <room>/<alias> --token <令牌>`：释放中断的 spawn 留下的预留，令牌见 `group show`。
 - `wait <地址> [...] | @<room> [--all|--any] [--timeout <秒>] [--interval <秒>]`：等一个或多个会话这一轮结束。卡片的 `"observed": false` 表示从未看到它运行，`blocked` 表示停在审批或问题上。
 - `mark-read <地址> [...] | @<room>`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读。每个目标一行：`marked`、`read`、`unsupported` 或 `kept` 加原因；`kept` 也以 0 退出。
@@ -49,7 +56,10 @@
 - `inbox [--sent] [--all] [--limit N]`：列信件，不改已读状态。
 - `reply <ID> '<文本>'|--task-file <文件>|- [--notify|--no-notify]`：回复原发件人，不需要 `--cross-group`。回答自己拉起的会话的问题或汇报时默认 `--notify`。
 - `report --done|--failed '<摘要>' [--handoff '<交接>'] [--to <地址>]`：签到并通知交给自己工作的会话。找不到对象时报 `no_parent`，用 `inbox` 看谁来过信或加 `--to`。
-- `tree [<地址>|@<room>] [--live] [--watch [<秒>]]`：按拉起关系显示活跃成员、所在前端（`shown`）和未读数；`--watch` 每 3 秒重绘，Ctrl-C 结束。
+- `tree [<地址>|@<room>] [--live] [--watch [<秒>]]`：按上下级显示活跃成员、所在前端（`shown`）和未读数；`--watch` 每 3 秒重绘，Ctrl-C 结束。
+  - JSON 顶层带 `schema_version`、`host`、`generated_at`。每个本机节点带 `id`、`host`、`parent`（上级在别的房间时也给出）、`in_flight` 和 `last_report`（最近一次 `report` 的 `id`、`kind`、`at`、是否带交接），不含任何正文。
+  - `in_flight`：最近 24 小时内送达、还没有回复、汇报、停止通知或 `ask` 结论的任务和问题，最多 5 条，新的在前；每条有 `dispatch_id`、`idempotency_key`、`kind`、`from`、`stage`（`queued`、`stored`、`read`）、`queue_id`、`turn_id`、`age_seconds`。会话空闲却还有条目，说明那条消息没有得到回答。
+  - `--live` 另给 `state` 和 `blocked`。`blocked` 只在能证实时出现：`needs-input`（停在审批或提问上），或 `queued-not-started`（Codex：消息已被接受 1 分钟到 1 小时，会话不在运行，从发出到现在的回合都读过且没有一个带着它），附 `evidence` 和 `observed_at`。查不清时不报。
 - `hook claude-stop`：Claude Code 的 Stop hook。从 stdin 读 hook JSON，以其中的 `session_id` 为收件人；有还没提示过的信件时输出 `{"decision": "block", "reason": "<提示行>"}`，否则什么都不输出；从不让回合失败。安装（`settings.json` 的 `"hooks"` 下）：
 
   ```json
@@ -66,7 +76,7 @@
 
 ## 退出码与环境变量
 
-- 退出码：`0` 成功；`1` 运行错误、投递状态为 `pending`、`unknown`、`failed`，或等待超时；`2` 用法错误。`session-dns` 不带命令时列出日常命令并以 2 退出。
+- 退出码：`0` 成功；`1` 运行错误、投递状态为 `pending`、`unknown`、`failed`，或等待超时；`2` 用法错误。`ask` 另用 `3` 到 `6` 表示问题的结局，见上。`session-dns` 不带命令时列出日常命令并以 2 退出。
 - `SESSION_DNS_DB`、`SESSION_DNS_HOST`：注册库路径（默认 `~/.local/share/session-dns/registry.sqlite3`）和主机名。
 - `SESSION_DNS_SESSION_VIEW`、`SESSION_DNS_CODEX_BRIDGE`、`SESSION_DNS_DSH_BRIDGE`、`SESSION_DNS_AGY`、`SESSION_DNS_HERDR`、`SESSION_DNS_ORCA`、`SESSION_DNS_SSH`：依赖命令的路径，未设置时从 PATH 找。
 - `SESSION_DNS_CODEX_SOCKET`、`SESSION_DNS_DSH_SOCKET`：Codex App Server 和 DSH bridge 的 Unix socket。

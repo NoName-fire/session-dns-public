@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -664,6 +665,36 @@ class CodexMarkReadTests(unittest.TestCase):
         self.assertEqual(self.mark(rpc)["status"], "kept")
         self.assertEqual(self.mark(FakeReadState([], {"type": "threadStart"})),
                          {"status": "kept", "reason": "the thread has no turns"})
+
+    def test_turn_status_finds_the_turn_that_carries_a_message(self):
+        from session_dns.adapters.codex import _turn_status
+        now = time.time()
+        turns = [dict(turn(n, client=f"m{n}"), startedAt=now - 1000 + n, completedAt=now - 999 + n)
+                 for n in range(1, 8)]
+        # A message queued behind another one sits in that message's turn, not at its start.
+        turns[4]["items"].insert(1, {"type": "userMessage", "clientId": "queued", "content": []})
+        rpc = FakeReadState(turns, None)
+        self.assertEqual(_turn_status(rpc, THREAD_ID, "m7"), {"turn_id": "turn-7", "status": "completed"})
+        self.assertEqual(_turn_status(rpc, THREAD_ID, "queued"), {"turn_id": "turn-5", "status": "completed"})
+        self.assertEqual(_turn_status(rpc, THREAD_ID, "m1"), {"turn_id": "turn-1", "status": "completed"})
+        # Every turn was read and none carries it; with a send time the look stops at the turns before it.
+        self.assertEqual(_turn_status(rpc, THREAD_ID, "none"), {"turn_id": None, "status": "absent"})
+        rpc.calls.clear()
+        self.assertEqual(_turn_status(rpc, THREAD_ID, "none", since=now), {"turn_id": None, "status": "absent"})
+        self.assertEqual(len(rpc.calls), 1)
+        # Further back than it reads: it cannot say.
+        with patch("session_dns.adapters.codex._TURN_STATUS_PAGES", 2):
+            self.assertIsNone(_turn_status(rpc, THREAD_ID, "m1"))
+        # A thread another process holds shows its running turn as interrupted with no end time.
+        held = dict(turn(9, status="interrupted", client="m9"), startedAt=now - 30, completedAt=None)
+        self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "inProgress")
+        held.update(completedAt=now - 10)
+        self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "interrupted")
+        held.update(completedAt=None, startedAt=now - 90000)
+        self.assertEqual(_turn_status(FakeReadState([held], None), THREAD_ID, "m9")["status"], "interrupted")
+        adapters = adapters_for(config(socket_path="/nonexistent/absent.sock"))
+        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_turn_status}, {"codex"})
+        self.assertIsNone(adapters["codex"].turn_status(THREAD_ID, "m1"))
 
     def test_mark_read_over_the_socket_never_raises(self):
         def handle(client, stream):

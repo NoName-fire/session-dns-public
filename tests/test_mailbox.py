@@ -277,6 +277,351 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.open("codex:grandchild").report("ok")["dispatch"]["target_native_id"], "child")
         self.assertEqual(child.report("again")["dispatch"]["target_native_id"], "lead")
 
+    def test_registered_members_take_a_parent(self):
+        def under(ref):
+            lead = next(node for node in self.lead.tree("@a")["roots"] if node["ref"] == "a/lead")
+            return [node["ref"] for node in lead["children"]] if ref == "a/lead" else \
+                [n["ref"] for node in lead["children"] if node["ref"] == ref for n in node["children"]]
+
+        # join --parent places a registered session, and its report then goes to that parent.
+        sub = self.lead.join("a/sub", "codex:sub", role="sub lead", parent="lead")
+        self.assertEqual(sub["spawned_by"], self.lead.whoami()["self"]["id"])
+        self.assertEqual(under("a/lead"), ["a/sub"])
+        self.assertEqual(self.open("codex:sub").report("ready")["dispatch"]["target_native_id"], "lead")
+        self.error("member_not_found", self.lead.join, "a/x", "codex:x", parent="codex:unregistered")
+
+        # parent moves a member that is already registered, and refuses a loop.
+        placed = self.lead.set_parent("worker", "a/sub")
+        self.assertEqual((placed["parent"], placed["member"]["spawned_by"]), ("a/sub", sub["id"]))
+        self.assertEqual(under("a/sub"), ["a/worker"])
+        self.error("parent_cycle", self.lead.set_parent, "sub", "worker")
+        self.error("parent_cycle", self.lead.set_parent, "sub", "sub")
+        self.error("invalid_parent", self.lead.set_parent, "sub")
+        self.error("invalid_parent", self.lead.set_parent, "sub", "lead", none=True)
+        self.error("member_not_found", self.lead.set_parent, "codex:unregistered", "lead")
+
+        # A session that takes over an alias keeps that alias's parent and the members under it.
+        successor = self.lead.join("a/sub", "codex:sub2", replace=True)
+        self.assertEqual(successor["spawned_by"], self.lead.whoami()["self"]["id"])
+        self.assertEqual((under("a/lead"), under("a/sub")), (["a/sub"], ["a/worker"]))
+        # So does a session that moves to another alias.
+        moved = self.lead.join("a/sub-renamed", "codex:sub2", move=True)
+        self.assertEqual(moved["spawned_by"], self.lead.whoami()["self"]["id"])
+        self.assertEqual(under("a/sub-renamed"), ["a/worker"])
+        # A member may not be placed under a session that works under the alias it replaces.
+        self.error("parent_cycle", self.lead.join, "a/sub-renamed", "codex:sub3", replace=True, parent="worker")
+        # A spawned replacement whose spawner works under the replaced alias leaves the spawner where it was.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "sub4"}
+        with patch.object(Service, "_start_supervisor"):
+            fresh = self.worker.spawn("a/sub-renamed", harness="codex", replace=True, notify=False, prompt="take over")
+        self.assertEqual(fresh["member"]["spawned_by"], self.worker.whoami()["self"]["id"])
+        self.assertEqual(self.worker.whoami()["self"]["spawned_by"], moved["id"])
+        self.assertEqual([node["ref"] for node in self.lead.tree("worker")["roots"][0]["children"]], ["a/sub-renamed"])
+
+        cleared = self.lead.set_parent("sub-renamed", none=True)
+        self.assertEqual((cleared["parent"], cleared["member"]["spawned_by"]), (None, None))
+        # A parent in another group needs the same confirmation as a message to it.
+        self.error("cross_group", self.lead.set_parent, "worker", "b/foreign")
+        self.error("cross_group", self.lead.join, "a/y", "codex:y", parent="b/foreign")
+        self.assertEqual(self.lead.set_parent("worker", "b/foreign", cross_group=True)["parent"], "b/foreign")
+
+    def test_spawn_if_absent_reuses_a_matching_member(self):
+        self.lead.join("a/sub", "codex:sub", role="sub lead", parent="lead")
+        with patch.object(Service, "_start_supervisor"):
+            made = self.lead.spawn("a/helper", role="helper", parent="sub", if_absent=True, prompt="start")
+        self.assertEqual((made["spawn"], made["member"]["spawned_by"]),
+                         ("created", self.open("codex:sub").whoami()["self"]["id"]))
+        sends = self.bridge.send.call_count
+        # The same request again creates nothing and sends nothing.
+        again = self.lead.spawn("a/helper", role="helper", parent="sub", if_absent=True, prompt="start")
+        self.assertEqual((again["spawn"], again["member"]["id"]), ("reused", made["member"]["id"]))
+        self.assertEqual((self.bridge.spawn.call_count, self.bridge.send.call_count), (1, sends))
+        self.assertEqual(self.lead.spawn("a/helper", if_absent=True)["spawn"], "reused")
+        # What differs from the member that is there is named, and nothing changes.
+        for options, differs in (({"role": "other"}, ["role"]), ({"harness": "agy"}, ["harness"]),
+                                 ({"parent": "lead"}, ["parent"]), ({"scopes": [self.path / "a" / "x"]}, ["scope"])):
+            self.lead_bridge.supports_spawn = True
+            details = self.error("spawn_conflict", self.lead.spawn, "a/helper", if_absent=True, **options)
+            self.assertEqual(details["differs"], differs)
+        self.error("invalid_argument", self.lead.spawn, "a/helper", if_absent=True, replace=True)
+        self.error("alias_exists", self.lead.spawn, "a/helper")
+
+    def test_tree_reports_work_in_flight_and_why_a_member_is_stuck(self):
+        self.bridge.supports_turn_status = True
+        self.bridge.turn_status.return_value = {"turn_id": "t1", "status": "inProgress"}
+        asked = self.lead.send("worker", "do it", idempotency_key="k1")
+        self.lead.set_parent("worker", "lead")
+        tree = self.lead.tree("@a")
+        self.assertEqual((tree["schema_version"], tree["host"]), (1, "test"))
+        lead = next(node for node in tree["roots"] if node["ref"] == "a/lead")
+        worker = lead["children"][0]
+        self.assertEqual((worker["ref"], worker["parent"], worker["host"], lead["parent"]),
+                         ("a/worker", "a/lead", "test", None))
+        self.assertEqual(worker["id"], self.worker.whoami()["self"]["id"])
+        flight = worker["in_flight"]
+        self.assertEqual([(f["dispatch_id"], f["idempotency_key"], f["kind"], f["from"], f["stage"]) for f in flight],
+                         [(asked["dispatch_id"], "k1", "task", "a/lead", "queued")])
+        self.assertNotIn("body", flight[0])
+        self.assertIsNone(worker["last_report"])
+        # Waiting at an approval is said so; an idle session whose queued message never started a turn too.
+        self.bridge.probe.return_value = {"state": "live:blocked", "reason": "waiting on approval"}
+        blocked = self.lead.tree("worker", live=True)["roots"][0]["blocked"]
+        self.assertEqual((blocked["reason_code"], blocked["evidence"]), ("needs-input", "waiting on approval"))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.assertIsNone(self.lead.tree("worker", live=True)["roots"][0]["blocked"])
+        with patch("session_dns.service._QUEUED_GRACE", 0):
+            # A look that could not say whether a turn carries the message proves nothing.
+            self.bridge.turn_status.return_value = None
+            self.assertIsNone(self.lead.tree("worker", live=True)["roots"][0]["blocked"])
+            self.bridge.turn_status.return_value = {"turn_id": None, "status": "absent"}
+            stuck = self.lead.tree("worker", live=True)["roots"][0]["blocked"]
+            self.assertEqual(self.bridge.turn_status.call_args.kwargs["timeout"], 5)
+            # Old messages are not looked up again on every refresh.
+            with patch("session_dns.service._QUEUED_WINDOW", -1):
+                self.assertIsNone(self.lead.tree("worker", live=True)["roots"][0]["blocked"])
+        self.assertEqual(stuck["reason_code"], "queued-not-started")
+        self.assertIn(asked["dispatch_id"], stuck["evidence"])
+        # A parent outside the selection is still named.
+        self.worker.set_parent("self", "b/foreign", cross_group=True)
+        self.assertEqual(self.lead.tree("@a")["roots"][-1]["parent"], "b/foreign")
+        self.lead.set_parent("worker", "lead")
+        # A report closes what was asked before it.
+        self.worker.report("did it", handoff="check the log")
+        worker = self.lead.tree("worker")["roots"][0]
+        self.assertEqual(worker["in_flight"], [])
+        self.assertEqual((worker["last_report"]["kind"], worker["last_report"]["handoff"]), ("done", True))
+
+    def history(self, *after, question=True, cut=False, full=False):
+        """A read of the worker's history: the newest delivered question, then `after` as (role, text) pairs.
+
+        A (role, text, kind) triple is a row of another kind. `full` fills the window, as a long history does.
+        """
+        def read(ref, last=None, **_):
+            sent = [call.args[1] for call in self.bridge.send.call_args_list
+                    if call.args[1].startswith("[session-dns] question")]
+            asked = [("user", sent[-1])] if question and sent else []
+            said = [("assistant", "earlier")] * (last if full else 1) + asked + list(after)
+            if full:
+                said = said[-last:]
+            rows = []
+            for i, (role, text, *kind) in enumerate(said):
+                # A long message arrives in pieces that share its index.
+                for piece in (text if isinstance(text, tuple) else (text,)):
+                    rows.append({"role": role, "kind": kind[0] if kind else "message", "text": piece, "index": i,
+                                 "continued": piece is not (text[0] if isinstance(text, tuple) else text)})
+            # As session-view cuts a read that is too large: the older messages stay and the newest go.
+            return {"truncated": last > 20 and cut, "messages": rows[:1 if last > 20 and cut else None]}
+        return patch.object(Service, "read", side_effect=read)
+
+    def test_ask_returns_the_answer_bound_to_its_dispatch(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.bridge.supports_turn_status = True
+        self.bridge.turn_status.return_value = None
+        # Markers and tool rows are no part of the turn, and a long final message is read whole.
+        with self.history(("assistant", "looking"), ("user", "summary", "compaction"),
+                          ("assistant", ("ma", "in"))):
+            first = self.lead.ask("worker", "Which branch?", idempotency_key="q1", timeout=30)
+            again = self.lead.ask("worker", "Which branch?", idempotency_key="q1", timeout=30)
+        sent = self.bridge.send.call_args.args[1]
+        self.assertTrue(sent.startswith(f"[session-dns] question from a/lead (message {first['dispatch_id']})."))
+        self.assertIn("final message of this turn", sent)
+        self.assertNotIn("session-dns reply", sent)
+        self.assertEqual((first["status"], first["answer"], first["answer_source"], first["turn_state"]),
+                         ("answered", "main", "turn", "ended"))
+        self.assertEqual((first["schema_version"], first["retryable"], first["target"]["ref"],
+                          first["target"]["native_id"], first["client_user_message_id"]),
+                         (1, False, "a/worker", "worker", "m"))
+        # An answered question is no longer in flight.
+        self.assertEqual(self.lead.tree("worker")["roots"][0]["in_flight"], [])
+        # The same key sends nothing again and returns the same answer.
+        self.assertEqual(self.bridge.send.call_count, 1)
+        self.assertEqual((again["deduplicated"], again["dispatch_id"], again["answer"]),
+                         (True, first["dispatch_id"], "main"))
+        self.error("idempotency_conflict", self.lead.ask, "worker", "Another question", idempotency_key="q1")
+
+        # A reply to the message wins over what the turn said, also when looked at again later.
+        self.worker.reply(first["dispatch_id"], "use release")
+        with self.history(("assistant", "main")):
+            looked = self.lead.ask(dispatch=first["dispatch_id"])
+        self.assertEqual((looked["status"], looked["answer"], looked["answer_source"]),
+                         ("answered", "use release", "reply"))
+        self.assertIsNotNone(looked["reply_id"])
+
+    def test_ask_does_not_take_a_turn_that_is_not_over_for_the_answer(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.supports_turn_status = True
+        self.bridge.probe.return_value = {"state": "live:idle"}
+
+        def ask(key, **options):
+            return self.lead.ask("worker", "Ready?", idempotency_key=key, timeout=20, **options)
+
+        # The harness still runs the question's turn although the session looked idle a moment ago.
+        self.bridge.turn_status.return_value = {"turn_id": "t1", "status": "inProgress"}
+        with self.history(("assistant", "first words")):
+            early = ask("early")
+        self.assertEqual((early["status"], early["reason_code"], early["answer"], early["partial_answer"],
+                          early["turn_state"]), ("stalled", "turn-end-missing", None, "first words", "running"))
+        self.assertEqual(early["retryable"], True)
+        self.bridge.turn_status.return_value = {"turn_id": "t1", "status": "completed"}
+        with self.history(("assistant", "first words"), ("assistant", "all of it")):
+            self.assertEqual(ask("early")["answer"], "all of it")
+        # The history grew between two reads: a turn began while this looked.
+        self.bridge.turn_status.return_value = None
+        reads = []
+
+        def read(ref, last=None, **_):
+            reads.append(last)
+            sent = [c.args[1] for c in self.bridge.send.call_args_list if "question" in c.args[1]][-1]
+            rows = [("user", sent)] + ([("assistant", "ha")] if len(reads) > 1 else [])
+            return {"truncated": False, "messages": [
+                {"role": role, "kind": "message", "text": text, "index": i} for i, (role, text) in enumerate(rows)]}
+        with patch.object(Service, "read", side_effect=read):
+            moved = ask("moved")
+        # Two reads that differ are followed by two that agree, in the wait and again for the result.
+        self.assertGreaterEqual(len(reads), 6)
+        self.assertEqual((moved["status"], moved["answer"]), ("answered", "ha"))
+        # The turn is done by the harness's record, but the question is beyond the history that was read.
+        self.bridge.turn_status.return_value = {"turn_id": "t2", "status": "completed"}
+        with self.history(question=False, full=True):
+            far = ask("far")
+        self.assertEqual((far["status"], far["reason_code"], far["retryable"]),
+                         ("unknown", "question-not-in-recent-history", True))
+        self.bridge.turn_status.return_value = None
+        with self.history(question=False, full=True):
+            self.assertEqual(ask("far")["reason_code"], "question-not-in-recent-history")
+        # A hand-off the harness did not confirm may still have been queued: not a failure.
+        self.bridge.send.side_effect = Error("timeout", "No answer.", unconfirmed=True)
+        with self.history(question=False):
+            unsure = ask("unsure")
+        self.bridge.send.side_effect = None
+        self.assertEqual((unsure["status"], unsure["reason_code"], unsure["retryable"], unsure["delivery_status"]),
+                         ("unknown", "delivery-unconfirmed", True, "unknown"))
+        self.error("invalid_target", self.lead.ask, "lead", "Ready?")
+
+    def test_ask_by_mail_waits_for_the_question_to_be_read(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        long = "Ready? " + "x" * 4000
+        # Too long to queue: the worker reads it from its mail, and a turn that ended before that says nothing.
+        unread = self.lead.ask("worker", long, idempotency_key="long", timeout=20)
+        self.assertEqual((unread["form"], unread["status"], unread["reason_code"], unread["retryable"]),
+                         ("wake", "stalled", "no-reply-yet", True))
+        self.assertEqual(len(self.lead.tree("worker")["roots"][0]["in_flight"]), 1)
+        self.assertEqual(len(self.worker.check()["messages"]), 1)
+        read = self.lead.ask("worker", long, idempotency_key="long", timeout=20)
+        self.assertEqual((read["status"], read["reason_code"]), ("settled-no-reply", "no-reply"))
+        # Someone else looking at the question does not close it.
+        other = self.lead.ask("worker", long, idempotency_key="other", timeout=20)
+        self.assertEqual(self.worker.ask(dispatch=other["dispatch_id"])["status"], "stalled")
+        self.worker.check()
+        self.assertEqual(self.worker.ask(dispatch=other["dispatch_id"])["status"], "settled-no-reply")
+        self.assertEqual(len(self.lead.tree("worker")["roots"][0]["in_flight"]), 1)
+
+    def test_report_goes_to_the_parent_after_a_question_was_answered(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        sub = self.open("codex:sub")
+        sub.join("a/sub")
+        self.worker.set_parent("self", "sub")
+        with self.history(("assistant", "yes")):
+            self.assertEqual(self.lead.ask("worker", "Ready?", idempotency_key="q")["status"], "answered")
+        self.worker.report("all done")
+        self.assertEqual([m["kind"] for m in sub.inbox()["messages"]], ["done"])
+        self.assertEqual(self.lead.inbox()["messages"], [])
+        # A question that is still open draws the report, as a task does.
+        self.bridge.probe.return_value = {"state": "live:running"}
+        with self.history():
+            open_question = self.lead.ask("worker", "And now?", idempotency_key="q2", timeout=5)
+        self.assertEqual(open_question["status"], "stalled")
+        self.worker.report("here it is")
+        self.assertEqual([m["reply_to"] for m in self.lead.inbox()["messages"]], [open_question["dispatch_id"]])
+
+    def test_ask_tells_no_reply_stalled_and_failed_apart(self):
+        clock = [0.0]
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), (lambda s: clock.__setitem__(0, clock[0] + s))
+        self.bridge.supports_turn_status = True
+        self.bridge.turn_status.return_value = None
+
+        def ask(key, **options):
+            return self.lead.ask("worker", "Ready?", idempotency_key=key, timeout=20, **options)
+
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        # A read cut for size is read again with a smaller window before the answer is trusted.
+        with self.history(("assistant", "whole"), cut=True) as read:
+            self.assertEqual(ask("cut")["answer"], "whole")
+        self.assertEqual([call.kwargs["last"] for call in read.call_args_list][-2:], [60, 20])
+        with self.history():
+            quiet = ask("quiet")
+        self.assertEqual((quiet["status"], quiet["reason_code"], quiet["answer"]),
+                         ("settled-no-reply", "no-final-message", None))
+        # Text is there but the turn never ends: not an answer, and the same key may look again.
+        self.bridge.probe.return_value = {"state": "live:running"}
+        with self.history(("assistant", "half")):
+            running = ask("running")
+        self.assertEqual((running["status"], running["reason_code"], running["answer"], running["partial_answer"],
+                          running["retryable"], running["turn_state"]),
+                         ("stalled", "turn-end-missing", None, "half", True, "running"))
+        self.assertEqual([item["idempotency_key"] for item in self.lead.tree("worker")["roots"][0]["in_flight"]],
+                         ["running"])
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        with self.history(("assistant", "half"), ("assistant", "whole")):
+            later = ask("running")
+        self.assertEqual((later["status"], later["answer"], later["deduplicated"]), ("answered", "whole", True))
+        # Waiting at an approval.
+        self.bridge.probe.return_value = {"state": "live:blocked"}
+        with self.history():
+            blocked = ask("blocked")
+        self.assertEqual((blocked["status"], blocked["reason_code"]), ("stalled", "needs-input"))
+        # Accepted by the harness, never shown to the session: nothing consumed the queue.
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        with self.history(question=False):
+            queued = ask("queued")
+        self.assertEqual((queued["status"], queued["reason_code"], queued["delivery_status"]),
+                         ("stalled", "queued-not-started", "queued"))
+        # The harness says the turn failed: what it wrote is not an answer.
+        self.bridge.turn_status.return_value = {"turn_id": "t9", "status": "failed"}
+        with self.history(("assistant", "half")):
+            broken = ask("broken")
+        self.assertEqual((broken["status"], broken["reason_code"], broken["partial_answer"], broken["turn_id"]),
+                         ("failed", "turn-failed", "half", "t9"))
+        self.bridge.turn_status.return_value = None
+        # The target reported a failure while the question was open.
+        self.bridge.probe.return_value = {"state": "live:running"}
+        with self.history():
+            failing = ask("failing")
+            self.assertEqual((failing["status"], failing["reason_code"]), ("stalled", "turn-running"))
+            self.worker.report("cannot do it", failed=True)
+            reported = self.lead.ask(dispatch=failing["dispatch_id"])
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        self.assertEqual((reported["status"], reported["reason_code"], reported["answer"], reported["answer_source"]),
+                         ("failed", "reported-failed", "cannot do it", "report"))
+        # The harness refused the message.
+        self.bridge.send.side_effect = Error("bridge_down", "No bridge.")
+        refused = ask("refused")
+        self.assertEqual((refused["status"], refused["reason_code"], refused["error"]["code"]),
+                         ("failed", "delivery-failed", "bridge_down"))
+        self.bridge.send.side_effect = None
+
+    def test_ask_guards_its_target(self):
+        # The history reads ask makes are ones read accepts; the tests above replace read itself.
+        from session_dns import reading, service
+        reading.check_paging(service._ASK_BUDGET, service._ASK_PAGES)
+        self.bridge.probe.return_value = {"state": "live:idle"}
+        details = self.error("binding_mismatch", self.lead.ask, "worker", "Ready?", expect_native="codex:other")
+        self.assertEqual((details["bound"], details["expected"]), ("codex:worker", "codex:other"))
+        self.bridge.send.assert_not_called()
+        self.error("cross_group", self.lead.ask, "b/foreign", "Ready?")
+        self.error("invalid_timeout", self.lead.ask, "worker", "Ready?", timeout=0)
+        self.error("invalid_argument", self.lead.ask, "worker", "Ready?", dispatch="x")
+        self.error("invalid_argument", self.lead.ask)
+        task = self.lead.send("worker", "a task")
+        self.error("not_a_question", self.lead.ask, dispatch=task["dispatch_id"])
+
     def test_notify_defaults_and_wait_skips_the_supervisor(self):
         self.bridge.probe.return_value = {"state": "live:idle"}
         with patch.object(Service, "_start_supervisor") as supervisor, \

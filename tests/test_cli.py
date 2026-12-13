@@ -433,8 +433,8 @@ class CliTests(unittest.TestCase):
         listed = [line.split()[0] for line in text.split("everyday commands:", 1)[1].splitlines()
                   if line.startswith("  ") and not line.startswith("   ")]
         names = set(parser._subparsers._group_actions[0].choices)
-        # Every command once, the eight everyday ones first.
-        self.assertEqual((sorted(listed), listed[:8]), (sorted(names), list(cli.EVERYDAY)))
+        # Every command once, the everyday ones first.
+        self.assertEqual((sorted(listed), listed[:len(cli.EVERYDAY)]), (sorted(names), list(cli.EVERYDAY)))
         # No command: only the everyday list, with today's exit code.
         bare = self.cli(expected=2)
         self.assertIn("everyday commands:", bare.stderr)

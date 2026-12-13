@@ -29,6 +29,9 @@ _TURN_PAGE = 20
 _MARK_TIMEOUT = 30
 # An unfinished turn in a thread another process holds counts as running for this long after it started.
 _ELSEWHERE_TURN_MAX_AGE = 86400
+# turn_status: how many pages of turns it reads back, and the clock difference it allows for.
+_TURN_STATUS_PAGES = 5
+_TURN_SKEW = 120
 _LEGACY_NAME_ERRORS = (
     "Unknown option '--name'",
     "Unknown option '--name'.",
@@ -104,6 +107,40 @@ def _probe_thread(rpc, thread_id):
     if loaded:
         return "live:loaded", "App Server lists the thread as loaded."
     return "unknown", "App Server did not report a recognized thread status."
+
+
+def _turn_status(rpc, thread_id, client_id, since=None):
+    """turn_status over an open connection."""
+    cursor, cursors = None, set()
+    for _ in range(_TURN_STATUS_PAGES):
+        page = rpc.request("thread/turns/list", {
+            "threadId": thread_id, "limit": _TURN_PAGE, "sortDirection": "desc", "itemsView": "full",
+            **({"cursor": cursor} if cursor is not None else {})})
+        turns = page.get("data") if isinstance(page, dict) else None
+        if not isinstance(turns, list):
+            return None
+        for turn in turns:
+            if not isinstance(turn, dict):
+                return None
+            # A queued message can be taken into a turn another message started.
+            if any(isinstance(item, dict) and item.get("type") == "userMessage"
+                   and item.get("clientId") == client_id for item in turn.get("items") or []):
+                status, started = turn.get("status"), turn.get("startedAt")
+                if (status == "interrupted" and turn.get("completedAt") is None
+                        and isinstance(started, (int, float))
+                        and time.time() - started < _ELSEWHERE_TURN_MAX_AGE):
+                    status = "inProgress"
+                return {"turn_id": turn.get("id"), "status": status}
+            started = turn.get("startedAt")
+            if since is not None and isinstance(started, (int, float)) and started < since - _TURN_SKEW:
+                return {"turn_id": None, "status": "absent"}
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return {"turn_id": None, "status": "absent"}
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            return None
+        cursors.add(cursor)
+    return None
 
 
 def _at_work_elsewhere(rpc, thread_id):
@@ -321,6 +358,7 @@ class CodexAdapter(HarnessAdapter):
     supports_send = True
     supports_spawn = True
     supports_mark_read = True
+    supports_turn_status = True
 
     def __init__(self, config):
         self.executable = config.codex_bridge
@@ -346,6 +384,23 @@ class CodexAdapter(HarnessAdapter):
             except (OSError, ValueError):
                 state, reason = "unknown", "Could not reach the Codex App Server Unix socket."
         return {"state": state, "source": _SOURCE, "reason": reason}
+
+    def turn_status(self, native_id: str, client_id: str, since=None, timeout=_MARK_TIMEOUT):
+        """The turn that carries a delivered message: {"turn_id", "status"}.
+
+        status is the App Server's, except that a turn without an end time that it calls interrupted is
+        inProgress while recent: so it reports a turn another process is still running. {"status": "absent"}
+        means every turn since the message was sent (epoch seconds `since`) was read and none carries it.
+        None means the App Server could not say. It only talks to an App Server that is already listening.
+        """
+        thread_id = _thread_id(native_id)
+        if not thread_id or not self.socket_path or not client_id:
+            return None
+        try:
+            with AppServerRpc(self.socket_path, timeout=timeout) as rpc:
+                return _turn_status(rpc, thread_id, client_id, since)
+        except (ProtocolError, RpcError, OSError, ValueError):
+            return None
 
     def mark_read(self, native_id: str, ours) -> dict:
         """Mark the thread read when every unread turn completed and was started by session-dns.

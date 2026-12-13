@@ -61,7 +61,16 @@
   - `offline` 只在见过 live 之后算结束。从未见过 live 时 `wait` 仍返回，目标标为 `"observed": false`，它可能还在终端里工作。
   - `live:blocked` 或前端停在对话框时，`wait` 返回该目标，状态为 `blocked`。监督进程只提醒一次，继续观察。
 - `wait @<room>` 跳过自己。超时退出码为 1。连续 3 次探测为 `unknown` 且没有前端时报 `wait_probe_failed`。
-- `report` 写签到，并把 `done` 或 `failed` 发给：`--to`；否则拉起之后收到的最新一条有发件人的 `task` 或 `question` 的发件人；再否则拉起者。都没有时报 `no_parent`。
+- `report` 写签到，并把 `done` 或 `failed` 发给：`--to`；否则拉起之后收到的最新一条有发件人的 `task` 或还没得到回答的 `question` 的发件人；再否则上级（拉起者，或用 `parent`、`--parent` 指定的成员）。都没有时报 `no_parent`。
+- `ask` 按同一条规则等回合结束，再判断回答：
+  - 先看对方对这条消息的 `reply` 或 `report`；`report --failed` 记为 `failed`。
+  - 否则在对方最近的记录里找带这条消息 ID 的那条用户消息，取它之后、下一条用户消息之前的最后一条助手消息。只有确认回合已结束才算 `answered`：Codex 的回合记录为 `completed`；或后面已有新的用户消息；或会话不在运行，且连续两次读到的记录相同。Codex 的回合记录还是进行中时，不管会话看起来是否空闲，都不算结束。
+  - 回合没结束时那段文字只放在 `partial_answer`。Codex 的回合记录为失败或被打断时结果是 `failed`，已写出的文字不算回答。其他宿主报不出回合是否异常结束，只能看到“结束”。
+  - 会话空闲而记录里始终没有这条消息，结果是 `stalled` 加 `queued-not-started`：宿主接受了消息，但没有会话在消费它的队列。
+  - 消息以存信方式送达（过长，或对方不支持排队）时只认 `reply`；对方读到这条信之前结束的回合与它无关，结果是 `stalled` 加 `no-reply-yet`。
+  - 宿主没有确认是否收下消息时结果是 `unknown` 加 `delivery-unconfirmed`，用同一个键再看；只有明确拒收才是 `failed`。
+  - 别的进程（Desktop 或终端）持有 Codex 会话时，正在跑的回合在记录里显示为被打断且没有结束时间；一天之内的这种回合按进行中处理。
+  - `ask` 得出不会再变的结论后，这条消息不再出现在 `tree` 的 `in_flight` 里。
 - 监督进程（其他机器上的目标由跟进进程）最长观察 24 小时。结束后若目标没有能到达发件人的汇报或回复，发件人收到一封 `settled` 信件，写明状态、观察位置、消息是否仍未读和末条可见消息。
 - 无法观察时只发一封信，说明不会再有停下通知。每条消息最多一封 `settled`（幂等键 `settled-<dispatch>`），停在审批时一封提醒（`blocked-<dispatch>`）。
 - 监督进程在 `send --notify`、`spawn`（调用者有身份时默认）和 `reply --notify` 时启动；结果为 `unknown` 时也启动，`failed` 不启动。`--wait` 看到真正的结束时不启动。

@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import hosts, identity, reading, remote, scope
@@ -33,6 +33,19 @@ _SEND_KINDS = ("task", "note", "question")
 _KINDS = _SEND_KINDS + ("reply", "done", "failed", "settled")
 _FORMS = ("auto", "inline", "wake")
 _INLINE_LIMIT = 4000
+# ask: its result format, and how much of the target's recent history it reads to find the question.
+_ASK_SCHEMA = 1
+# tree: its result format, how far back unanswered work counts as in flight, how many items a node lists, and
+# how long a queued message may wait before an idle session counts as not having started it.
+_TREE_SCHEMA = 1
+_IN_FLIGHT_HOURS = 24
+_IN_FLIGHT_LIMIT = 5
+_QUEUED_GRACE = 60
+_QUEUED_WINDOW = 3600
+_QUEUED_PROBE_TIMEOUT = 5
+_ASK_HISTORY = (60, 20)
+_ASK_BUDGET = 64000
+_ASK_PAGES = 8
 _SUPERVISE_TIMEOUT = 86400.0
 # A target seen only through a front-end: idle this many polls in a row ends its turn, and without having
 # been seen working, only once this many seconds passed since delivery (a turn too short to catch).
@@ -218,6 +231,10 @@ def _page(budget, offset, snapshot):
     # Continuation options of the in-process Claude Code reader. Other readers never see them.
     page = {"budget": budget, "offset": offset, "snapshot": snapshot}
     return {key: value for key, value in page.items() if value is not None}
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _require_text(value, label):
@@ -440,7 +457,13 @@ class Service:
             raise Error("alias_exists", f"{group['name']}/{alias} already exists. Use --replace to retire it.")
         if by_native and (not by_alias or by_native["id"] != by_alias["id"]) and not move:
             raise Error("already_registered", f"{native} is registered as {by_native['group_name']}/{by_native['alias']}.")
-        for old in {m["id"]: m for m in (by_alias, by_native) if m}.values():
+        retired = {m["id"]: m for m in (by_alias, by_native) if m}
+        if spawned_by is None:
+            # A re-registered session keeps its parent, and a session taking over an alias takes that alias's parent.
+            spawned_by = next((m["spawned_by"] for m in (by_native, by_alias) if m and m.get("spawned_by")
+                               and not retired.keys() & self._lineage(m["spawned_by"])), None)
+        above = self._lineage(spawned_by)
+        for old in retired.values():
             self._retire(old)
         self.store.db.execute(
             "INSERT INTO members(group_id,host,alias,harness,native_id,role,model,scopes,spawned_by)"
@@ -448,12 +471,42 @@ class Service:
             (group["id"], self.config.host, alias, native.harness, native.native_id, role, model, json.dumps(roots),
              spawned_by))
         member = self.store.member_by_native(native.harness, native.native_id)
+        for old in retired:
+            # Members under the retired binding stay under its successor, except those the successor is under.
+            for row in self.store.db.execute(
+                    "SELECT id FROM members WHERE spawned_by=? AND archived_at IS NULL", (old,)).fetchall():
+                if row["id"] not in above:
+                    self.store.db.execute(f"UPDATE members SET spawned_by=?,updated_at=({NOW}) WHERE id=?",
+                                          (member["id"], row["id"]))
         if note:
             self._record_note(member, note, None)
             return self.store.member_by_native(native.harness, native.native_id)
         return member
 
-    def join(self, ref, target="self", role="", model="", scopes=None, note="", replace=False, move=False):
+    def _lineage(self, member_id):
+        """The ids of an active member and of every active member above it."""
+        ids = []
+        while member_id is not None and member_id not in ids:
+            row = self.store.db.execute(ACTIVE_MEMBER + " AND m.id = ?", (self.config.host, member_id)).fetchone()
+            if row is None:
+                break
+            ids.append(member_id)
+            member_id = row["spawned_by"]
+        return ids
+
+    def _parent_of(self, parent, group_id, cross_group, *below):
+        """The active member REF names as a parent. It may not be one of the members in `below` or under one."""
+        record = self._resolve(parent)
+        if record["id"] is None:
+            raise Error("member_not_found", f"{parent} is not registered. A parent must be a member of a group.")
+        if record["group_id"] != group_id and not cross_group:
+            raise Error("cross_group", "The parent belongs to another group. Confirm it with --cross-group.")
+        if {m["id"] for m in below if m} & set(self._lineage(record["id"])):
+            raise Error("parent_cycle", f"{parent} is the session itself or works under it.")
+        return record
+
+    def join(self, ref, target="self", role="", model="", scopes=None, note="", replace=False, move=False,
+             parent=None, cross_group=False):
         name, alias = identity.qualified(ref)
         native = self._caller() if target == "self" else identity.native(target)
         if not native:
@@ -461,10 +514,30 @@ class Service:
         with self.store.routing(membership=True, wait=False), self.store.write():
             group = self.store.group(name)
             self._available(group["id"], alias)
+            above = None
+            if parent is not None:
+                above = self._parent_of(parent, group["id"], cross_group,
+                                        self.store.member_by_alias(group["id"], alias),
+                                        self.store.member_by_native(native.harness, native.native_id))
             member = self._register(group, alias, native, role, model, scope.narrow(scopes, group["scopes"]),
-                                    note, replace, move)
+                                    note, replace, move, spawned_by=above["id"] if above else None)
         self._annotate(native)
         return member
+
+    def set_parent(self, ref="self", parent=None, none=False, cross_group=False):
+        """Put a registered member under another member, or under nobody."""
+        if (parent is None) == (not none):
+            raise Error("invalid_parent", "Name the parent, or pass --none to clear it.")
+        with self.store.routing(membership=True, wait=False), self.store.write():
+            member = self._resolve(ref)
+            if member["id"] is None:
+                raise Error("member_not_found", "Target is unregistered.")
+            above = None if none else self._parent_of(parent, member["group_id"], cross_group, member)
+            self.store.db.execute(f"UPDATE members SET spawned_by=?,updated_at=({NOW}) WHERE id=?",
+                                  (above["id"] if above else None, member["id"]))
+            member = self.store.member_by_native(member["harness"], member["native_id"])
+        self._annotate(Native(member["harness"], member["native_id"]))
+        return {"member": member, "parent": f"{above['group_name']}/{above['alias']}" if above else None}
 
     def resolve(self, ref):
         with self.store.snapshot():
@@ -1384,6 +1457,264 @@ class Service:
             self._mark_after(saved)
         return saved
 
+    def ask(self, ref=None, text=None, idempotency_key=None, cross_group=False, timeout=120.0, interval=5.0,
+            expect_native=None, dispatch=None):
+        """Send a question and return the answer bound to that dispatch.
+
+        The answer is the target's reply to this message, else the final message of the turn the message
+        started. A call that repeats an idempotency key sends nothing: it looks at the earlier dispatch again.
+        """
+        if dispatch is not None:
+            if ref is not None or text is not None:
+                raise Error("invalid_argument", "--dispatch looks at an earlier ask. Give no target or text with it.")
+            with self.store.snapshot():
+                row = dict(self._dispatch(dispatch))
+            if row["kind"] != "question" or row["form"] not in ("inline", "wake"):
+                raise Error("not_a_question", f"{dispatch} is not a question sent to a session on this machine.")
+            return self._asked(row, lookup=True)
+        if ref is None or text is None:
+            raise Error("invalid_argument", "ask needs a target and a question, or --dispatch ID.")
+        self._validate_positive_number(timeout, "invalid_timeout", "--timeout")
+        self._validate_positive_number(interval, "invalid_interval", "--interval")
+        with self.store.snapshot():
+            if self._destination(ref) is not None:
+                raise Error("unsupported_ask", "ask reads the answer on this machine. For a session on another "
+                            "machine use send --kind question; its reply comes back as mail.")
+            member = self._resolve(ref)
+        caller = self._caller()
+        if caller and (member["harness"], member["native_id"]) == (caller.harness, caller.native_id):
+            raise Error("invalid_target", "A session cannot ask itself.")
+        expected = str(identity.native(expect_native)) if expect_native is not None else None
+        adapter = self.adapters[member["harness"]]
+        form = "inline" if adapter.supports_send and len(text) <= _INLINE_LIMIT else "auto"
+        try:
+            saved = self._send(ref, text, idempotency_key, cross_group, None, mark=False, kind="question",
+                               form=form, answer_in_turn=True, expect_native=expected)
+        except Error as exc:
+            saved = exc.details.get("dispatch")
+            if not saved:
+                raise
+            if saved.get("delivery_status") == "failed":
+                return self._asked(saved, failure=exc)
+            # Not confirmed either way: the harness may hold the message, so the history decides.
+        target = Native(saved["target_harness"], saved["target_native_id"])
+        state = shown = unobserved = None
+        deadline = self.clock() + timeout
+        # A repeated key looks at a turn that may have ended long ago.
+        grace = 0.0 if saved.get("deduplicated") else _WAIT_DISPATCH_START_GRACE
+        try:
+            while True:
+                state, shown = self._observe(target, max(0.001, deadline - self.clock()), interval, grace)
+                if state not in _READ_ENDS or saved["form"] != "inline" or self.clock() >= deadline:
+                    break
+                exchange, _, moving = self._steady_exchange(target, saved["dispatch_id"])
+                if exchange is None or (exchange["found"] and not moving):
+                    break
+                # Idle and not yet shown the question, or a turn began while this looked: keep watching.
+                grace = _WAIT_DISPATCH_START_GRACE
+                self.sleep(min(interval, max(0.0, deadline - self.clock())))
+        except Error as exc:
+            unobserved = exc
+        if state in _READ_ENDS:
+            self._settle_read(target)
+        return self._asked(saved, state=state, shown=shown, unobserved=unobserved)
+
+    def _exchange(self, target, dispatch_id):
+        """Where the question sits in the target's recent history and what the turn it started says last.
+
+        None when the history cannot be read. `whole` is False when older messages lie outside the window.
+        """
+        for window in _ASK_HISTORY:
+            try:
+                page = self.read(str(target), last=window, budget=_ASK_BUDGET, pages=_ASK_PAGES)
+            except Error:
+                return None
+            # A cut read keeps the older messages and drops the newest, which are the ones that matter here.
+            if not page.get("truncated"):
+                break
+        else:
+            return None
+        messages = []
+        for row in page.get("messages") or []:
+            if row.get("kind", "message") != "message" or row.get("role") not in ("user", "assistant"):
+                continue  # A compaction or other marker is no part of the dialogue.
+            if messages and row.get("index") is not None and messages[-1]["index"] == row.get("index"):
+                # A long message arrives in pieces.
+                messages[-1]["text"] += row.get("text") or ""
+                messages[-1]["cut"] = bool(row.get("has_more_in_message"))
+                continue
+            messages.append({"index": row.get("index"), "role": row["role"], "text": row.get("text") or "",
+                             "cut": bool(row.get("has_more_in_message"))})
+        # session-dns writes the message ID into the first line of what it delivers.
+        at = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"
+                   and messages[i]["text"].startswith("[session-dns]")
+                   and dispatch_id in messages[i]["text"].split("\n", 1)[0]), None)
+        if at is None:
+            return {"found": False, "whole": len(page.get("messages") or []) < window}
+        turn = messages[at + 1:]
+        following = next((i for i, m in enumerate(turn) if m["role"] == "user"), None)
+        if following is not None:
+            turn = turn[:following]
+        said = [m for m in turn if m["role"] == "assistant" and m["text"].strip()]
+        last = said[-1] if said else None
+        return {"found": True, "followed": following is not None, "answer": last["text"] if last else None,
+                "cut": bool(last and last["cut"])}
+
+    def _steady_exchange(self, target, dispatch_id):
+        """The exchange read twice with a look at the target in between: (exchange, observation, moving).
+
+        moving is True when the target is at work or the history changed between the reads, so what was
+        read may be the middle of a turn.
+        """
+        first = self._exchange(target, dispatch_id)
+        with self.store.snapshot():
+            recorded = {h.name: self._recorded(target, h.name) for h in self.hosts}
+        seen = self._observation(target, recorded)
+        if first is None:
+            return None, seen, False
+        second = self._exchange(target, dispatch_id)
+        busy = seen["adapter"] in ("live:running", "live:blocked") or seen["host_state"] in ("working", "blocked")
+        return second, seen, busy or second != first
+
+    def _asked(self, row, state=None, shown=None, unobserved=None, failure=None, lookup=False):
+        """The outcome of a question, from its receipt, the mail that answers it and the target's history."""
+        dispatch_id = row["dispatch_id"]
+        target = Native(row["target_harness"], row["target_native_id"])
+        with self.store.snapshot():
+            current = dict(self._dispatch(dispatch_id))
+            member = self.store.member_by_native(target.harness, target.native_id)
+            sender = self._sender(current)
+            reply = self.store.db.execute(
+                "SELECT * FROM dispatches WHERE host=? AND reply_to=? AND kind IN ('reply','done','failed') "
+                f"AND from_harness=? AND from_native_id=? AND {_REACHES} ORDER BY rowid LIMIT 1",
+                (self.config.host, dispatch_id, target.harness, target.native_id)).fetchone() if sender else None
+            recorded = {h.name: self._recorded(target, h.name) for h in self.hosts}
+        result = {
+            "schema_version": _ASK_SCHEMA, "status": None, "reason_code": None, "retryable": False,
+            "dispatch_id": dispatch_id, "idempotency_key": current["idempotency_key"],
+            "deduplicated": bool(row.get("deduplicated")),
+            "target": {"host": self.config.host,
+                       "ref": f"{member['group_name']}/{member['alias']}" if member else None,
+                       "harness": target.harness, "native_id": target.native_id},
+            "delivery_status": current["delivery_status"], "form": current["form"],
+            "queue_id": current["queue_id"], "client_user_message_id": current["client_user_message_id"],
+            "turn_id": current["turn_id"], "turn_state": None, "turn_status": None,
+            "reply_id": None, "answer": None, "answer_source": None, "partial_answer": None,
+            "observed": None, "error": None, "asked_at": current["created_at"], "checked_at": _now(),
+        }
+        caller = self._caller()
+        # A later look closes the question only for the session that asked it.
+        own = not lookup or (str(caller) if caller else None) == (str(sender) if sender else None)
+
+        def outcome(status, reason=None, retryable=False, **fields):
+            if not retryable and own and not self.readonly and self.store.version >= 4 and not current["closed_at"]:
+                # The question is settled for good, so tree stops listing it as in flight. The result does
+                # not depend on this record.
+                try:
+                    with self.store.write() as db:
+                        db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE dispatch_id=? "
+                                   "AND closed_at IS NULL", (dispatch_id,))
+                except (Error, OSError, sqlite3.Error):
+                    pass
+            return {**result, "status": status, "reason_code": reason, "retryable": retryable, **fields}
+
+        if failure is not None or current["delivery_status"] == "failed":
+            return outcome("failed", "delivery-failed", error={
+                "code": failure.code if failure else "delivery", "message": failure.message if failure
+                else current["error"]})
+        # pending or unknown: the hand-off was not confirmed, and the harness may still hold the message.
+        unconfirmed = current["delivery_status"] in ("pending", "unknown")
+        inline = current["form"] == "inline"
+        if inline:
+            exchange, seen, moving = self._steady_exchange(target, dispatch_id)
+        else:
+            exchange, seen, moving = None, self._observation(target, recorded), False
+        adapter = self.adapters.get(target.harness)
+        turn = None
+        if current["client_user_message_id"] and getattr(adapter, "supports_turn_status", False) is True:
+            asked = _activity(current["created_at"])
+            turn = adapter.turn_status(target.native_id, current["client_user_message_id"],
+                                       since=asked.timestamp() if asked else None)
+        status = (turn or {}).get("status")
+        if turn and turn.get("turn_id"):
+            result["turn_id"] = turn["turn_id"]
+        result["turn_status"] = None if status == "absent" else status
+        if unobserved is not None:
+            result["turn_state"] = "unknown"
+            result["error"] = {"code": unobserved.code, "message": unobserved.message}
+        elif seen["adapter"] == "live:blocked" or seen["host_state"] == "blocked":
+            result["turn_state"] = "blocked"
+        elif (seen["adapter"] == "live:running" or seen["host_state"] == "working" or moving
+              or status == "inProgress" or state == "timeout"):
+            # What the target does now outranks an end seen a moment ago: its next turn may be this question's.
+            result["turn_state"] = "running"
+        elif state in _READ_ENDS:
+            result["turn_state"] = "ended"
+        elif state == "gone":
+            result["turn_state"] = "gone"
+        elif lookup and seen["adapter"] in ("live:idle", "live:loaded", "offline"):
+            # A later look has no watch behind it: the harness's word on now, which the history must bear out.
+            result["turn_state"] = "idle"
+        else:
+            result["turn_state"] = "unknown"
+        result["observed"] = {"state": state or seen["adapter"] or seen["host_state"],
+                              "source": shown.name if shown else seen["host"] or target.harness}
+        said = (exchange or {}).get("answer")
+        if reply is not None and (reply["body"] or "").strip():
+            if reply["kind"] == "failed":
+                return outcome("failed", "reported-failed", reply_id=reply["dispatch_id"], answer=reply["body"],
+                               answer_source="report", partial_answer=said)
+            return outcome("answered", reply_id=reply["dispatch_id"], answer=reply["body"],
+                           answer_source="reply" if reply["kind"] == "reply" else "report")
+        if status not in (None, "absent", "completed", "inProgress"):
+            # The harness says the turn did not finish: text written before that is not an answer.
+            return outcome("failed", f"turn-{status}", partial_answer=said)
+        found = bool(exchange and exchange["found"])
+        # The end of the question's own turn: the harness's record of that turn, a later message after it in
+        # the history, or a target that is not at work once the history shows the question.
+        ended = status == "completed" or (status != "inProgress" and (
+            bool(found and exchange.get("followed"))
+            or (result["turn_state"] in ("ended", "idle") and (found or not inline))))
+        if ended:
+            result["turn_state"], result["error"] = "ended", None
+        elif result["turn_state"] == "gone":
+            return outcome("failed", "target-gone", partial_answer=said)
+        waiting = "needs-input" if result["turn_state"] == "blocked" else None
+        if not inline:
+            # The target reads the question from its mail: only its reply answers it, and a turn that ended
+            # before it read the question says nothing about it.
+            if ended and current["read_at"]:
+                return outcome("settled-no-reply", "no-reply")
+            if unobserved is not None and not ended:
+                return outcome("unknown", "unobserved", retryable=True)
+            return outcome("stalled", waiting or "no-reply-yet", retryable=True)
+        if exchange is None:
+            return outcome("unknown", "delivery-unconfirmed" if unconfirmed else "history-unreadable",
+                           retryable=True)
+        if not found:
+            if status in ("completed", "inProgress") or not exchange["whole"]:
+                # The turn exists, or older messages lie outside what was read.
+                return outcome("unknown", "question-not-in-recent-history", retryable=True)
+            if waiting:
+                return outcome("stalled", waiting, retryable=True)
+            if unconfirmed:
+                return outcome("unknown", "delivery-unconfirmed", retryable=True)
+            if result["turn_state"] in ("ended", "idle", "running"):
+                # Accepted by the harness and never shown to the session: nothing is consuming its queue, or
+                # it is still behind the turn that is running.
+                return outcome("stalled", "queued-not-started", retryable=True)
+            return outcome("unknown", "unobserved", retryable=True)
+        if ended:
+            if said:
+                return outcome("answered", answer=said, answer_source="turn",
+                               **({"answer_truncated": True} if exchange.get("cut") else {}))
+            return outcome("settled-no-reply", "no-final-message")
+        if waiting:
+            return outcome("stalled", waiting, retryable=True, partial_answer=said)
+        if result["turn_state"] == "unknown":
+            return outcome("unknown", "unobserved", retryable=True, partial_answer=said)
+        return outcome("stalled", "turn-end-missing" if said else "turn-running", retryable=True, partial_answer=said)
+
     def _watching(self, exc, notify):
         """A delivery error, with the watcher started when the message may still have arrived."""
         dispatch = exc.details.get("dispatch")
@@ -1644,7 +1975,8 @@ class Service:
 
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
                  kind="task", form="auto", reply_to=None, rewake=False, origin=None, origin_host=None,
-                 from_label=None, remote_dispatch_id=None, header=True, **_):
+                 from_label=None, remote_dispatch_id=None, header=True, answer_in_turn=False, expect_native=None,
+                 **_):
         _require_text(text, "Message")
         if kind not in _KINDS:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
@@ -1674,6 +2006,9 @@ class Service:
                 raise Error("routing_busy", "The target binding changed during delivery. Retry the send.")
             if expected is not None and member["id"] != expected:
                 raise Error("unregistered_target", "Sending requires an active registration for this target.")
+            if expect_native is not None and _target(member) != expect_native:
+                raise Error("binding_mismatch", f"{ref} is bound to {_target(member)}, not {expect_native}.",
+                            bound=_target(member), expected=expect_native)
             if member["id"] is not None:
                 self._cross_guard(sender, member["group_id"], cross_group)
             unread = self._unread(target.harness, target.native_id)
@@ -1728,6 +2063,11 @@ class Service:
                     # Whom to answer and how, as other mail has. A spawn's first prompt has its own preamble.
                     payload = (f"[session-dns] task {dispatch_id} from {label}. Answer: {_reply_command(dispatch_id)}. "
                                f"When finished: session-dns report --done '<summary>'.\n\n{text}")
+                elif kind == "question" and answer_in_turn:
+                    # ask reads the answer from the turn this message starts, so a target that cannot write
+                    # mail still answers.
+                    payload = (f"[session-dns] question from {label} (message {dispatch_id}). The asker is waiting: "
+                               f"give the answer as your final message of this turn.\n\n{text}")
                 elif kind != "task":
                     answer = f" Answer with `{_reply_command(dispatch_id)}`." if caller else ""
                     payload = f"[session-dns] {kind} from {label} (message {dispatch_id}).{answer}\n\n{text}"
@@ -1910,7 +2250,8 @@ class Service:
 
     def report(self, summary, failed=False, handoff=None, to=None):
         """Record a final checkin and tell whoever gave the caller its work that it is done or failed: --to, else
-        the sender of the newest task or question addressed to the caller since its spawn, else its spawner."""
+        the sender of the newest task or unanswered question addressed to the caller since its spawn, else its
+        parent."""
         _require_text(summary, "Summary")
         caller = self._require_caller("report")
         task = None
@@ -1925,9 +2266,16 @@ class Service:
                         "SELECT * FROM dispatches WHERE host=? AND target_harness=? AND target_native_id=? "
                         "AND kind IN ('task','question') AND idempotency_key NOT LIKE 'spawn-%' ORDER BY rowid DESC",
                         (self.config.host, caller.harness, caller.native_id)):
-                    if self._sender(row) is not None:
-                        task = row
-                        break
+                    if self._sender(row) is None:
+                        continue
+                    if row["kind"] == "question" and (
+                            (self.store.version >= 4 and row["closed_at"]) or db.execute(
+                                "SELECT 1 FROM dispatches WHERE host=? AND reply_to=? AND from_harness=? "
+                                "AND from_native_id=?", (self.config.host, row["dispatch_id"], caller.harness,
+                                                         caller.native_id)).fetchone()):
+                        continue  # Already answered: the report belongs to whoever gave the work.
+                    task = row
+                    break
                 parent = None
                 if member and member.get("spawned_by"):
                     parent = db.execute("SELECT harness,native_id FROM members WHERE id=? AND host=?",
@@ -1957,6 +2305,7 @@ class Service:
         with self.store.snapshot():
             members = [dict(row) for row in self.store.db.execute(
                 ACTIVE_MEMBER + " ORDER BY g.name, m.alias", (self.config.host,))]
+            outside = {m["id"]: f"{m['group_name']}/{m['alias']}" for m in members}
             root = None
             if ref is not None and ref.startswith("@"):
                 group = self.store.group(identity.slug(ref[1:]))
@@ -1974,7 +2323,9 @@ class Service:
                                   "role": m["role"], "status_note": m["status_note"],
                                   "unread": self._unread(m["harness"], m["native_id"]),
                                   "shown": self._shown(Native(m["harness"], m["native_id"])),
-                                  "last_dispatch": last["delivery_status"] if last else None, "children": []}
+                                  "last_dispatch": last["delivery_status"] if last else None,
+                                  "id": m["id"], "host": self.config.host, "parent": None,
+                                  **self._work(m), "children": []}
                 if self.store.version >= 4:
                     # Sessions on other machines this member sent to, as leaves with the last status.
                     leaves = {}
@@ -1995,6 +2346,11 @@ class Service:
         roots = []
         for m in members:
             parent = nodes.get(m.get("spawned_by"))
+            if parent:
+                nodes[m["id"]]["parent"] = parent["ref"]
+            elif m.get("spawned_by") in outside:
+                # The parent is active but not in this selection, as with a parent in another group.
+                nodes[m["id"]]["parent"] = outside[m["spawned_by"]]
             (parent["children"] if parent else roots).append(nodes[m["id"]])
         for node in nodes.values():
             node["children"].extend(node.pop("remote", []))
@@ -2010,6 +2366,7 @@ class Service:
                     except Error as exc:
                         probe = {"state": "unknown", "reason": exc.message}
                 nodes[m["id"]]["state"] = probe.get("state", "unknown")
+                nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"])
                 native = Native(m["harness"], m["native_id"])
                 found = []
                 for host in self.hosts:
@@ -2021,7 +2378,61 @@ class Service:
                         found.append(_shown(host.name, where))
                 if found:
                     nodes[m["id"]]["shown"] = ", ".join(found)
-        return {"roots": roots}
+        return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots}
+
+    def _work(self, member):
+        """What a member still owes and last reported: `in_flight` holds the tasks and questions of the last day
+        that reached it and have no reply, report or stop notice yet, newest first; text is never included."""
+        if self.store.version < 3:
+            return {"in_flight": [], "last_report": None}
+        who = (self.config.host, member["harness"], member["native_id"])
+        since = (datetime.now(timezone.utc) - timedelta(hours=_IN_FLIGHT_HOURS)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        report = self.store.db.execute(
+            "SELECT rowid, dispatch_id, kind, created_at, body FROM dispatches WHERE host=? AND from_harness=? "
+            "AND from_native_id=? AND kind IN ('done','failed') ORDER BY rowid DESC LIMIT 1", who).fetchone()
+        rows = self.store.db.execute(
+            "SELECT d.* FROM dispatches d WHERE d.host=? AND d.target_harness=? AND d.target_native_id=? "
+            "AND d.kind IN ('task','question') AND d.form IN ('inline','wake') "
+            "AND d.delivery_status IN ('queued','completed','stored') AND d.created_at>=? AND d.rowid>? "
+            + ("AND d.closed_at IS NULL " if self.store.version >= 4 else "") +
+            "AND NOT EXISTS (SELECT 1 FROM dispatches r WHERE r.host=d.host AND r.reply_to=d.dispatch_id) "
+            "ORDER BY d.rowid DESC LIMIT ?", (*who, since, report["rowid"] if report else 0, _IN_FLIGHT_LIMIT))
+        now = datetime.now(timezone.utc)
+        waiting = []
+        for row in rows:
+            asked = _activity(row["created_at"])
+            waiting.append({
+                "dispatch_id": row["dispatch_id"], "idempotency_key": row["idempotency_key"], "kind": row["kind"],
+                "from": self._sender_label(row), "delivery_status": row["delivery_status"], "form": row["form"],
+                # A stored message waits for check; one that was read is being worked on, as a queued one may be.
+                "stage": "read" if row["read_at"] else row["delivery_status"],
+                "queue_id": row["queue_id"], "turn_id": row["turn_id"],
+                "client_user_message_id": row["client_user_message_id"], "sent_at": row["created_at"],
+                "age_seconds": int((now - asked).total_seconds()) if asked else None})
+        return {"in_flight": waiting,
+                "last_report": {"id": report["dispatch_id"], "kind": report["kind"], "at": report["created_at"],
+                                "handoff": "\n\nHandoff: " in (report["body"] or "")} if report else None}
+
+    def _blocked_at(self, member, probe, in_flight):
+        """Why a member is not getting on, when that can be shown: {"reason_code", "evidence", "observed_at"}."""
+        state = probe.get("state")
+        if state == "live:blocked":
+            return {"reason_code": "needs-input", "evidence": probe.get("reason"), "observed_at": _now()}
+        adapter = self.adapters.get(member["harness"])
+        # One look per member, at the newest message old enough to have started and young enough to matter.
+        waiting = next((item for item in in_flight if item["form"] == "inline" and item["client_user_message_id"]
+                        and _QUEUED_GRACE <= (item["age_seconds"] or 0) <= _QUEUED_WINDOW), None)
+        if waiting and state in ("live:idle", "live:loaded", "offline") \
+                and getattr(adapter, "supports_turn_status", False) is True:
+            asked = _activity(waiting["sent_at"])
+            turn = adapter.turn_status(member["native_id"], waiting["client_user_message_id"],
+                                       since=asked.timestamp() if asked else None, timeout=_QUEUED_PROBE_TIMEOUT)
+            # Only a complete look that found no turn with the message counts; a failed look says nothing.
+            if turn and turn.get("status") == "absent":
+                return {"reason_code": "queued-not-started", "observed_at": _now(),
+                        "evidence": f"message {waiting['dispatch_id']} was accepted {waiting['age_seconds']} s ago, "
+                                    "the session is not running, and no turn since then carries it"}
+        return None
 
     def _shown(self, native):
         """Where front-ends last reported showing this session, as text, or None."""
@@ -2800,11 +3211,13 @@ class Service:
 
     def spawn(self, ref, harness="codex", cwd=None, model=None, effort=None, role="", scopes=None,
               prompt=None, preamble=True, replace=False, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
-              *, name=None, notify=None):
+              *, name=None, notify=None, parent=None, if_absent=False):
         with self.store.snapshot():
             self._refuse_remote(ref, "spawn creates sessions on this machine only. Send a task to a session there.",
                                 code="unsupported_spawn")
         group_name, alias = identity.qualified(ref)
+        if if_absent and replace:
+            raise Error("invalid_argument", "--if-absent keeps an existing member; --replace retires it. Pick one.")
         adapter = self.adapters.get(harness)
         if not adapter or not adapter.supports_spawn:
             raise Error("unsupported_spawn", f"Session creation is unavailable for {harness}.")
@@ -2830,9 +3243,23 @@ class Service:
             if prompt is not None:
                 self._cross_guard(sender, group["id"], cross_group)
             self._available(group["id"], alias)
-            if self.store.member_by_alias(group["id"], alias) and not replace:
-                raise Error("alias_exists", f"{ref} already exists. Use --replace to retire it.")
+            existing = self.store.member_by_alias(group["id"], alias)
             roots = scope.narrow(scopes, group["scopes"])
+            above = self._parent_of(parent, group["id"], cross_group, existing) if parent is not None else None
+            if existing and if_absent:
+                # The member is already there: reuse it when it is what was asked for, and send it nothing.
+                differs = [what for what, asked, has in (
+                    ("harness", harness, existing["harness"]), ("role", role or None, existing["role"]),
+                    ("scope", sorted(roots or group["scopes"]) if scopes else None,
+                     sorted(existing["scopes"] or group["scopes"])),
+                    ("parent", above["id"] if above else None, existing["spawned_by"]),
+                ) if asked is not None and asked != has]
+                if differs:
+                    raise Error("spawn_conflict", f"{ref} exists with another {' and '.join(differs)}.",
+                                differs=differs, member=existing)
+                return {"member": existing, "spawn": "reused"}
+            if existing and not replace:
+                raise Error("alias_exists", f"{ref} already exists. Use --replace to retire it.")
             directory = scope.normalize(cwd or (roots or group["scopes"])[0])
             if not os.path.isdir(directory) or not any(scope.within(directory, r) for r in (roots or group["scopes"])):
                 raise Error("invalid_cwd", "Spawn needs an existing directory within the member's effective scopes.")
@@ -2850,14 +3277,14 @@ class Service:
             with self.store.routing(membership=True, timeout=10.0), self.store.write() as db:
                 if not db.execute("DELETE FROM spawn_reservations WHERE token=?", (token,)).rowcount:
                     raise Error("reservation_lost", f"The reservation for {ref} was released.")
-                spawner = self._self()
+                spawner = above or self._self()
                 member = self._register(group, alias, native, role, receipt.get("model") or model or "", roots, "",
                                         replace, False, spawned_by=spawner["id"] if spawner else None)
                 teammates = [f"{m['alias']} ({m['role'] or m['harness']})" for m in self.store.members(group["id"])
                              if m["id"] != member["id"]]
         except (Error, OSError, sqlite3.Error) as exc:
             raise Error("spawn_registration_failed", str(exc), target=str(native), reservation=token, ref=ref) from exc
-        result = {"member": member}
+        result = {"member": member, "spawn": "created"}
         if prompt is not None:
             if preamble:
                 prompt = (f"Room {ref}. Identity {native}. Role {role or 'unspecified'}.\n"

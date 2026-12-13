@@ -21,9 +21,9 @@ _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
 
 # The commands an agent uses every day, listed first in --help and alone when no command is given.
-EVERYDAY = ("send", "check", "reply", "spawn", "report", "wait", "read", "whoami")
+EVERYDAY = ("send", "ask", "check", "reply", "spawn", "report", "wait", "read", "whoami")
 _TOPICS = (
-    ("rooms and members", ("group", "join", "leave", "suggest", "checkin")),
+    ("rooms and members", ("group", "join", "parent", "leave", "suggest", "checkin")),
     ("status and reading", ("status", "resolve", "search", "tree", "inbox", "dispatches")),
     ("scope", ("check-scope",)),
     ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook")),
@@ -36,6 +36,11 @@ examples:
   session-dns send codex:<UUID> --task-file task.md --wait
   session-dns send room/lead 'Which branch should the fix go to?' --kind question
   session-dns send room/lead 'Main is merged; no answer needed.' --kind note""",
+    "ask": """\
+examples:
+  session-dns ask room/lead 'Which branch should the fix go to?' --json
+  session-dns ask room/lead --task-file question.md --idempotency-key plan-7 --timeout 300
+  session-dns ask --dispatch <ID> --json""",
     "check": """\
 examples:
   session-dns check
@@ -175,6 +180,15 @@ def _build_parser():
     join.add_argument("--note", default="")
     join.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
     join.add_argument("--move", action="store_true", help="move a session already bound to an alias")
+    join.add_argument("--parent", metavar="REF", help="the member this session works under; reports go to it "
+                      "and tree shows the session beneath it")
+    join.add_argument("--cross-group", action="store_true", help="allow a parent in another group")
+
+    parent = command(commands, "parent", "Put a member under another member", "set_parent")
+    parent.add_argument("ref", metavar="REF", help="the member to place, or self")
+    parent.add_argument("parent", nargs="?", metavar="PARENT", help="the member it works under")
+    parent.add_argument("--none", action="store_true", help="clear the parent")
+    parent.add_argument("--cross-group", action="store_true", help="allow a parent in another group")
 
     leave = command(commands, "leave", "Retire an active member binding", "leave")
     leave.add_argument("ref", nargs="?", default="self")
@@ -200,6 +214,10 @@ def _build_parser():
     initial_task.add_argument("--task-file", metavar="FILE", help="read the initial prompt from a UTF-8 file")
     spawn.add_argument("--no-preamble", dest="preamble", action="store_false", help="queue the original prompt")
     spawn.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
+    spawn.add_argument("--if-absent", action="store_true",
+                       help="reuse a member already at this alias when its harness, role, scope and parent "
+                            "match what is asked, and send it nothing; refuse when they differ")
+    spawn.add_argument("--parent", metavar="REF", help="the member the new session works under (default: the caller)")
     spawn.add_argument("--cross-group", action="store_true", help="allow dispatch to another group")
     spawn.add_argument("--wait", action="store_true", help="wait until the spawned session finishes its turn")
     spawn.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS", help="wait deadline in seconds (default: 1800)")
@@ -277,6 +295,23 @@ def _build_parser():
     send.add_argument("--from-label", help=argparse.SUPPRESS)
     send.add_argument("--from-dispatch", help=argparse.SUPPRESS)
     send.add_argument("--reply-to", help=argparse.SUPPRESS)
+
+    ask = command(commands, "ask", "Ask a session a question and return its answer", "ask")
+    ask.description += (". Exit status: 0 answered, 3 settled-no-reply, 4 stalled, 5 failed, 6 unknown, "
+                        "1 not sent, 2 usage")
+    ask.add_argument("ref", nargs="?", help="member alias, group/alias, or a native HARNESS:ID reference")
+    ask.add_argument("text", nargs="?", metavar="TEXT|-", help="the question, or '-' to read stdin")
+    ask.add_argument("--task-file", metavar="FILE", help="read the question from a UTF-8 file")
+    ask.add_argument("--idempotency-key", metavar="KEY",
+                     help="a repeated key sends nothing and looks at the earlier question again")
+    ask.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
+                     help="how long to wait for the turn to end (default: 120)")
+    ask.add_argument("--interval", type=float, default=5.0, metavar="SECONDS",
+                     help="live probe polling interval in seconds (default: 5)")
+    ask.add_argument("--expect-native", metavar="HARNESS:ID",
+                     help="refuse to send unless the target is bound to this session")
+    ask.add_argument("--cross-group", action="store_true", help="allow a question to another group")
+    ask.add_argument("--dispatch", metavar="ID", help="look at an earlier ask again without sending")
 
     nudge = command(commands, "nudge", "Deliver the mail notice again to a session with unread mail", "nudge")
     nudge.add_argument("ref", help="member alias, group/alias, or a native HARNESS:ID reference")
@@ -424,6 +459,23 @@ def _prepare_arguments(parser, args):
         if args.operation == "spawn" and args.prompt is not None and not args.prompt.strip():
             parser.error("spawn requires a nonempty initial prompt when one is supplied")
 
+    if args.operation == "ask":
+        task_file = vars(args).pop("task_file")
+        if args.dispatch is not None:
+            if args.ref is not None or args.text is not None or task_file is not None:
+                parser.error("ask --dispatch takes no target or question")
+        else:
+            if args.ref is None:
+                parser.error("ask requires a target, or --dispatch ID")
+            if task_file is not None:
+                if args.text is not None:
+                    parser.error("give the question as text or with --task-file, not both")
+                args.text = Path(task_file).read_bytes().decode("utf-8")
+            elif args.text == "-":
+                args.text = sys.stdin.read()
+            if args.text is None or not args.text.strip():
+                parser.error("ask requires a nonempty question")
+
     if args.operation == "reply":
         task_file = vars(args).pop("task_file")
         if task_file is not None:
@@ -508,6 +560,33 @@ def _status_line(member, alias_only=False):
 
 def _binding_result(result):
     return _binding_line(result.get("member", result)) or _json(result, indent=2)
+
+
+# ask's exit status says how the question ended, so a script need not parse the result to branch on it.
+ASK_EXIT = {"answered": 0, "settled-no-reply": 3, "stalled": 4, "failed": 5, "unknown": 6}
+
+
+def _ask_result(result):
+    target = result["target"]
+    head = [target["ref"] or f"{target['harness']}:{target['native_id']}", result["status"]]
+    if result["reason_code"]:
+        head.append(result["reason_code"])
+    if result["answer_source"]:
+        head.append(f"from {result['answer_source']}")
+    head.append(f"message {result['dispatch_id']}")
+    lines = [" | ".join(head)]
+    if result.get("error"):
+        lines.append(_one_line(result["error"].get("message") or ""))
+    text = result["answer"] if result["answer"] is not None else result["partial_answer"]
+    if text:
+        if result["answer"] is None:
+            lines.append("Written so far, not a final answer:")
+        lines += ["", text]
+    return "\n".join(lines)
+
+
+def _parent_result(result):
+    return f"{_binding_line(result['member'])} | under {result['parent'] or 'nobody'}"
 
 
 def _leave_result(result):
@@ -819,8 +898,12 @@ def _tree_result(result):
             parts.append(f"shown {node['shown']}")
         if node.get("last_dispatch"):
             parts.append(f"last {node['last_dispatch']}")
+        if node.get("in_flight"):
+            parts.append(f"in flight {len(node['in_flight'])}")
         if node.get("state"):
             parts.append(node["state"])
+        if node.get("blocked"):
+            parts.append(f"blocked {node['blocked']['reason_code']}")
         lines.append("  " * depth + " | ".join(_one_line(part) for part in parts if part))
         for child in node["children"]:
             walk(child, depth + 1)
@@ -919,6 +1002,8 @@ def _mark_read_result(result):
 
 def _spawn_result(result):
     lines = [_binding_result(result)]
+    if result.get("spawn") == "reused":
+        return lines[0] + " | reused, nothing sent"
     ref = _member_ref(result["member"]) or _native_ref(result["member"])
     if result.get("dispatch"):
         lines.append(_receipt(result["dispatch"], next_line=False))
@@ -988,6 +1073,8 @@ _FORMATTERS = {
     "group_show": _group_result,
     "group_archive": _group_result,
     "join": _binding_result,
+    "set_parent": _parent_result,
+    "ask": _ask_result,
     "leave": _leave_result,
     "suggest": _suggest_result,
     "spawn": _spawn_result,
@@ -1127,6 +1214,8 @@ def main(argv=None):
         format_result = _FORMATTERS.get(operation)
         print(format_result(result) if format_result else _json(result, indent=2))
 
+    if operation == "ask":
+        return ASK_EXIT[result["status"]]
     receipt = result.get("dispatch", result)
     failed_delivery = bool(receipt and receipt.get("delivery_status") in {"pending", "unknown", "failed"})
     wait_timed_out = bool(result.get("timed_out") or (result.get("wait") or {}).get("timed_out"))
