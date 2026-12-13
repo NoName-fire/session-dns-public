@@ -22,6 +22,7 @@ from . import hosts, identity, opening, reading, remote, scope
 from .adapters import SessionView, adapters_for
 from .adapters.base import HarnessAdapter
 from .config import Config, discovery_timeout
+from .hosts import herdr_front
 from .models import Error, Native
 from .store import ACTIVE_MEMBER, NOW, SCHEMA_VERSION, RegistryChanged, Store
 
@@ -3734,7 +3735,8 @@ class Service:
 
     def spawn(self, ref, harness="codex", cwd=None, model=None, effort=None, role="", scopes=None,
               prompt=None, preamble=True, replace=False, cross_group=False, wait=False, timeout=1800.0, interval=5.0,
-              *, name=None, notify=None, parent=None, if_absent=False):
+              *, name=None, notify=None, parent=None, if_absent=False, front=None, herdr_session=None,
+              herdr_workspace=None):
         with self.store.snapshot():
             self._refuse_remote(ref, "spawn creates sessions on this machine only. Send a task to a session there.",
                                 code="unsupported_spawn")
@@ -3747,6 +3749,8 @@ class Service:
             raise Error("unsupported_spawn", refusal if isinstance(refusal, str) else (
                 f"Session creation is unavailable for {harness}. Start the session in {harness} itself and "
                 f"register it with session-dns join <room>/<alias> {harness}:<ID>."))
+        # A front-end to open the session in is checked before anything is created.
+        shown = herdr_front.check(harness, front, self.hosts, herdr_session) if front is not None else None
         if name is not None:
             _require_text(name, "Session name")
         elif harness == "codex":
@@ -3792,7 +3796,11 @@ class Service:
             db.execute("INSERT INTO spawn_reservations(group_id,alias,token) VALUES(?,?,?)",
                        (group["id"], alias, token))
         try:
-            receipt = adapter.spawn(directory, model=model, effort=effort, name=name)
+            if shown:
+                receipt = herdr_front.start(*shown, group_name, alias, directory, harness, model=model, effort=effort,
+                                            name=name, workspace=herdr_workspace)
+            else:
+                receipt = adapter.spawn(directory, model=model, effort=effort, name=name)
         except Error as exc:
             if exc.details.get("unconfirmed", False) or (exc.details.get("receipt") or {}).get("threadId"):
                 raise Error(exc.code, exc.message, **{**exc.details, "reservation": token, "ref": ref}) from exc
@@ -3811,6 +3819,11 @@ class Service:
         except (Error, OSError, sqlite3.Error) as exc:
             raise Error("spawn_registration_failed", str(exc), target=str(native), reservation=token, ref=ref) from exc
         result = {"member": member, "spawn": "created"}
+        if shown:
+            # The pane is where the member is shown: delivery, wait and tree find it there.
+            self._record_location(native, shown[0], receipt["where"])
+            result["front"] = {**receipt["where"], "agent": receipt["agent"],
+                               "session_reported": receipt["session_reported"]}
         if prompt is not None:
             framing = None
             if preamble:

@@ -55,7 +55,8 @@ examples:
 examples:
   session-dns spawn room/reviewer --cwd . --role reviewer --task-file review.md
   session-dns spawn room/ui --model gpt-6.1-terra --effort medium --prompt 'Check the screenshots in docs/.'
-  session-dns spawn room/helper --harness agy --prompt 'Summarize the open issues.' --wait""",
+  session-dns spawn room/helper --harness agy --prompt 'Summarize the open issues.' --wait
+  session-dns spawn room/pair --harness claude --front herdr --prompt 'Fix the failing test.'""",
     "report": """\
 examples:
   session-dns report --done 'The interface is changed and the unit tests pass.' --handoff 'Run the regression suite.'
@@ -226,6 +227,12 @@ def _build_parser():
     spawn.add_argument("--interval", type=float, default=5.0, metavar="SECONDS", help="live probe polling interval in seconds (default: 5)")
     spawn.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
                        help="tell the caller when the new session stops (default: when the caller has an identity)")
+    spawn.add_argument("--front", choices=("herdr",),
+                       help="open the session's interactive CLI in a new Herdr pane instead of headless (claude)")
+    spawn.add_argument("--herdr-session", metavar="NAME",
+                       help="Herdr session for --front herdr (default: the caller's, else Herdr's default)")
+    spawn.add_argument("--herdr-workspace", metavar="LABEL",
+                       help="Herdr workspace label for --front herdr (default: the room name)")
 
     spawn_cancel = command(commands, "spawn-cancel", "Release an interrupted spawn reservation", "spawn_cancel")
     spawn_cancel.add_argument("ref", metavar="GROUP/ALIAS")
@@ -442,6 +449,8 @@ def _prepare_arguments(parser, args):
         parser.error("--watch must be a positive finite number of seconds")
     if args.operation == "spawn" and args.wait and args.prompt is None and args.task_file is None:
         parser.error("spawn --wait requires --prompt or --task-file")
+    if args.operation == "spawn" and args.front is None and (args.herdr_session or args.herdr_workspace):
+        parser.error("--herdr-session and --herdr-workspace need --front herdr")
 
     if args.operation == "check_scope":
         if args.paths is None and args.text is None:
@@ -1072,6 +1081,9 @@ def _spawn_result(result):
     if result.get("spawn") == "reused":
         return lines[0] + " | reused, nothing sent"
     ref = _member_ref(result["member"]) or _native_ref(result["member"])
+    if result.get("front"):
+        front = result["front"]
+        lines.append(f"Herdr session {front['session']} | pane {front['pane_id']} | agent {front['agent']}")
     if result.get("dispatch"):
         lines.append(_receipt(result["dispatch"], next_line=False))
     if result.get("wait"):
