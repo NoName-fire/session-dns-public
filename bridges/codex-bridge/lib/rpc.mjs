@@ -20,6 +20,9 @@ function unixUpgrade(socketPath, onError) {
   return {
     webSocketOptions: {maxPayloadSize},
     dispatch({method, path, headers}, handler) {
+      // Undici 7 uses legacy callbacks; Undici 8 passes a controller to each callback.
+      const modern = typeof handler.onRequestStart === 'function';
+      const controller = {abort: (reason) => (socket ?? request).destroy(reason), rawHeaders: null};
       const upgradeHeaders = new Headers(headers);
       upgradeHeaders.delete('sec-websocket-extensions');
       upgradeHeaders.set('connection', 'Upgrade');
@@ -28,7 +31,8 @@ function unixUpgrade(socketPath, onError) {
         socketPath, method, path, headers: Object.fromEntries(upgradeHeaders), agent: false,
       });
       request.on('error', (error) => {
-        handler.onError(error);
+        if (modern) handler.onResponseError(controller, error);
+        else handler.onError(error);
         onError(error);
       });
       request.on('response', (response) => {
@@ -39,9 +43,16 @@ function unixUpgrade(socketPath, onError) {
         socket.pause();
         if (head.length) socket.unshift(head);
         socket.on('error', onError);
-        handler.onUpgrade(response.statusCode, response.rawHeaders.map((value) => Buffer.from(value, 'latin1')), socket);
+        const rawHeaders = response.rawHeaders.map((value) => Buffer.from(value, 'latin1'));
+        if (modern) {
+          controller.rawHeaders = rawHeaders;
+          handler.onRequestUpgrade(controller, response.statusCode, response.headers, socket);
+        } else {
+          handler.onUpgrade(response.statusCode, rawHeaders, socket);
+        }
       });
-      handler.onConnect(() => this.disconnect());
+      if (modern) handler.onRequestStart(controller);
+      else handler.onConnect(controller.abort);
       request.end();
       return true;
     },
