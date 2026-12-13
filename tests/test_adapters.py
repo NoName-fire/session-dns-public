@@ -745,6 +745,98 @@ class CodexMarkReadTests(unittest.TestCase):
         self.assertEqual(codex.mark_read("not-a-thread", set())["status"], "kept")
 
 
+class FakeQueueRpc:
+    """A fake App Server queue: pages of two entries, and the not-found error of an entry that started."""
+    def __init__(self, entries, fail=None):
+        self.entries, self.fail, self.calls = entries, fail, []
+
+    def __call__(self, path, timeout=3):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def request(self, method, params):
+        from session_dns.adapters._codex_rpc import RpcError
+        self.calls.append((method, params))
+        if self.fail:
+            raise self.fail
+        found = [entry for entry in self.entries if entry["id"] == params.get("queuedSubmissionId")]
+        if method == "thread/queue/list":
+            start = int(params.get("cursor") or 0)
+            page = self.entries[start:start + 2]
+            return {"data": page, "nextCursor": str(start + 2) if start + 2 < len(self.entries) else None}
+        if method == "thread/queue/update":
+            if not found:
+                raise RpcError(-32600, f"queued submission not found: {params['queuedSubmissionId']}")
+            found[0]["input"] = params["input"]
+            return {"queuedSubmission": found[0]}
+        if method == "thread/queue/delete":
+            if found:
+                self.entries.remove(found[0])
+            return {"deleted": bool(found)}
+        raise AssertionError(method)
+
+
+class CodexQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.codex = adapters_for(config())["codex"]
+
+    def entries(self, count=3):
+        return [{"id": f"q{n}", "clientUserMessageId": f"m{n}",
+                 "input": [{"type": "text", "text": f"one {n}"}, {"type": "text", "text": " two"}]}
+                for n in range(1, count + 1)]
+
+    def test_only_codex_edits_the_queue(self):
+        adapters = adapters_for(config())
+        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_queue_edit}, {"codex"})
+        for name in ("agy", "dsh", "claude"):
+            self.assertIsNone(adapters[name].queued("x"))
+            self.assertFalse(adapters[name].queue_update("x", "q", "t"))
+            self.assertFalse(adapters[name].queue_delete("x", "q"))
+
+    def test_lists_every_page_in_queue_order(self):
+        rpc = FakeQueueRpc(self.entries())
+        with patch("session_dns.adapters.codex.AppServerRpc", rpc):
+            queued = self.codex.queued(THREAD_ID)
+        self.assertEqual(queued, [{"queue_id": f"q{n}", "client_user_message_id": f"m{n}", "text": f"one {n} two"}
+                                  for n in (1, 2, 3)])
+        self.assertEqual([call[1].get("cursor") for call in rpc.calls], [None, "2"])
+        self.assertEqual(rpc.calls[0][1]["threadId"], THREAD_ID)
+
+    def test_an_unreadable_queue_is_none_and_never_raises(self):
+        from session_dns.adapters._codex_rpc import ProtocolError, RpcError
+        for failure in (RpcError(-32601, "unknown method"), ProtocolError("bad"), OSError("gone")):
+            with patch("session_dns.adapters.codex.AppServerRpc", FakeQueueRpc(self.entries(), fail=failure)):
+                self.assertIsNone(self.codex.queued(THREAD_ID))
+                self.assertFalse(self.codex.queue_update(THREAD_ID, "q1", "t"))
+                self.assertFalse(self.codex.queue_delete(THREAD_ID, "q1"))
+        # A page that is not a list, an entry without an ID, and a cursor that repeats are not trusted.
+        for page in ({"data": None}, {"data": [{"input": []}]}, {"data": [], "nextCursor": "c"}):
+            rpc = FakeQueueRpc([])
+            rpc.request = lambda method, params, page=page: page
+            with patch("session_dns.adapters.codex.AppServerRpc", rpc):
+                self.assertIsNone(self.codex.queued(THREAD_ID))
+        self.assertIsNone(self.codex.queued("not-a-thread"))
+        self.assertIsNone(adapters_for(config(socket_path=None))["codex"].queued(THREAD_ID))
+
+    def test_update_and_delete_report_whether_the_entry_was_still_there(self):
+        rpc = FakeQueueRpc(self.entries(2))
+        with patch("session_dns.adapters.codex.AppServerRpc", rpc):
+            self.assertTrue(self.codex.queue_update(THREAD_ID, "q1", "new text"))
+            self.assertEqual(rpc.entries[0]["input"], [{"type": "text", "text": "new text"}])
+            self.assertEqual(rpc.calls[-1][1], {"threadId": THREAD_ID, "queuedSubmissionId": "q1",
+                                                "input": [{"type": "text", "text": "new text"}]})
+            self.assertTrue(self.codex.queue_delete(THREAD_ID, "q1"))
+            # Gone already: the update is refused with -32600, the delete says deleted: false.
+            self.assertFalse(self.codex.queue_update(THREAD_ID, "q1", "again"))
+            self.assertFalse(self.codex.queue_delete(THREAD_ID, "q1"))
+            self.assertFalse(self.codex.queue_update(THREAD_ID, "q2", "  "))
+
+
 class AgyProbeTests(unittest.TestCase):
     def test_uses_documented_loopback_api_and_ignores_proxy(self):
         calls = queue.Queue()

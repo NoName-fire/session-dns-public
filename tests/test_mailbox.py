@@ -1422,5 +1422,257 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.lead.store.db.execute("SELECT COUNT(*) FROM locations").fetchone()[0], 2)
 
 
+class FakeQueue:
+    """A harness queue session-dns may edit: entries wait until start() takes the first one into a turn."""
+    def __init__(self, bridge):
+        self.entries, self.count, self.refuse_update = [], 0, False
+        self.calls = []
+        bridge.supports_queue_edit = True
+        bridge.send.side_effect = self.send
+        bridge.queued.side_effect = lambda native_id: [dict(entry) for entry in self.entries]
+        bridge.queue_update.side_effect = self.update
+        bridge.queue_delete.side_effect = self.delete
+
+    def add(self, text):
+        self.count += 1
+        entry = {"queue_id": f"q{self.count}", "client_user_message_id": f"m{self.count}", "text": text}
+        self.entries.append(entry)
+        return entry
+
+    def send(self, native_id, text, routing_fd=None):
+        entry = self.add(text)
+        return {"status": "queued", "queue_id": entry["queue_id"], "clientUserMessageId": entry["client_user_message_id"]}
+
+    def find(self, queue_id):
+        return next((entry for entry in self.entries if entry["queue_id"] == queue_id), None)
+
+    def update(self, native_id, queue_id, text):
+        self.calls.append(("update", queue_id))
+        entry = self.find(queue_id)
+        if entry is None or self.refuse_update:
+            return False
+        entry["text"] = text
+        return True
+
+    def delete(self, native_id, queue_id):
+        self.calls.append(("delete", queue_id))
+        entry = self.find(queue_id)
+        if entry is None:
+            return False
+        self.entries.remove(entry)
+        return True
+
+    def start(self):
+        return self.entries.pop(0)
+
+    def texts(self):
+        return [entry["text"] for entry in self.entries]
+
+
+class QueueMergeTests(unittest.TestCase):
+    open = MailboxTests.open
+    row = MailboxTests.row
+    anonymous = MailboxTests.anonymous
+
+    def setUp(self):  # The mailbox fixture plus a queue the bridge can edit.
+        MailboxTests.setUp(self)
+        self.queue = FakeQueue(self.bridge)
+        self.foreign = self.open("codex:foreign")
+
+    stored = row
+
+    def test_a_notice_is_withdrawn_when_its_mail_is_read(self):
+        # A person's own queued line is never touched.
+        typed = self.queue.add("typed in the app")
+        first = self.lead.send("worker", "x" * 4001)
+        self.assertEqual(self.queue.texts(), ["typed in the app", NOTICE.format(count=1, sender="a/lead")])
+        self.assertEqual(self.worker.check()["messages"][0]["id"], first["dispatch_id"])
+        self.assertEqual(self.queue.texts(), ["typed in the app"])
+        self.assertEqual(self.queue.calls, [("delete", "q2")])
+        # The record of the withdrawn notice is cleared: nothing waits for a turn it will never start.
+        row = self.stored(first["dispatch_id"])
+        self.assertEqual((row["queue_id"], row["client_user_message_id"], row["delivery_status"]),
+                         (None, None, "queued"))
+        # Mail after the read gets a notice of its own, and reading it removes that one too.
+        self.lead.send("worker", "y" * 4001)
+        self.assertEqual(self.queue.texts(), ["typed in the app", NOTICE.format(count=1, sender="a/lead")])
+        self.worker.check()
+        self.assertEqual(self.queue.entries, [typed])
+
+    def test_a_notice_that_started_is_left_alone(self):
+        self.lead.send("worker", "x" * 4001)
+        self.queue.start()
+        self.worker.check()
+        self.assertEqual(self.queue.calls, [])
+        # Nothing to withdraw without mail to read.
+        self.worker.check()
+        self.assertEqual(self.queue.calls, [])
+
+    def test_a_second_notice_rewrites_the_waiting_one(self):
+        first = self.lead.send("worker", "x" * 4001)
+        again = self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertEqual(self.bridge.send.call_count, 1)
+        self.assertEqual(self.queue.texts(), [NOTICE.format(count=2, sender="a/lead, b/foreign") + " (notice #2)"])
+        self.assertTrue(again["notice"]["merged"])
+        self.assertEqual((again["delivery_status"], again["queue_id"], again["client_user_message_id"]),
+                         ("queued", first["queue_id"], first["client_user_message_id"]))
+        nudged = self.lead.nudge("worker")
+        self.assertTrue(nudged["merged"])
+        self.assertEqual((nudged["queue_id"], nudged["delivery_status"]), (first["queue_id"], "queued"))
+        self.assertEqual(self.queue.texts(), [NOTICE.format(count=2, sender="a/lead, b/foreign") + " (notice #3)"])
+        self.worker.check()
+        self.assertEqual(self.queue.entries, [])
+        for dispatch in (first, again):
+            self.assertIsNone(self.stored(dispatch["dispatch_id"])["queue_id"])
+
+    def test_other_waiting_notices_are_removed_when_one_is_rewritten(self):
+        self.lead.send("worker", "x" * 4001)
+        self.queue.refuse_update = True
+        self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertEqual(len(self.queue.entries), 2)
+        self.queue.refuse_update = False
+        nudged = self.lead.nudge("worker")
+        self.assertTrue(nudged["merged"])
+        self.assertEqual(self.queue.texts(), [NOTICE.format(count=2, sender="a/lead, b/foreign") + " (notice #3)"])
+        self.assertEqual(self.queue.entries[0]["queue_id"], "q2")
+        self.assertIsNone(self.lead.store.db.execute(
+            "SELECT 1 FROM dispatches WHERE queue_id='q1'").fetchone())
+
+    def test_a_notice_that_cannot_be_rewritten_is_delivered_as_before(self):
+        self.lead.send("worker", "x" * 4001)
+        self.queue.start()
+        again = self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertEqual(self.bridge.send.call_count, 2)
+        self.assertNotIn("merged", again["notice"])
+        self.assertEqual(len(self.queue.entries), 1)
+        # A queue that cannot be read changes nothing either.
+        self.bridge.queued.side_effect = lambda native_id: None
+        self.foreign.send("a/worker", "again", cross_group=True, rewake=True)
+        self.assertEqual(self.bridge.send.call_count, 3)
+
+    def test_coalesced_mail_refreshes_the_waiting_notice(self):
+        self.lead.send("worker", "x" * 4001)
+        short = self.foreign.send("a/worker", "short", cross_group=True)
+        self.assertEqual((short["delivery_status"], short["notice"]["coalesced"], short["notice"]["rewritten"]),
+                         ("stored", True, True))
+        self.assertEqual(short["notice"]["text"], NOTICE.format(count=2, sender="a/lead, b/foreign"))
+        self.assertEqual(self.queue.texts(), [short["notice"]["text"]])
+        self.assertEqual(self.bridge.send.call_count, 1)
+        # Started already: the mail still waits for check, and the result says the notice was not rewritten.
+        self.queue.start()
+        later = self.lead.send("worker", "later")
+        self.assertEqual((later["notice"]["coalesced"], later["notice"]["rewritten"]), (True, False))
+
+    def test_a_sender_adds_to_its_own_waiting_message(self):
+        one = self.lead.send("worker", "one")
+        two = self.lead.send("worker", "two")
+        self.assertEqual(self.bridge.send.call_count, 1)
+        entry, = self.queue.entries
+        self.assertEqual(entry["text"].count("[session-dns] task "), 2)
+        self.assertIn(f"task {one['dispatch_id']} from a/lead", entry["text"])
+        self.assertTrue(entry["text"].endswith(f"\n\n[session-dns] task {two['dispatch_id']} from a/lead. "
+                                              f"Answer: session-dns reply {two['dispatch_id']} '<text>'. "
+                                              "When finished: session-dns report --done '<summary>'.\n\ntwo"))
+        self.assertEqual(two["merged_into"], one["dispatch_id"])
+        self.assertNotIn("merged_into", one)
+        # Both records carry the one entry's IDs, so turn tracking finds the turn by either message.
+        for dispatch in (one, two):
+            row = self.stored(dispatch["dispatch_id"])
+            self.assertEqual((row["delivery_status"], row["queue_id"], row["client_user_message_id"], row["form"]),
+                             ("queued", "q1", "m1", "inline"))
+        three = self.lead.send("worker", "three")
+        self.assertEqual(three["merged_into"], one["dispatch_id"])
+        self.assertEqual(self.bridge.send.call_count, 1)
+        self.assertEqual(self.queue.entries[0]["text"].count("[session-dns] task "), 3)
+
+    def test_replies_and_reports_join_the_senders_waiting_message(self):
+        asked = self.worker.send("lead", "which build?", kind="question")
+        first = self.lead.reply(asked["dispatch_id"], "release")
+        second = self.lead.reply(asked["dispatch_id"], "and tag it")
+        self.assertNotIn("merged_into", first)
+        self.assertEqual(second["merged_into"], first["dispatch_id"])
+        done = self.lead.report("tagged", to="worker")["dispatch"]
+        self.assertEqual(done["merged_into"], first["dispatch_id"])
+        entry, = self.queue.entries
+        self.assertEqual([entry["text"].count(f"[session-dns] {kind} from a/lead") for kind in ("reply", "done")],
+                         [2, 1])
+        # A reply whose turn is watched starts a turn of its own.
+        watched = self.lead.reply(asked["dispatch_id"], "watch this", notify=True)
+        self.assertNotIn("merged_into", watched)
+        self.assertEqual(len(self.queue.entries), 2)
+
+    def test_a_check_with_nothing_unread_still_removes_a_notice_left_behind(self):
+        self.lead.send("worker", "x" * 5000)
+        with self.worker.store.write() as db:
+            db.execute("UPDATE dispatches SET read_at='2026-01-01T00:00:00.000Z' WHERE read_at IS NULL")
+        self.assertEqual(len(self.queue.entries), 1)
+        self.assertEqual(self.worker.check()["messages"], [])
+        self.assertEqual(self.queue.entries, [])
+
+    def test_nothing_is_appended_across_senders_or_to_what_started(self):
+        self.lead.send("worker", "one")
+        other = self.foreign.send("a/worker", "other", cross_group=True)
+        self.assertNotIn("merged_into", other)
+        self.assertEqual(self.bridge.send.call_count, 2)
+        # A sender without an identity never appends.
+        anonymous = self.anonymous()
+        anonymous.adapters["codex"] = self.bridge
+        anonymous.send("codex:worker", "a")
+        anonymous.send("codex:worker", "b")
+        self.assertEqual(self.bridge.send.call_count, 4)
+        # The entry started or was removed: the next message is queued on its own.
+        self.queue.entries.clear()
+        last = self.lead.send("worker", "after")
+        self.assertNotIn("merged_into", last)
+        self.assertEqual(self.bridge.send.call_count, 5)
+        self.assertEqual(len(self.queue.entries), 1)
+
+    def test_an_entry_that_vanishes_during_the_rewrite_falls_back_to_a_new_one(self):
+        self.lead.send("worker", "one")
+        self.queue.refuse_update = True
+        two = self.lead.send("worker", "two")
+        self.assertNotIn("merged_into", two)
+        self.assertEqual((two["delivery_status"], two["queue_id"]), ("queued", "q2"))
+        self.assertEqual(len(self.queue.entries), 2)
+
+    def test_questions_long_texts_and_watched_calls_are_not_appended(self):
+        self.lead.send("worker", "one")
+        question = self.lead.send("worker", "which?", kind="question")
+        self.assertNotIn("merged_into", question)
+        # A question already waiting is not added to either: an ask needs its header at the turn's start.
+        after = self.lead.send("worker", "after the question")
+        self.assertNotIn("merged_into", after)
+        self.assertEqual(self.bridge.send.call_count, 3)
+        self.queue.entries.clear()
+        self.lead.send("worker", "start")
+        # The combined text would be sent as wake mail, so it is not combined.
+        big = self.lead.send("worker", "y" * 3900)
+        self.assertNotIn("merged_into", big)
+        self.assertEqual(len(self.queue.entries), 2)
+        # Callers that watch the turn themselves (ask, spawn, send --wait) pass no merge option.
+        self.queue.entries.clear()
+        self.lead.send("worker", "first")
+        watched = self.lead._send("worker", "second", None, False, None, kind="task", form="auto", rewake=False,
+                                  mark=False)
+        self.assertNotIn("merged_into", watched)
+        self.assertEqual(len(self.queue.entries), 2)
+
+    def test_adapters_without_the_capability_are_unchanged(self):
+        self.bridge.supports_queue_edit = False
+        self.bridge.send.side_effect = None
+        self.bridge.send.return_value = {"status": "queued", "queue_id": "q", "clientUserMessageId": "m"}
+        self.lead.send("worker", "one")
+        two = self.lead.send("worker", "two")
+        self.assertEqual(self.bridge.send.call_count, 2)
+        self.assertNotIn("merged_into", two)
+        long = self.lead.send("worker", "x" * 4001)
+        self.assertNotIn("rewritten", long["notice"])
+        self.lead.send("worker", "short")
+        self.worker.check()
+        self.bridge.queued.assert_not_called()
+        self.bridge.queue_update.assert_not_called()
+        self.bridge.queue_delete.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

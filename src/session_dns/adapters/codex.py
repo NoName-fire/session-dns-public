@@ -32,6 +32,10 @@ _ELSEWHERE_TURN_MAX_AGE = 86400
 # turn_status: how many pages of turns it reads back, and the clock difference it allows for.
 _TURN_STATUS_PAGES = 5
 _TURN_SKEW = 120
+# queued(): entries per page and how many pages it follows.
+_QUEUE_PAGE = 50
+_QUEUE_PAGES = 10
+_QUEUE_TIMEOUT = 10
 _LEGACY_NAME_ERRORS = (
     "Unknown option '--name'",
     "Unknown option '--name'.",
@@ -359,6 +363,7 @@ class CodexAdapter(HarnessAdapter):
     supports_spawn = True
     supports_mark_read = True
     supports_turn_status = True
+    supports_queue_edit = True
 
     def __init__(self, config):
         self.executable = config.codex_bridge
@@ -401,6 +406,69 @@ class CodexAdapter(HarnessAdapter):
                 return _turn_status(rpc, thread_id, client_id, since)
         except (ProtocolError, RpcError, OSError, ValueError):
             return None
+
+    def queued(self, native_id: str):
+        """Queued, not yet started entries as [{"queue_id", "client_user_message_id", "text"}] in queue order.
+
+        None when the queue cannot be read. Like mark_read it only talks to an App Server that is already
+        listening and never raises.
+        """
+        thread_id = _thread_id(native_id)
+        if not thread_id or not self.socket_path:
+            return None
+        found, cursor, seen = [], None, set()
+        try:
+            with AppServerRpc(self.socket_path, timeout=_QUEUE_TIMEOUT) as rpc:
+                for _ in range(_QUEUE_PAGES):
+                    params = {"threadId": thread_id, "limit": _QUEUE_PAGE}
+                    if cursor:
+                        params["cursor"] = cursor
+                    page = rpc.request("thread/queue/list", params)
+                    if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                        return None
+                    for entry in page["data"]:
+                        if not isinstance(entry, dict) or not _has_id(entry.get("id")):
+                            return None
+                        parts = entry.get("input")
+                        text = "".join(part.get("text") or "" for part in parts if isinstance(part, dict)
+                                       and part.get("type") == "text") if isinstance(parts, list) else ""
+                        found.append({"queue_id": entry["id"], "text": text,
+                                      "client_user_message_id": entry.get("clientUserMessageId")})
+                    cursor = page.get("nextCursor")
+                    if not cursor:
+                        return found
+                    if cursor in seen:
+                        return None
+                    seen.add(cursor)
+        except Exception:  # Best effort: a queue that cannot be read is left alone.
+            return None
+        # More pages than it follows: the list is incomplete, so it is not trusted.
+        return None
+
+    def queue_update(self, native_id: str, queue_id: str, text: str) -> bool:
+        """Rewrite a queued entry. False when it is gone (started or deleted) or the call failed."""
+        thread_id = _thread_id(native_id)
+        if not thread_id or not self.socket_path or not _has_id(queue_id) or not _has_id(text):
+            return False
+        try:
+            with AppServerRpc(self.socket_path, timeout=_QUEUE_TIMEOUT) as rpc:
+                rpc.request("thread/queue/update", {"threadId": thread_id, "queuedSubmissionId": queue_id,
+                                                    "input": [{"type": "text", "text": text}]})
+            return True
+        except Exception:
+            return False
+
+    def queue_delete(self, native_id: str, queue_id: str) -> bool:
+        """Remove a queued entry. False when it was already gone or the call failed."""
+        thread_id = _thread_id(native_id)
+        if not thread_id or not self.socket_path or not _has_id(queue_id):
+            return False
+        try:
+            with AppServerRpc(self.socket_path, timeout=_QUEUE_TIMEOUT) as rpc:
+                done = rpc.request("thread/queue/delete", {"threadId": thread_id, "queuedSubmissionId": queue_id})
+            return isinstance(done, dict) and done.get("deleted") is True
+        except Exception:
+            return False
 
     def mark_read(self, native_id: str, ours) -> dict:
         """Mark the thread read when every unread turn completed and was started by session-dns.

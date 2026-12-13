@@ -12,9 +12,20 @@ class HarnessAdapter:
     supports_mark_read = False
     # Whether turn_status can say how the turn that carries a delivered message ended.
     supports_turn_status = False
+    # Whether queued(), queue_update() and queue_delete() can read and edit entries session-dns queued.
+    supports_queue_edit = False
 
     def mark_read(self, native_id: str, ours) -> dict:
         return {"status": "unsupported", "reason": f"{self.harness} keeps no unread marker session-dns can clear."}
+
+    def queued(self, native_id: str):
+        return None
+
+    def queue_update(self, native_id: str, queue_id: str, text: str) -> bool:
+        return False
+
+    def queue_delete(self, native_id: str, queue_id: str) -> bool:
+        return False
 
     def probe(self, native_id: str) -> dict:
         return {

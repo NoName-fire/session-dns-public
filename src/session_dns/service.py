@@ -257,6 +257,16 @@ def _notice_number(rows):
     return 1 + max([row["wake_count"] or 0 for row in rows if row["kind"] != "note"] or [0])
 
 
+# How many of a target's newest notices are compared with its queue. Older ones started long ago.
+_NOTICE_ROWS = 100
+
+
+def _edits_queue(adapter):
+    """Whether the adapter can read and edit the queue entries session-dns made. `is True`: only an adapter
+    that declares it, not any object that answers every attribute."""
+    return getattr(adapter, "supports_queue_edit", False) is True
+
+
 def _col(row, name):
     """A column that older registries read as they are may lack."""
     return row[name] if name in row.keys() else None
@@ -1311,6 +1321,125 @@ class Service:
                 receipt["deferred"] = True
         return status, receipt, failure
 
+    def _notice_entries(self, adapter, target):
+        """Notice entries session-dns queued for target that are still waiting there, in queue order, as
+        (queue entry, recorded client message id). None when the queue cannot be read. Only queue IDs recorded
+        on wake mail count: what the person typed and what other senders queued is never looked at."""
+        with self.store.snapshot():
+            recorded = {row[0]: row[1] for row in self.store.db.execute(
+                "SELECT queue_id, client_user_message_id FROM dispatches WHERE host=? AND target_harness=? "
+                "AND target_native_id=? AND form='wake' AND delivery_status='queued' AND queue_id IS NOT NULL "
+                "ORDER BY rowid DESC LIMIT ?", (self.config.host, target.harness, target.native_id, _NOTICE_ROWS))}
+        if not recorded:
+            return []
+        queue = adapter.queued(target.native_id)
+        if queue is None:
+            return None
+        return [(entry, recorded[entry["queue_id"]]) for entry in queue if entry["queue_id"] in recorded]
+
+    def _forget_queue(self, target, queue_ids):
+        """Clear the queue records of notices that were removed from the queue, so that nothing later waits for
+        a turn they will never start. The mail they announced keeps its delivery status."""
+        if not queue_ids:
+            return
+        try:
+            with self.store.write() as db:
+                for queue_id in queue_ids:
+                    db.execute(f"UPDATE dispatches SET queue_id=NULL,client_user_message_id=NULL,"
+                               f"updated_at=({NOW}) WHERE host=? AND target_harness=? AND target_native_id=? "
+                               "AND form='wake' AND queue_id=?",
+                               (self.config.host, target.harness, target.native_id, queue_id))
+        except (Error, sqlite3.Error, OSError):
+            pass
+
+    def _rewrite_notice(self, adapter, target, text, prune):
+        """Put text in the newest notice of ours still waiting in target's queue. Returns (queue_id, client
+        message id) or None when none could be rewritten. With prune, the other waiting notices are removed, as
+        the one left says it all. Best effort: any failure leaves delivery as it would have been."""
+        if not _edits_queue(adapter):
+            return None
+        try:
+            entries = self._notice_entries(adapter, target)
+            for index in range(len(entries or []) - 1, -1, -1):
+                entry, client_id = entries[index]
+                if not adapter.queue_update(target.native_id, entry["queue_id"], text):
+                    continue
+                if prune:
+                    gone = [other["queue_id"] for other, _ in entries[:index] + entries[index + 1:]
+                            if adapter.queue_delete(target.native_id, other["queue_id"])]
+                    self._forget_queue(target, gone)
+                return entry["queue_id"], client_id
+        except Exception:  # noqa: BLE001 - editing the queue never fails the delivery around it.
+            return None
+        return None
+
+    def _hand_off_notice(self, route, adapter, target, text, routing_fd):
+        """_hand_off for a notice: one still waiting in the target's queue is rewritten instead of adding a
+        second line to it."""
+        if route[0] == "adapter":
+            merged = self._rewrite_notice(adapter, target, text, prune=True)
+            if merged:
+                return "queued", {"route": "adapter", "status": "queued", "queue_id": merged[0],
+                                  "clientUserMessageId": merged[1], "merged": True}, None
+        return self._hand_off(route, adapter, target, text, routing_fd)
+
+    def _withdraw_notices(self, target):
+        """Remove the notices of ours still waiting in target's queue once it has read all its mail: they would
+        each start a turn that has nothing to do. Best effort. Deliveries wait meanwhile, so that mail arriving
+        now is not left without a notice."""
+        adapter = self.adapters.get(target.harness)
+        if not _edits_queue(adapter):
+            return
+        try:
+            with self.store.routing(membership=True, timeout=5.0):
+                with self.store.snapshot():
+                    _, rows = self._pending_notice(target)
+                if any(row["kind"] != "note" for row in rows):
+                    return
+                entries = self._notice_entries(adapter, target)
+                gone = [entry["queue_id"] for entry, _ in entries or []
+                        if adapter.queue_delete(target.native_id, entry["queue_id"])]
+                self._forget_queue(target, gone)
+        except Exception:  # noqa: BLE001 - withdrawing never fails the check around it.
+            pass
+
+    def _append_queued(self, adapter, target, caller, origin_host, payload, dispatch_id):
+        """Add payload to the sender's own full-text message that still waits in target's queue. Returns
+        (queue_id, client message id, base dispatch id) or None, and then the message is queued on its own."""
+        if not _edits_queue(adapter) or caller is None:
+            return None
+        try:
+            with self.store.snapshot():
+                rows = self.store.db.execute(
+                    "SELECT dispatch_id, kind, queue_id, client_user_message_id FROM dispatches WHERE host=? "
+                    "AND target_harness=? AND target_native_id=? AND form='inline' AND delivery_status='queued' "
+                    "AND queue_id IS NOT NULL AND from_harness=? AND from_native_id=? AND from_host IS ? "
+                    "AND dispatch_id!=? ORDER BY rowid",
+                    (self.config.host, target.harness, target.native_id, caller.harness, caller.native_id,
+                     origin_host, dispatch_id)).fetchall()
+            if not rows:
+                return None
+            queue = adapter.queued(target.native_id)
+            waiting = {entry["queue_id"]: entry for entry in queue or []}
+            # The newest entry of this sender that is still waiting. Its first message is the base.
+            newest = next((row["queue_id"] for row in reversed(rows) if row["queue_id"] in waiting), None)
+            if newest is None:
+                return None
+            chain = [row for row in rows if row["queue_id"] == newest]
+            if any(row["kind"] == "question" for row in chain):
+                # An ask reads its answer from the turn that starts with its own header.
+                return None
+            entry = waiting[newest]
+            combined = f"{entry['text']}\n\n{payload}"
+            if not entry["text"].strip() or len(combined) > _INLINE_LIMIT:
+                return None
+            if not adapter.queue_update(target.native_id, newest, combined):
+                return None
+            return newest, chain[0]["client_user_message_id"] or entry.get("client_user_message_id"), \
+                chain[0]["dispatch_id"]
+        except Exception:  # noqa: BLE001 - editing the queue never fails the delivery around it.
+            return None
+
     def _wake_hosts(self, found, native, text):
         busy, failures, skipped = [], [], []
         for host, where in found:
@@ -1453,8 +1582,9 @@ class Service:
         if notify:
             self._require_caller("send --notify")
         try:
+            # A call that watches the turn needs its message to be the turn's own, so it is never appended.
             saved = self._send(ref, text, idempotency_key, cross_group, None, kind=kind, form=form, rewake=rewake,
-                               mark=False)
+                               mark=False, merge=not wait and not notify)
         except Error as exc:
             raise self._watching(exc, notify) from exc
         if wait:
@@ -1987,7 +2117,7 @@ class Service:
     def _deliver(self, ref, text, idempotency_key, cross_group, expected, routing_fd,
                  kind="task", form="auto", reply_to=None, rewake=False, origin=None, origin_host=None,
                  from_label=None, remote_dispatch_id=None, header=True, answer_in_turn=False, expect_native=None,
-                 **_):
+                 merge=False, **_):
         _require_text(text, "Message")
         if kind not in _KINDS:
             raise Error("invalid_kind", f"Unknown message kind {kind!r}.")
@@ -2088,6 +2218,8 @@ class Service:
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid",
                                   (self.config.host, target.harness, target.native_id)).fetchall()
                 payload = _notice(len(rows), self._senders(rows), _notice_number(rows))
+                # The notice already waiting keeps its number: nothing new is announced.
+                current = _notice(len(rows), self._senders(rows), max(1, _notice_number(rows) - 1))
             if not delivering:
                 saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if not delivering:
@@ -2095,9 +2227,24 @@ class Service:
             notice = {"route": name, "text": payload, "coalesced": coalesced}
             if kind == "note":
                 notice["quiet"] = True
+            elif coalesced and route[0] == "adapter" and _edits_queue(adapter):
+                # A notice still waiting in the queue says how much mail there is and from whom.
+                notice["rewritten"] = bool(self._rewrite_notice(adapter, target, current, prune=False))
+                if notice["rewritten"]:
+                    notice["text"] = current
             return {**saved, "notice": notice}
-        status, receipt, failure = self._hand_off(("adapter", None) if form == "inline" else route,
-                                                  adapter, target, payload, routing_fd, fallback=form != "inline")
+        merged = None
+        if form == "inline" and merge and kind != "question":
+            merged = self._append_queued(adapter, target, caller, origin_host, payload, dispatch_id)
+        if merged:
+            status, failure = "queued", None
+            receipt = {"route": "adapter", "status": "queued", "queue_id": merged[0],
+                       "clientUserMessageId": merged[1], "merged": True, "merged_into": merged[2]}
+        elif form == "wake":
+            status, receipt, failure = self._hand_off_notice(route, adapter, target, payload, routing_fd)
+        else:
+            status, receipt, failure = self._hand_off(("adapter", None), adapter, target, payload, routing_fd,
+                                                      fallback=False)
         found = None
         if form == "inline" and status in ("failed", "unknown"):
             # An answer is always kept; other mail only when a front-end shows the session, since a target the
@@ -2125,8 +2272,12 @@ class Service:
             if form == "wake" and status in ("queued", "completed"):
                 db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
+        if receipt.get("merged_into"):
+            saved["merged_into"] = receipt["merged_into"]
         if form == "wake":
             saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
+            if receipt.get("merged"):
+                saved["notice"]["merged"] = True
             if receipt.get("deferred"):
                 saved["notice"].update(deferred=True, busy=receipt.get("busy"))
             if receipt.get("refused"):
@@ -2156,7 +2307,7 @@ class Service:
             result = {"target": str(target), "unread": len(rows), "route": None, "notice": text}
             if route[0] is None:
                 return {**result, "delivery_status": "stored"}
-            status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
+            status, receipt, failure = self._hand_off_notice(route, adapter, target, text, routing_fd)
             if status in ("queued", "completed"):
                 with self.store.write() as db:
                     db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
@@ -2166,6 +2317,8 @@ class Service:
                 result["mark_read"] = started
         result.update(route=receipt.get("route"), delivery_status=status, queue_id=receipt.get("queue_id"),
                       client_user_message_id=receipt.get("clientUserMessageId"))
+        if receipt.get("merged"):
+            result["merged"] = True
         if receipt.get("refused"):
             result["refused"] = receipt["refused"]
         if receipt.get("deferred"):
@@ -2190,6 +2343,8 @@ class Service:
                 db.execute(f"UPDATE dispatches SET read_at=({NOW}) WHERE {_UNREAD}", where)
             label = self._label(caller)
         if mark:
+            # Also when nothing was unread: a notice may outlive mail that an earlier check read.
+            self._withdraw_notices(caller)
             self._annotate(caller)
         return {"self": label, "messages": messages, "scope": _scope(any(_col(row, "from_host") for row in rows))}
 
@@ -2249,8 +2404,10 @@ class Service:
                                         reply_to=row["dispatch_id"], remote_reply_to=row["remote_dispatch_id"],
                                         follow=notify)
             else:
+                # An answer joins the caller's own message still waiting in the sender's queue, unless the
+                # turn it starts is watched.
                 saved = self._send(str(sender), text, None, True, None, kind="reply", reply_to=row["dispatch_id"],
-                                   mark=not notify)
+                                   mark=not notify, merge=not notify)
         except Error as exc:
             raise self._watching(exc, notify) from exc
         if notify and saved.get("form") == "remote":
@@ -2305,9 +2462,9 @@ class Service:
                                        reply_to=task["dispatch_id"], remote_reply_to=task["remote_dispatch_id"])
         elif task is not None:
             dispatch = self._send(str(self._sender(task)), body, None, True, None, kind=kind,
-                                  reply_to=task["dispatch_id"])
+                                  reply_to=task["dispatch_id"], merge=True)
         else:
-            dispatch = self._send(target, body, None, True, None, kind=kind)
+            dispatch = self._send(target, body, None, True, None, kind=kind, merge=True)
         self._annotate(caller)
         return {"member": card, "dispatch": dispatch}
 
@@ -2692,7 +2849,7 @@ class Service:
                     if not waiting:
                         return notified or {"target": str(target), "status": "nothing_waiting", "attempts": attempts}
                     text = _notice(len(rows), self._senders(rows), _notice_number(rows))
-                    status, receipt, failure = self._hand_off(route, adapter, target, text, routing_fd)
+                    status, receipt, failure = self._hand_off_notice(route, adapter, target, text, routing_fd)
                     if receipt.get("refused") and route[0] == "adapter":
                         adapter_after = time.monotonic() + _WAKE_ADAPTER_PAUSE
                     if status != "stored":

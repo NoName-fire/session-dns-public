@@ -34,6 +34,10 @@
 - 原生队列拒绝提示时（例如另一个客户端占着 Codex 线程），改由显示该会话的前端键入。都不显示时信件为 `stored`，回执的 `notice.refused` 和 `error` 保留拒绝原因，并启动唤醒进程。
 - `inline` 全文被拒绝且有前端显示该会话时，改存为 `wake` 并经前端提示；没有前端时照旧报错。`reply`、`done`、`failed`、`settled` 被拒绝或结果不明时总是改存，回答不会丢。
 - 提示送达后对方未读期间，新信件不再提示，除非 `--rewake`。`nudge` 按同样的路由补发。
+- 队列项的编辑（目前只有 Codex，`thread/queue/list`、`update`、`delete`）是尽力而为：任何一步失败都退回普通投递，不会让命令失败，也不丢信。session-dns 只读写、删除自己在 `dispatches` 里登记过 `queue_id` 的队列项；用户在界面里键入的和其他发件人的队列项从不被读取、改写或删除。
+- 提示行同一目标最多排一条：新提示发出前，若这个目标已有自己的提示还排在队列里，就改写其中最新的一条（回执 `queue_id`、`client_user_message_id` 沿用，`notice.merged` 为 `true`，`nudge` 结果里是 `merged`），其余仍在排队的旧提示删除。被合并的信件不再多一行。合并信件的提示也一样：`notice.rewritten` 说明排着的提示是否已改成最新的条数和发件人，提示已开始运行时为 `false`。
+- 对方 `check` 之后没有未读信件时，自己排着的提示行被撤回（已经开始的不动）；这次 `check` 没有读到新信也会撤，之前读过信而留下的提示不会再单独跑一个回合。被撤回的提示对应记录里的 `queue_id` 和 `client_user_message_id` 清空，投递状态不变：这样 `mark-read`、`ask` 和 `tree --live` 不会去等一个永远不会开始的回合，也不会把它报成 `queued-not-started`。
+- 同一发件人（同一 `from_harness`、`from_native_id` 和来源机器；没有身份的发件人从不合并）给同一目标连发 `inline` 全文时（`send`、`reply` 和 `report` 都算），若前一条还排在队列里，后一条（带自己的 `[session-dns]` 头）追加到那一队列项的文本后，用空行隔开。新记录为 `queued`，`queue_id` 和 `client_user_message_id` 与前一条相同，回执带 `merged_into`（最先建立该队列项的那条消息的 ID）。因此按 `client_user_message_id` 找回合、`mark-read` 和 `dispatches` 对两条都有效。不合并的情形：任何一方是问题（`--kind question`，包括 `ask`）、`--wait`、`--notify`、合并后超过 4000 字符、队列项已开始或已不在、改写失败、其他机器代发的消息；这些都照常单独排队。
 - `note` 不提示、不开启回合，以 `wake`、`stored` 入库，计入 `unread`。
 - 结果为 `unknown` 的提示可能已送达，不会自动重发。
 - 有身份的会话发出的 `inline` 任务开头有一行 `[session-dns] task <ID> from <发件人>`，写明回复和汇报的命令。`spawn` 的首条任务用自己的前言，`--no-preamble` 时原样发送。
