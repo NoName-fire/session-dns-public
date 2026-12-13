@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "session-dns-board",
   "name": "session-dns board",
-  "version": "0.1.0",
-  "description": "Read-only board of the owner's multi-agent teams, from the local session-dns CLI.",
+  "version": "0.2.0",
+  "description": "Board of the owner's multi-agent teams, from the local session-dns CLI; can open a member's session.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -49,6 +49,14 @@
         "description": "通过 session-dns machine list 读取其他机器。",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "codexHosts",
+        "title": "Codex 主机 ID",
+        "description": "其他机器上的 Codex 会话要用它打开。每行或用逗号分隔一项：机器名=主机ID，例如 mini=remote-ssh-discovered:example-host。",
+        "type": "string",
+        "default": "",
+        "placeholder": "mini=remote-ssh-discovered:example-host"
       }
     ],
     "statusBarItems": [

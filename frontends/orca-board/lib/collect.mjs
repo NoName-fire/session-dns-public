@@ -4,6 +4,7 @@ import { execFile as nodeExecFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { homedir } from 'node:os'
+import { discoveredCodexHosts, parseCodexHosts } from './open.mjs'
 
 export const LOCAL_TIMEOUT_MS = 30_000
 export const REMOTE_TIMEOUT_MS = 25_000
@@ -105,7 +106,7 @@ export async function collectRemotes({ command, execFile, env } = {}) {
       return { name, ...res }
     })
   )
-  return { ok: true, machines }
+  return { ok: true, machines, codexHosts: discoveredCodexHosts(raw) }
 }
 
 export function clampSeconds(value, fallback, minimum = 10) {
@@ -121,6 +122,8 @@ export function createCollector({ store, getSettings, onChange, execFile, now = 
   let localRun = null
   let remoteRun = null
   let lastRefresh = null
+  // Codex host ids derived from the machine list; an entry in the codexHosts setting wins over them.
+  let discovered = new Map()
 
   const settings = async () => {
     const s = (await getSettings()) || {}
@@ -128,7 +131,8 @@ export function createCollector({ store, getSettings, onChange, execFile, now = 
       command: resolveCommand({ setting: s.command }),
       includeMachines: s.includeMachines !== false,
       refreshSeconds: clampSeconds(s.refreshSeconds, 30),
-      remoteRefreshSeconds: clampSeconds(s.remoteRefreshSeconds, 90)
+      remoteRefreshSeconds: clampSeconds(s.remoteRefreshSeconds, 90),
+      codexHosts: new Map([...discovered, ...parseCodexHosts(s.codexHosts)])
     }
   }
 
@@ -168,6 +172,7 @@ export function createCollector({ store, getSettings, onChange, execFile, now = 
           store.record('(machine list)', 'remote', { ok: false, error: res.error }, now())
           return
         }
+        discovered = res.codexHosts instanceof Map ? res.codexHosts : new Map()
         store.retainRemotes(res.machines.map((m) => m.name))
         for (const m of res.machines) store.record(m.name, 'remote', m, now())
         lastRefresh = now()

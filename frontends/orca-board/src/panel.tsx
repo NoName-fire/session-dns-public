@@ -1,4 +1,5 @@
-// Read-only board: the worker shapes the data, this panel only draws it. Only action: refresh.
+// Board: the worker shapes the data, this panel only draws it. Actions: refresh, and opening a
+// member's session (Enter or double click on a row; the panel sends only machine name and ref).
 import {
   atom,
   Badge,
@@ -18,11 +19,19 @@ import {
   type TableColumn,
   type TableRow
 } from 'orca'
-import type { Board, BoardMachine, BoardRoom, BoardRow } from './protocol'
+import type { Board, BoardMachine, BoardRoom, BoardRow, OpenResult } from './protocol'
 
 const board = atom<Board | null>(null)
 const failure = atom<string | null>(null)
 const refreshing = atom(false)
+const notice = atom<{ ok: boolean; text: string } | null>(null)
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
+
+function showNotice(next: { ok: boolean; text: string }): void {
+  if (noticeTimer) clearTimeout(noticeTimer)
+  set(notice, next)
+  noticeTimer = setTimeout(() => set(notice, null), 6000)
+}
 
 const COLUMNS: TableColumn[] = [
   { key: 'member', label: '成员', minWidth: 'md' },
@@ -46,7 +55,21 @@ const STATE_MARK: Record<string, string> = {
 
 function memberCell(row: BoardRow): string {
   const indent = row.depth > 0 ? `${'  '.repeat(row.depth - 1)}└ ` : ''
-  return `${indent}${row.alias}`
+  // A trailing mark tells which rows Enter or a double click can open.
+  return `${indent}${row.alias}${row.openable ? ' ›' : ''}`
+}
+
+async function openMember(machine: BoardMachine, row: BoardRow): Promise<void> {
+  try {
+    const res: OpenResult = await plugin.request(
+      'board.open',
+      { machine: machine.name, kind: machine.kind, ref: row.ref, occurrence: row.occurrence },
+      { timeoutMs: 20_000 }
+    )
+    showNotice({ ok: res.ok, text: res.ok ? `打开 ${row.alias}: ${res.message}` : `未打开 ${row.alias}: ${res.message}` })
+  } catch (err) {
+    showNotice({ ok: false, text: `未打开 ${row.alias}: ${(err as Error).message || '请求失败'}` })
+  }
 }
 
 function toRow(machine: string, room: string, row: BoardRow, index: number): TableRow {
@@ -81,10 +104,16 @@ async function load(refresh: boolean): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('board.updated', (next) => set(board, next)))
+  ctx.subscriptions.push({
+    dispose: () => {
+      if (noticeTimer) clearTimeout(noticeTimer)
+      noticeTimer = null
+    }
+  })
   void load(false)
 }
 
-function Room({ machine, room }: { machine: string; room: BoardRoom }) {
+function Room({ machine, room }: { machine: BoardMachine; room: BoardRoom }) {
   const blockedRows = room.members.filter((m) => m.blockedCode && m.blockedEvidence)
   return (
     <Stack gap="xs">
@@ -95,9 +124,13 @@ function Room({ machine, room }: { machine: string; room: BoardRoom }) {
         </Text>
       </Row>
       <Table
-        label={`${machine} / ${room.room}`}
+        label={`${machine.name} / ${room.room}`}
         columns={COLUMNS}
-        rows={room.members.map((m, i) => toRow(machine, room.room, m, i))}
+        rows={room.members.map((m, i) => toRow(machine.name, room.room, m, i))}
+        onRowAction={({ key }) => {
+          const row = room.members.find((m, i) => `${machine.name}/${room.room}/${i}` === key)
+          if (row) void openMember(machine, row)
+        }}
         emptyText="没有成员"
       />
       {blockedRows.length > 0 ? (
@@ -146,7 +179,7 @@ function Machine({ machine }: { machine: BoardMachine }) {
         </Callout>
       ) : null}
       {machine.rooms.map((room) => (
-        <Room key={room.room} machine={machine.name} room={room} />
+        <Room key={room.room} machine={machine} room={room} />
       ))}
       {!machine.error && machine.rooms.length === 0 ? (
         <Text muted size="xs">
@@ -161,6 +194,7 @@ export default function Panel() {
   const data = read(board)
   const err = read(failure)
   const busy = read(refreshing)
+  const note = read(notice)
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
@@ -195,6 +229,16 @@ export default function Panel() {
           '等待第一次刷新'
         )}
       </Text>
+      {data && data.machines.some((m) => m.rooms.some((r) => r.members.some((x) => x.openable))) ? (
+        <Text muted size="xs">
+          带 › 的成员：选中后按回车或双击，打开对应会话。
+        </Text>
+      ) : null}
+      {note ? (
+        <Text size="xs" tone={note.ok ? 'success' : 'warning'}>
+          {note.text}
+        </Text>
+      ) : null}
       {data && data.newerSchema ? (
         <Callout tone="neutral" icon="info">
           <Text size="xs">有机器的快照格式比本插件新（newer snapshot format）。</Text>

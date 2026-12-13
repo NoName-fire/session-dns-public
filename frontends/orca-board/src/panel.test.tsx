@@ -38,3 +38,34 @@ test('shows a request failure instead of throwing', async () => {
   assert.ok(view.find({ text: '读取失败: worker down' }) || JSON.stringify(view.tree()).includes('worker down'))
   await view.unmount()
 })
+
+test('Enter or double click on a row asks the worker to open it, by machine name and ref only', async () => {
+  const asked: unknown[] = []
+  let reply = { ok: true, message: '已请求 Codex 打开该会话' }
+  const host = mockHost({
+    requests: {
+      'board.get': () => board,
+      'board.open': (input: unknown) => {
+        asked.push(input)
+        return reply
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  const table = { type: 'Table', label: 'local / demo' } as const
+  assert.ok(view.find({ text: /带 › 的成员/ }))
+  // The lead row shows the openable mark, the unreachable remote row does not.
+  const text = JSON.stringify(view.tree())
+  assert.ok(text.includes('lead ›'))
+  assert.ok(!text.includes('beta:demo/far ›'))
+  await view.activateRow(table, 'local/demo/0')
+  assert.deepEqual(asked, [{ machine: 'local', kind: 'local', ref: 'demo/lead', occurrence: 0 }])
+  assert.ok(view.find({ text: /打开 lead: 已请求 Codex/ }))
+  reply = { ok: false, message: '这类会话暂时没有可打开的链接' }
+  await view.activateRow(table, 'local/demo/3')
+  assert.deepEqual(asked[1], { machine: 'local', kind: 'local', ref: 'beta:demo/far', occurrence: 0 })
+  assert.ok(view.find({ text: /未打开 beta:demo\/far: 这类会话/ }))
+  assert.deepEqual(Object.keys(asked[1] as object).sort(), ['kind', 'machine', 'occurrence', 'ref'])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

@@ -1,4 +1,5 @@
 // Pure shaping: session-dns tree snapshots in, display rows out. No Orca imports, no I/O.
+import { resolveOpen } from './open.mjs'
 
 export const SUPPORTED_SCHEMA = 1
 
@@ -69,7 +70,7 @@ function reportText(report, now) {
   return { kind, at, text: age === null ? label : `${label} ${age} 前` }
 }
 
-function nodeRow(node, depth, now) {
+function nodeRow(node, depth, now, occurrence, openCtx) {
   const remote = node.remote === true
   const state = remote ? { key: 'remote', label: '远端', tone: 'neutral' } : stateOf(node)
   const flights = Array.isArray(node.in_flight) ? node.in_flight : []
@@ -79,6 +80,10 @@ function nodeRow(node, depth, now) {
   const report = remote ? reportText(null, now) : reportText(node.last_report, now)
   return {
     ref: typeof node.ref === 'string' ? node.ref : '',
+    // n-th row with this ref in this machine's tree order: lets the worker find the same node again.
+    occurrence,
+    // A hint only: the worker decides again from its own snapshot when the row is activated.
+    openable: resolveOpen(node, openCtx).kind !== 'none',
     // Its address on the other machine is the only name it has here.
     alias: remote && typeof node.ref === 'string' ? node.ref : aliasOf(node.ref),
     depth,
@@ -102,7 +107,8 @@ function nodeRow(node, depth, now) {
 }
 
 /** Flatten the forest depth-first, in tree order, grouped by room (first-seen order). */
-export function shapeSnapshot(snapshot, now = Date.now()) {
+export function shapeSnapshot(snapshot, now = Date.now(), openCtx = {}) {
+  const counts = new Map()
   const roots = snapshot && Array.isArray(snapshot.roots) ? snapshot.roots : []
   const rooms = new Map()
   const visit = (node, depth, seen, parentRoom) => {
@@ -110,7 +116,10 @@ export function shapeSnapshot(snapshot, now = Date.now()) {
     // A member on another machine is listed under the member that works with it, not as a room of its own.
     const room = node.remote === true && parentRoom !== null ? parentRoom : roomOf(node.ref)
     if (!rooms.has(room)) rooms.set(room, [])
-    rooms.get(room).push(nodeRow(node, depth, now))
+    const ref = typeof node.ref === 'string' ? node.ref : ''
+    const occurrence = counts.get(ref) ?? 0
+    counts.set(ref, occurrence + 1)
+    rooms.get(room).push(nodeRow(node, depth, now, occurrence, openCtx))
     const kids = Array.isArray(node.children) ? node.children : []
     for (const kid of kids) visit(kid, depth + 1, seen + 1, room)
   }
@@ -137,7 +146,7 @@ function sumTotals(rooms) {
  *   snapshot: last good parsed tree (or null); error: newest failure message (or null).
  * Returns the view model the panel renders and the status bar summarises.
  */
-export function buildBoard(entries, { now = Date.now(), refreshedAt = null } = {}) {
+export function buildBoard(entries, { now = Date.now(), refreshedAt = null, codexHosts = new Map(), platform = process.platform } = {}) {
   const totals = { machines: 0, members: 0, unread: 0, blocked: 0, running: 0, errors: 0 }
   const machines = []
   let newerSchema = false
@@ -147,7 +156,7 @@ export function buildBoard(entries, { now = Date.now(), refreshedAt = null } = {
     const snap = entry.snapshot && typeof entry.snapshot === 'object' ? entry.snapshot : null
     const newer = !!snap && typeof snap.schema_version === 'number' && snap.schema_version > SUPPORTED_SCHEMA
     if (newer) newerSchema = true
-    const rooms = snap ? shapeSnapshot(snap, now) : []
+    const rooms = snap ? shapeSnapshot(snap, now, { machine: { kind: entry.kind === 'local' ? 'local' : 'remote', name: String(entry.name ?? '?') }, codexHosts, platform }) : []
     const t = sumTotals(rooms)
     totals.machines += 1
     totals.members += t.members

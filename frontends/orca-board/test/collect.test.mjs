@@ -53,7 +53,7 @@ test('collectLocal reports bad JSON and wrong shape as errors', async () => {
 
 test('collectRemotes: one failing machine does not block the others', async () => {
   const { execFile, calls } = fake({
-    'machine list --json': { machines: [{ name: 'beta' }, { name: 'epsilon' }, { name: '-bad' }, { name: 'beta' }] },
+    'machine list --json': { machines: [{ name: 'beta', ssh: 'beta-box' }, { name: 'epsilon' }, { name: '-bad' }, { name: 'beta' }] },
     'on beta -- tree --json --live': remoteTree
   })
   const res = await collectRemotes({ command: 'sd', execFile })
