@@ -1739,8 +1739,9 @@ class Service:
                 raise Error("unsupported_wait", "--wait is unavailable for another machine. The sender is told "
                             "when the target reports or stops unless --no-notify is given.")
             # The origin has no other way to hear back, so a caller follows its remote dispatches by default.
+            # A note starts no turn and asks for no answer, so there is nothing to follow.
             if notify is None:
-                notify = self._caller() is not None
+                notify = kind != "note" and self._caller() is not None
             elif notify:
                 self._require_caller("send --notify")
             try:

@@ -74,7 +74,7 @@
 ## 其他机器（经 ssh）
 
 - `machine add <名称> --ssh <ssh 目的地> [--command <对方的 session-dns>]`、`machine list`、`machine remove <名称>`、`machine check <名称>`。
-- `send <机器>:<地址> ...`：有身份时默认后台跟进回信（`--no-notify` 关闭）；不支持 `--wait`。`spawn`、`nudge`、`wait`、`mark-read` 只在本机。
+- `send <机器>:<地址> ...`：有身份时默认后台跟进回信（`--no-notify` 关闭），便条（`--kind note`）不跟进；不支持 `--wait`。`spawn`、`nudge`、`wait`、`mark-read` 只在本机。
 - `sync [<机器> ...]`：取回其他机器留给本机会话的信件，然后照常 `check`。
 - `on <机器> -- <命令> ...`：在那台机器上只读运行 `status`、`tree`、`read`、`search`、`resolve`、`whoami`、`dispatches` 或 `inbox`。
 - 对方回复你：`reply`，或 `report --to <本机主机名>:<harness>:<ID>`。`outbox --for-host <主机> [--ack ID] [--probe HARNESS:ID]` 和 `version` 供另一台机器调用。

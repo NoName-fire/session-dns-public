@@ -393,6 +393,12 @@ class FollowTests(RemoteCase):
         self.assertEqual((sent["follow"], sent["watch"]), (1, {"status": "patched"}))
         return sent
 
+    def test_a_note_to_another_machine_is_not_followed(self):
+        with patch.object(Service, "_start_follower", return_value={"status": "patched"}) as follower:
+            sent = self.lead.send("beta:room/worker", "for your information", kind="note")
+        follower.assert_not_called()
+        self.assertEqual((sent["form"], sent["follow"], "watch" in sent), ("remote", 0, False))
+
     def test_follower_imports_a_report_and_ends(self):
         sent = self.send("build it")
         # The target reports to the foreign sender it got mail from.
