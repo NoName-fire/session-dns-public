@@ -257,6 +257,125 @@ class AgyAdapterTests(AgyCase):
             os.environ["PATH"] = str(self.root / "empty")
             self.assertIsNone(Config.from_env().agy)
 
+    # Late notices: the runner asks session-dns what is due once it owns the turn lock.
+
+    CALLBACK = ("import os, sys\nfrom pathlib import Path\n"
+                "answer = (Path(os.environ['FAKE_AGY_ROOT']) / 'notice-answer')\n"
+                "text = answer.read_text() if answer.exists() else ''\n"
+                "if text.startswith('exit'):\n    sys.exit(3)\n"
+                "print(text)\n")
+
+    def callback(self, answer):
+        script = self.root / "callback.py"
+        script.write_text(self.CALLBACK, encoding="utf-8")
+        (self.fake / "notice-answer").write_text(answer, encoding="utf-8")
+        self.adapter.notice_command = [sys.executable, str(script)]
+
+    def hold(self, native):
+        """Hold the conversation's turn lock, as a running turn does; release by closing the descriptor."""
+        descriptor = os.open(self.state / f"{native}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        return descriptor
+
+    def finish(self, native, marker):
+        deadline = time.monotonic() + 60
+        while marker.exists() or self.adapter.probe(native)["state"] == "live:running":
+            self.assertLess(time.monotonic(), deadline, "the notice runner did not finish")
+            time.sleep(0.05)
+
+    def test_a_late_notice_starts_a_turn_with_the_text_session_dns_gives(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        self.callback('{"notice": "fresh text"}')
+        turn = self.hold(native)
+        receipt = self.adapter.send_notice(native, text="given text")
+        self.assertTrue(self.adapter.supports_late_notice)
+        self.assertEqual(receipt, {"status": "queued", "threadId": native, "late": True})
+        # Pending while the runner waits for the turn lock; nothing has started.
+        self.assertTrue(marker.exists() and agy._locked(marker))
+        self.assertEqual(len(self.calls()), 1)
+        os.close(turn)
+        self.finish(native, marker)
+        self.assertEqual([call["prompt"] for call in self.calls()[1:]], [["fresh text"]])
+        self.assertFalse(marker.exists())
+
+    def test_a_late_notice_starts_no_turn_when_nothing_is_due(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        self.callback('{"notice": null}')
+        turn = self.hold(native)
+        self.adapter.send_notice(native, text="given text")
+        os.close(turn)
+        self.finish(native, marker)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("No notice was due", (self.state / f"{native}.log").read_text())
+
+    def test_a_late_notice_sends_the_given_text_when_the_look_fails(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        for answer in ("exit", "not json", '{"other": 1}', '{"notice": ""}'):
+            with self.subTest(answer=answer):
+                self.callback(answer)
+                before = len(self.calls())
+                turn = self.hold(native)
+                self.adapter.send_notice(native, text="given text")
+                os.close(turn)
+                self.finish(native, marker)
+                self.assertEqual(self.calls()[before:][0]["prompt"], ["given text"])
+                self.assertIn("callback failed", (self.state / f"{native}.log").read_text())
+        # A callback that cannot be run at all fails open too.
+        self.adapter.notice_command = [str(self.root / "missing-command")]
+        turn = self.hold(native)
+        self.adapter.send_notice(native, text="still given")
+        os.close(turn)
+        self.finish(native, marker)
+        self.assertEqual(self.calls()[-1]["prompt"], ["still given"])
+
+    def test_a_second_late_notice_while_one_is_pending_starts_nothing(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        self.callback('{"notice": "fresh text"}')
+        turn = self.hold(native)
+        self.adapter.send_notice(native, text="one")
+        again = self.adapter.send_notice(native, text="two")
+        self.assertEqual(again, {"status": "queued", "threadId": native, "late": True, "merged": True})
+        os.close(turn)
+        self.finish(native, marker)
+        self.assertEqual([call["prompt"] for call in self.calls()[1:]], [["fresh text"]])
+        # Nothing is pending afterwards: the next one starts a runner of its own.
+        self.assertNotIn("merged", self.adapter.send_notice(native, text="three"))
+        self.finish(native, marker)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_a_marker_nobody_holds_is_not_pending(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        marker.touch()
+        self.callback('{"notice": "fresh text"}')
+        self.assertNotIn("merged", self.adapter.send_notice(native, text="one"))
+        self.finish(native, marker)
+        self.assertEqual(self.calls()[-1]["prompt"], ["fresh text"])
+
+    def test_a_late_notice_that_cannot_start_leaves_no_marker(self):
+        native = self.spawn()["threadId"]
+        marker = self.state / f"{native}.notice"
+        self.error("invalid_ref", self.adapter.send_notice, "not-a-uuid", text="x")
+        self.error("bridge_failed", self.adapter.send_notice, str(uuid4()), text="x")
+        presence = Path(os.environ["HOME"]) / agy.PRESENCE / f"{native}.lock"
+        presence.parent.mkdir(parents=True)
+        holder = os.open(presence, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        self.error("target_busy", self.adapter.send_notice, native, text="x")
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_the_default_callback_asks_session_dns_for_the_registry_it_was_started_with(self):
+        command = json.loads(self.adapter._callback("c"))
+        self.assertEqual(command["env"], {"SESSION_DNS_DB": str(self.registry), "SESSION_DNS_HOST": "test"})
+        self.assertEqual(command["argv"][-1], "agy:c")
+        self.assertEqual(command["argv"][1:3], ["-I", "-B"])
+
 
 class AgyCliTests(AgyCase):
     def cli(self, *args, expected=0):

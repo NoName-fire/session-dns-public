@@ -39,6 +39,8 @@ class DshAdapter(HarnessAdapter):
     supports_send = True
     supports_spawn = True
     supports_turn_status = True
+    # Needs a bridge plugin with the queue actions and a session with a live agent; otherwise queued() is None.
+    supports_queue_edit = True
 
     def __init__(self, config):
         self.executable = getattr(config, "dsh_bridge", None)
@@ -104,6 +106,51 @@ class DshAdapter(HarnessAdapter):
         if turn is None:
             return None  # Taken in but no turn yet: the transcript and the live state say more.
         return {"turn_id": str(turn), "status": "inProgress" if status == "running" else status}
+
+    def queued(self, native_id: str):
+        """Queued, not yet started entries session-dns sent, as [{"queue_id", "client_user_message_id", "text"}]
+        in queue order; both IDs are the request ID the prompt was sent with. None when the queue cannot be
+        read: an older plugin without the action, an offline host, or a session whose host reports no queue.
+        Never raises."""
+        sid = _session_id(native_id)
+        if not sid or not self.executable:
+            return None
+        try:
+            receipt = self._call_bridge(["queue", sid])
+            entries = receipt.get("queue")
+            if (receipt.get("ok") is not True or _session_id(receipt.get("sessionId")) != sid
+                    or receipt.get("known") is not True or not isinstance(entries, list)):
+                return None
+            found = []
+            for entry in entries:
+                if (not isinstance(entry, dict) or not _has_id(entry.get("requestId"))
+                        or not isinstance(entry.get("text"), str)):
+                    return None
+                found.append({"queue_id": entry["requestId"], "client_user_message_id": entry["requestId"],
+                              "text": entry["text"]})
+            return found
+        except Exception:  # noqa: BLE001 - reading the queue never fails the delivery around it.
+            return None
+
+    def queue_update(self, native_id: str, queue_id: str, text: str) -> bool:
+        """Rewrite a queued entry. False when it is gone (started or removed), not ours, or the call failed."""
+        return self._edit_queue("queue-update", "updated", native_id, queue_id, text)
+
+    def queue_delete(self, native_id: str, queue_id: str) -> bool:
+        """Remove a queued entry. False when it was already gone or the call failed."""
+        return self._edit_queue("queue-delete", "deleted", native_id, queue_id)
+
+    def _edit_queue(self, action, key, native_id, queue_id, text=None):
+        sid = _session_id(native_id)
+        if not sid or not self.executable or not _has_id(queue_id) or (text is not None and not text.strip()):
+            return False
+        try:
+            args = [action, sid, queue_id] + (["-"] if text is not None else [])
+            receipt = self._call_bridge(args, text)
+            return (receipt.get("ok") is True and receipt.get(key) is True
+                    and _session_id(receipt.get("sessionId")) == sid and receipt.get("requestId") == queue_id)
+        except Exception:  # noqa: BLE001
+            return False
 
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None

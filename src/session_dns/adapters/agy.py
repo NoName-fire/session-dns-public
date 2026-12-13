@@ -27,6 +27,11 @@ CONVERSATIONS = ".gemini/antigravity-cli/conversations"
 PRESENCE = ".gemini/antigravity-cli/presence"
 SPAWN_TIMEOUT = 180
 REPORT_TIMEOUT = 5
+# Sent when a late notice's runner cannot ask session-dns what is due and was given no text.
+_LATE_TEXT = "[session-dns] New message(s) may be waiting. Run `session-dns check` to read and handle them."
+# What the runner executes to ask for the notice due now; the registry is named in its environment.
+_NOTICE_BOOTSTRAP = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                     "from session_dns.cli import main; sys.exit(main(['late-notice', sys.argv[2]]))")
 _CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
@@ -82,6 +87,7 @@ class AgyAdapter(HarnessAdapter):
     supports_probe = True
     supports_send = True
     supports_spawn = True
+    supports_late_notice = True
 
     def __init__(self, config):
         self.address = config.agy_address
@@ -89,6 +95,9 @@ class AgyAdapter(HarnessAdapter):
         self.executable = getattr(config, "agy", None)
         # Turn locks, logs and spawn records live beside the registry.
         self.state = Path(config.db).parent / "agy"
+        self.registry = (config.db, getattr(config, "host", None))
+        # What a late notice's runner runs to ask session-dns for the notice due now. Replaceable in tests.
+        self.notice_command = None
 
     def probe(self, native_id: str) -> dict:
         def status(state, reason):
@@ -140,7 +149,50 @@ class AgyAdapter(HarnessAdapter):
             raise Error("invalid_ref", "Queued delivery requires a full agy conversation UUID.")
         if not text.strip():
             raise Error("invalid_argument", "Queued delivery requires a nonempty prompt.")
-        executable = self._executable()
+        self._check(conversation)
+        return self._start(conversation, text)
+
+    def send_notice(self, native_id: str, *, text: Optional[str] = None, routing_fd: Optional[int] = None) -> dict:
+        """Queue a notice the runner confirms when the turn can start: it asks session-dns for the notice
+        due then and starts no turn when the mail was read meanwhile. text is what it sends if that fails."""
+        conversation = _conversation_id(native_id)
+        if not conversation:
+            raise Error("invalid_ref", "Queued delivery requires a full agy conversation UUID.")
+        receipt = {"status": "queued", "threadId": conversation, "late": True}
+        marker = self._states() / f"{conversation}.notice"
+        # The runner holds the marker's lock while the notice is pending, so a runner that died leaves none.
+        if _locked(marker):
+            return {**receipt, "merged": True}
+        held = os.open(marker, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Another delivery just started one.
+            os.close(held)
+            return {**receipt, "merged": True}
+        try:
+            self._check(conversation)
+            self._start(conversation, text or _LATE_TEXT, notice=held)
+        except BaseException:
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(held)
+        return receipt
+
+    def _callback(self, conversation):
+        """The command the runner runs to ask for the notice due now, as JSON."""
+        argv = self.notice_command or [sys.executable, "-I", "-B", "-c", _NOTICE_BOOTSTRAP,
+                                       str(Path(__file__).resolve().parents[2]), f"agy:{conversation}"]
+        return json.dumps({"argv": list(argv), "env": {
+            key: value for key, value in (("SESSION_DNS_DB", self.registry[0]),
+                                          ("SESSION_DNS_HOST", self.registry[1])) if value}})
+
+    def _check(self, conversation):
+        self._executable()
         if not self._known(conversation):
             raise Error("bridge_failed", f'conversation "{conversation}" not found.')
         # An agy process flocks presence/<id>.lock while it has the conversation
@@ -148,13 +200,20 @@ class AgyAdapter(HarnessAdapter):
         if (not _locked(self.state / f"{conversation}.lock")
                 and _locked(Path.home() / PRESENCE / f"{conversation}.lock")):
             raise Error("target_busy", "The agy conversation is open in another agy process.")
+
+    def _start(self, conversation, text, notice=None):
+        executable = self._executable()
+        # In notice mode the runner inherits the pending marker's lock and asks session-dns for the notice
+        # due when it owns the turn lock.
+        extra = [str(notice), self._callback(conversation)] if notice is not None else []
         # The turn outlives this command, so its runner is detached and does not
         # inherit the routing lock. It reports once it holds or awaits the turn lock.
         try:
             runner = subprocess.Popen(
                 [sys.executable, "-I", "-B", str(Path(_agy_turn.__file__).resolve()), executable,
-                 str(self._states()), conversation],
+                 str(self._states()), conversation, *extra],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                pass_fds=(notice,) if notice is not None else (),
             )
         except OSError as exc:
             raise Error("bridge_unavailable", "Could not start the agy turn runner.") from exc

@@ -1140,8 +1140,21 @@ def _hook(args):
     return 0
 
 
+def _late_notice(args):
+    """Hidden: the notice due now for one session, as one JSON line {"notice": text or null}. An adapter's
+    detached runner asks this when its turn can start. A failure exits 1 so the runner sends its own text."""
+    try:
+        from .service import Service
+        print(json.dumps({"notice": Service.late_notice(Config.from_env(), args[0])}))
+    except BaseException:  # noqa: B902 - the runner fails open on any problem.
+        return 1
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["late-notice"] and len(argv) == 2:
+        return _late_notice(argv[1:])
     if argv[:1] == ["hook"]:
         # Before any option parsing: a hook runs with whatever arguments and environment the session has.
         return _hook(argv[1:])

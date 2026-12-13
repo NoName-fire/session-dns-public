@@ -17,7 +17,8 @@ const ENTRY = fileURLToPath(new URL('../../bridges/dsh-bridge/lib/entry.mjs', im
 function createFakeHost(options = {}) {
   const agents = new Map();
   const listeners = new Map();
-  const calls = {create: [], selectModel: [], rename: [], prompt: []};
+  const calls = {create: [], selectModel: [], rename: [], prompt: [], state: [], updateQueue: []};
+  let queue = options.queue ?? [];
   const workspaces = options.workspaces ?? [];
   const archivedSessionIds = options.archivedSessionIds ?? [];
   const knownSessions = new Set(options.knownSessions ?? []);
@@ -108,10 +109,23 @@ function createFakeHost(options = {}) {
         if (options.onPrompt) return options.onPrompt(request, {agents, pushSessionEvent, emit});
         return {accepted: true};
       },
+      async state(request, signal) {
+        if (!signal || typeof signal.throwIfAborted !== 'function') throw new TypeError('state needs a signal');
+        calls.state.push(request);
+        return {cursor: 1, active: true, running: false, queue, pendingInput: null};
+      },
+      async updateQueue(request) {
+        calls.updateQueue.push(request);
+        const index = Array.isArray(queue) ? queue.findIndex(item => item.id === request.itemId) : -1;
+        if (index < 0) throw Object.assign(new Error('session/queue-item-not-found'), {code: 'session/queue-item-not-found'});
+        if (request.action.kind === 'remove') queue.splice(index, 1);
+        else queue[index] = {...queue[index], content: request.action.content};
+        return {accepted: true};
+      },
     },
   };
 
-  return {ctx, agents, calls, listeners, addAgent, pushSessionEvent, emit};
+  return {ctx, agents, calls, listeners, addAgent, pushSessionEvent, emit, setQueue: value => { queue = value; }};
 }
 
 async function withServer(ctx, fn) {
@@ -150,7 +164,10 @@ test('health and read-only status cover live, archived, persisted, and unknown s
 
   await withServer(host.ctx, async sock => {
     const health = await runBridge({action: 'health', socketPath: sock});
-    assert.deepEqual(health, {ok: true, version: 1, delivery: 'dsh-host'});
+    assert.equal(health.ok, true);
+    assert.equal(health.version, 1);
+    // A plugin without these actions is an older one.
+    assert.ok(['queue', 'queue-update', 'queue-delete'].every(action => health.actions.includes(action)));
 
     const running = await runBridge({action: 'status', sessionId: 'dsh:' + SID_A, socketPath: sock});
     assert.equal(running.state, 'live:running');
@@ -619,5 +636,140 @@ test('older plugin without the turn action still fails with an unsupported_actio
       }),
       err => err instanceof BridgeError && err.receipt.remoteCode === 'unsupported_action',
     );
+  });
+});
+
+function queued(id, rpcId, text, placement = 'queued') {
+  return {id, placement, ...(rpcId ? {rpcId} : {}), content: [{type: 'text', text}]};
+}
+
+test('queue lists only our queued entries and treats a null queue as unknown', async () => {
+  const host = createFakeHost({queue: [
+    queued('i1', 'req-1', 'first '),
+    queued('i2', undefined, 'typed by a person'),
+    queued('i3', 'req-3', 'steered', 'steering'),
+    queued('i4', 'req-4', 'context', 'context'),
+    {id: 'i5', placement: 'queued', rpcId: 'req-5', content: [{type: 'text', text: 'a'}, {type: 'image', url: 'x'}, {type: 'text', text: 'b'}]},
+    {id: 'i6', placement: 'queued', rpcId: 'req-6', content: [{type: 'text', text: 'one'}, {type: 'text', text: 'two'}]},
+  ]});
+  host.addAgent(SID_A);
+  await withServer(host.ctx, async sock => {
+    const listed = await runBridge({action: 'queue', sessionId: 'dsh:' + SID_A, socketPath: sock});
+    assert.deepEqual(listed, {ok: true, sessionId: SID_A, known: true, queue: [
+      {requestId: 'req-1', text: 'first ', editable: true},
+      {requestId: 'req-5', text: 'ab', editable: false},
+      {requestId: 'req-6', text: 'onetwo', editable: true},
+    ]});
+    host.setQueue(null);
+    const unknown = await runBridge({action: 'queue', sessionId: SID_A, socketPath: sock});
+    assert.equal(unknown.known, false);
+    assert.equal(unknown.queue, null);
+    host.setQueue([]);
+    assert.deepEqual((await runBridge({action: 'queue', sessionId: SID_A, socketPath: sock})).queue, []);
+    // No live agent: unknown, and the host is not asked.
+    const before = host.calls.state.length;
+    const cold = await runBridge({action: 'queue', sessionId: SID_B, socketPath: sock});
+    assert.equal(cold.known, false);
+    assert.equal(host.calls.state.length, before);
+    assert.equal(host.calls.updateQueue.length, 0);
+    assert.equal(host.calls.prompt.length, 0);
+  });
+});
+
+test('queue-update and queue-delete re-read the queue and only touch one queued entry of ours', async () => {
+  const host = createFakeHost({queue: [
+    queued('i1', 'req-1', 'old'),
+    queued('i2', 'req-2', 'keep'),
+    queued('i3', 'dup', 'one'),
+    queued('i4', 'dup', 'two'),
+    queued('i5', 'req-5', 'steered', 'steering'),
+    {id: 'i6', placement: 'queued', rpcId: 'req-6', content: [{type: 'text', text: 'a'}, {type: 'image', url: 'x'}]},
+  ]});
+  host.addAgent(SID_A);
+  await withServer(host.ctx, async sock => {
+    const call = (action, requestId, text) => runBridge({action, sessionId: SID_A, requestId, text, socketPath: sock});
+    const updated = await call('queue-update', 'req-1', 'new text');
+    assert.deepEqual(updated, {ok: true, sessionId: SID_A, requestId: 'req-1', updated: true, known: true});
+    assert.deepEqual(host.calls.updateQueue, [
+      {sessionId: SID_A, itemId: 'i1', action: {kind: 'edit', content: [{type: 'text', text: 'new text'}]}}]);
+    assert.equal(host.calls.state.length, 1);
+    // Refused without a call: other placement, duplicate request ID, non-text content, no such entry.
+    for (const id of ['req-5', 'dup', 'req-none']) {
+      assert.equal((await call('queue-update', id, 'x')).updated, false, id);
+      assert.equal((await call('queue-delete', id)).deleted, false, id);
+    }
+    const mixed = await call('queue-update', 'req-6', 'x');
+    assert.equal(mixed.updated, false);
+    assert.match(mixed.reason, /other than text/);
+    assert.equal(host.calls.updateQueue.length, 1);
+    const removed = await call('queue-delete', 'req-2');
+    assert.deepEqual(removed, {ok: true, sessionId: SID_A, requestId: 'req-2', deleted: true, known: true});
+    assert.equal(host.calls.updateQueue[1].action.kind, 'remove');
+    assert.equal(host.calls.updateQueue[1].itemId, 'i2');
+    await assert.rejects(call('queue-update', 'req-1', '  '), /nonblank/);
+  });
+});
+
+test('an entry that left the queue is not an error, and an unknown queue is never edited', async () => {
+  const host = createFakeHost({queue: [queued('i1', 'req-1', 'x')]});
+  host.addAgent(SID_A);
+  await withServer(host.ctx, async sock => {
+    // The entry starts between the read and the update: the host answers not-found.
+    const original = host.ctx.sessionController.updateQueue;
+    host.ctx.sessionController.updateQueue = async request => {
+      host.setQueue([]);
+      return original(request);
+    };
+    const gone = await runBridge({action: 'queue-delete', sessionId: SID_A, requestId: 'req-1', socketPath: sock});
+    assert.equal(gone.deleted, false);
+    assert.equal(host.calls.updateQueue.length, 1);
+    host.ctx.sessionController.updateQueue = original;
+    host.calls.updateQueue.length = 0;
+    // Any other host error stays an error.
+    host.setQueue([queued('i1', 'req-1', 'x')]);
+    host.ctx.sessionController.updateQueue = async () => { throw new Error('boom'); };
+    await assert.rejects(runBridge({action: 'queue-delete', sessionId: SID_A, requestId: 'req-1', socketPath: sock}), /boom/);
+    host.ctx.sessionController.updateQueue = original;
+    // A null queue: neither action calls updateQueue.
+    host.setQueue(null);
+    for (const action of ['queue-update', 'queue-delete']) {
+      const result = await runBridge({action, sessionId: SID_A, requestId: 'req-1', text: 'x', socketPath: sock});
+      assert.equal(result.known, false);
+      assert.equal(result[action === 'queue-update' ? 'updated' : 'deleted'], false);
+    }
+    assert.equal(host.calls.updateQueue.length, 0);
+  });
+});
+
+test('a host without queue controls answers unknown', async () => {
+  const host = createFakeHost({queue: [queued('i1', 'req-1', 'x')]});
+  host.addAgent(SID_A);
+  delete host.ctx.sessionController.state;
+  await withServer(host.ctx, async sock => {
+    assert.equal((await runBridge({action: 'queue', sessionId: SID_A, socketPath: sock})).known, false);
+    assert.equal((await runBridge({action: 'queue-delete', sessionId: SID_A, requestId: 'req-1', socketPath: sock})).deleted, false);
+    assert.equal(host.calls.updateQueue.length, 0);
+  });
+});
+
+test('the CLI takes the queue actions and reads replacement text from stdin', async () => {
+  const host = createFakeHost({queue: [queued('i1', 'req-1', 'old')]});
+  host.addAgent(SID_A);
+  await withServer(host.ctx, async sock => {
+    const run = (args, input) => new Promise(resolve => {
+      const child = spawn(process.execPath, [ENTRY, ...args, '--json', '--socket', sock], {stdio: ['pipe', 'pipe', 'pipe']});
+      let out = '';
+      child.stdout.on('data', chunk => { out += chunk; });
+      child.on('close', code => resolve({code, out}));
+      child.stdin.end(input ?? '');
+    });
+    const listed = await run(['queue', SID_A]);
+    assert.equal(listed.code, 0);
+    assert.equal(JSON.parse(listed.out).queue[0].requestId, 'req-1');
+    const updated = await run(['queue-update', SID_A, 'req-1', '-'], 'from stdin');
+    assert.equal(JSON.parse(updated.out).updated, true);
+    assert.equal(host.calls.updateQueue[0].action.content[0].text, 'from stdin');
+    assert.equal(JSON.parse((await run(['queue-delete', SID_A, 'req-1'])).out).deleted, true);
+    assert.notEqual((await run(['queue-delete', SID_A])).code, 0);
   });
 });

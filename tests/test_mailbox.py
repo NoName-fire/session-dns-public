@@ -1674,5 +1674,255 @@ class QueueMergeTests(unittest.TestCase):
         self.bridge.queue_delete.assert_not_called()
 
 
+class ReadingHost(FakeHost):
+    """A front-end that waits for the session to be idle: the mail is read meanwhile. Asks due when it can."""
+    def __init__(self, reader, ask=True, **options):
+        super().__init__(**options)
+        self.reader, self.ask, self.asked = reader, ask, []
+
+    def wake(self, native, text, where, due=None):
+        self.reader()
+        if due is not None and self.ask:
+            self.asked.append(due())
+            if not self.asked[-1]:
+                return {"status": "withdrawn"}
+        return super().wake(native, text, where)
+
+
+class PlainHost(FakeHost):
+    """A host written before the due callback: wake takes three arguments."""
+    def __init__(self, reader, **options):
+        super().__init__(**options)
+        self.reader = reader
+
+    def wake(self, native, text, where):
+        self.reader()
+        return super().wake(native, text, where)
+
+
+class FakeLate:
+    """What an adapter with a late notice does: one is pending until its text is asked for."""
+    def __init__(self, bridge):
+        self.pending, self.calls = False, []
+        bridge.supports_late_notice = True
+        bridge.send.side_effect = Error("bridge_failed", "send must not carry a notice")
+        bridge.send_notice.side_effect = self.send_notice
+
+    def send_notice(self, native_id, text=None, routing_fd=None):
+        merged = self.pending
+        self.pending = True
+        self.calls.append((native_id, text, merged))
+        return {"status": "queued", "threadId": native_id, **({"merged": True} if merged else {})}
+
+
+class FakeDshBridge:
+    """The dsh-bridge command as a DSH host answers it: prompts wait in a queue the bridge can list and edit."""
+    def __init__(self, readable=True):
+        self.items, self.readable, self.calls = [], readable, []
+
+    def __call__(self, args, text=None, routing_fd=None):
+        self.calls.append(args[0])
+        action, sid = args[0], args[1]
+        if action == "send":
+            self.items.append({"requestId": f"req-{len(self.items) + 1}-{id(text) % 1000}", "text": text})
+            return {"status": "queued", "sessionId": sid, "requestId": self.items[-1]["requestId"]}
+        if not self.readable:
+            raise Error("bridge_failed", "Unsupported action", receipt={"status": "error", "error": "x"})
+        if action == "queue":
+            return {"ok": True, "sessionId": sid, "known": True, "queue": [dict(item) for item in self.items]}
+        item = next((item for item in self.items if item["requestId"] == args[2]), None)
+        if action == "queue-update":
+            if item:
+                item["text"] = text
+            return {"ok": True, "sessionId": sid, "requestId": args[2], "updated": bool(item), "known": True}
+        if item:
+            self.items.remove(item)
+        return {"ok": True, "sessionId": sid, "requestId": args[2], "deleted": bool(item), "known": True}
+
+
+class DshQueueTests(unittest.TestCase):
+    """A DSH-shaped adapter, with the request ID as its queue ID, gets what Codex gets from its queue."""
+    open = MailboxTests.open
+    row = MailboxTests.row
+    anonymous = MailboxTests.anonymous
+
+    def setUp(self):
+        from session_dns.adapters.dsh import DshAdapter
+        MailboxTests.setUp(self)
+        self.dsh = FakeDshBridge()
+        patcher = patch.object(DshAdapter, "_call_bridge", side_effect=self.dsh)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        adapter = DshAdapter(Config(str(self.path / "db"), "test", "v", "b", "s", dsh_bridge="fake-dsh-bridge"))
+        for service in (self.lead, self.worker):
+            service.adapters["codex"] = adapter
+        self.foreign = self.open("codex:foreign")
+        self.foreign.adapters["codex"] = adapter
+
+    def texts(self):
+        return [item["text"] for item in self.dsh.items]
+
+    def test_notices_are_rewritten_withdrawn_and_inline_text_is_appended(self):
+        first = self.lead.send("worker", "x" * 4001)
+        self.assertEqual(self.texts(), [NOTICE.format(count=1, sender="a/lead")])
+        # The recorded queue ID is the request ID, so the entry is found again.
+        self.assertEqual(self.row(first["dispatch_id"])["queue_id"], self.dsh.items[0]["requestId"])
+        again = self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertTrue(again["notice"]["merged"])
+        self.assertEqual(self.texts(), [NOTICE.format(count=2, sender="a/lead, b/foreign") + " (notice #2)"])
+        self.worker.check()
+        self.assertEqual(self.dsh.items, [])
+        self.assertIsNone(self.row(first["dispatch_id"])["queue_id"])
+        # A sender adds to its own waiting message.
+        one = self.lead.send("worker", "one")
+        two = self.lead.send("worker", "two")
+        self.assertEqual(two["merged_into"], one["dispatch_id"])
+        self.assertEqual(len(self.dsh.items), 1)
+        self.assertEqual(self.dsh.items[0]["text"].count("[session-dns] task "), 2)
+
+    def test_an_unreadable_queue_delivers_as_before(self):
+        self.lead.send("worker", "x" * 4001)
+        self.dsh.readable = False
+        again = self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertNotIn("merged", again["notice"])
+        self.assertEqual(len(self.dsh.items), 2)
+        # Nothing is withdrawn, and nothing fails, when the queue cannot be read.
+        self.assertEqual(len(self.worker.check()["messages"]), 2)
+        self.assertEqual(len(self.dsh.items), 2)
+        self.lead.send("worker", "short")
+        two = self.lead.send("worker", "again")
+        self.assertNotIn("merged_into", two)
+
+
+class NoticeGuaranteeTests(unittest.TestCase):
+    open = MailboxTests.open
+    row = MailboxTests.row
+    anonymous = MailboxTests.anonymous
+
+    def setUp(self):
+        MailboxTests.setUp(self)
+        self.foreign = self.open("codex:foreign")
+        self.key = ("test", "codex", "worker")
+
+    def counts(self):
+        return [r["wake_count"] for r in self.lead.store.db.execute(
+            "SELECT wake_count FROM dispatches WHERE form='wake' ORDER BY rowid")]
+
+    def test_a_front_end_types_nothing_when_the_mail_is_read_during_its_wait(self):
+        reader = lambda: self.open(CLAUDE).check()
+        host = ReadingHost(reader, located={CLAUDE})
+        self.lead.hosts = [host]
+        receipt = self.lead.send("claude", "task for a host-shown session")
+        self.assertEqual(receipt["delivery_status"], "stored")
+        self.assertTrue(receipt["notice"]["withdrawn"])
+        self.assertNotIn("deferred", receipt["notice"])
+        self.assertEqual((host.woken, host.asked), ([], [False]))
+        # Mail still unread: it is typed, once.
+        host = ReadingHost(lambda: None, located={CLAUDE})
+        self.lead.hosts = [host]
+        self.assertEqual(self.lead.send("claude", "again")["delivery_status"], "queued")
+        self.assertEqual(host.asked, [True])
+        self.assertEqual(len(host.woken), 1)
+
+    def test_the_last_look_before_each_host_types_covers_hosts_without_the_callback(self):
+        reader = lambda: self.open(CLAUDE).check()
+        # The first host reads the mail and reports busy; the second must not type for read mail.
+        first = PlainHost(reader, located={CLAUDE}, status="busy", name="one")
+        second = FakeHost(located={CLAUDE}, name="two")
+        self.lead.hosts = [first, second]
+        receipt = self.lead.send("claude", "task")
+        self.assertTrue(receipt["notice"]["withdrawn"])
+        self.assertEqual((len(first.woken), second.woken), (1, []))
+        # A host that cannot be asked still types as before.
+        plain = PlainHost(lambda: None, located={CLAUDE})
+        self.lead.hosts = [plain]
+        self.assertEqual(self.lead.send("claude", "more")["delivery_status"], "queued")
+        self.assertEqual(len(plain.woken), 1)
+
+    def test_the_waker_types_nothing_for_mail_read_in_the_meantime(self):
+        host = ReadingHost(lambda: self.open(CLAUDE).check(), located={CLAUDE}, status="busy")
+        self.lead.hosts = [FakeHost(located={CLAUDE}, status="busy")]
+        with patch.object(Service, "_start_waker"):
+            self.lead.send("claude", "first")
+        self.lead.hosts = [host]
+        result = self.lead.wake_later(CLAUDE, timeout=5, interval=0.01)
+        self.assertEqual(result["status"], "nothing_waiting")
+        self.assertEqual(host.woken, [])
+
+    def test_a_front_end_after_a_refusal_leaves_one_notice_pending(self):
+        queue = FakeQueue(self.bridge)
+        host = FakeHost(located={"codex:worker"})
+        self.lead.hosts = self.foreign.hosts = [host]
+        self.lead.send("worker", "x" * 4001)
+        self.assertEqual(len(queue.entries), 1)
+        # The queue refuses a rewrite and the new notice: our waiting one is removed before typing.
+        queue.refuse_update = True
+        self.bridge.send.side_effect = Error("bridge_failed", "another client holds the thread")
+        again = self.foreign.send("a/worker", "from b", cross_group=True, rewake=True)
+        self.assertEqual(again["notice"]["route"], "host:fake")
+        self.assertEqual((queue.entries, len(host.woken)), ([], 1))
+        self.assertEqual(again["notice"]["refused"]["code"], "bridge_failed")
+
+    def test_a_late_notice_is_merged_while_pending_and_counted_when_its_text_is_made(self):
+        late = FakeLate(self.bridge)
+        first = self.lead.send("worker", "x" * 4001)
+        self.assertEqual((first["delivery_status"], first["wake_count"], first["notice"]["late"]), ("queued", 0, True))
+        second = self.foreign.send("a/worker", "from b", cross_group=True)
+        self.assertTrue(second["notice"]["merged"])
+        self.assertEqual(self.counts(), [0, 0])
+        self.bridge.send.assert_not_called()
+        self.assertEqual([call[2] for call in late.calls], [False, True])
+        # The runner asks when the turn can start: one text for all unread mail, counted once.
+        text = Service.late_notice(self.config, "codex:worker")
+        self.assertEqual(text, NOTICE.format(count=2, sender="a/lead, b/foreign"))
+        self.assertEqual(self.counts(), [1, 1])
+        late.pending = False
+        # One notice covers later mail until check.
+        third = self.lead.send("worker", "later")
+        self.assertEqual((third["delivery_status"], third["notice"]["coalesced"]), ("stored", True))
+        self.assertEqual(len(late.calls), 2)
+        # nudge asks for another; it counts nothing itself, and the text carries the next number.
+        nudged = self.lead.nudge("worker")
+        self.assertEqual((nudged["delivery_status"], len(late.calls)), ("queued", 3))
+        self.assertEqual(self.counts(), [1, 1, 0])
+        self.assertEqual(Service.late_notice(self.config, "codex:worker"),
+                         NOTICE.format(count=3, sender="a/lead, b/foreign") + " (notice #2)")
+        self.assertEqual(self.counts(), [2, 2, 1])
+        late.pending = False
+        # Once the mail is read nothing is due, and later mail gets a notice again.
+        self.worker.check()
+        self.assertIsNone(Service.late_notice(self.config, "codex:worker"))
+        self.lead.send("worker", "y" * 4001)
+        self.assertEqual(len(late.calls), 4)
+        self.assertEqual(Service.late_notice(self.config, "codex:worker"), NOTICE.format(count=1, sender="a/lead"))
+
+    def test_a_late_notice_never_counts_a_note_or_creates_the_registry(self):
+        FakeLate(self.bridge)
+        self.lead.send("worker", "fyi", kind="note")
+        self.assertIsNone(Service.late_notice(self.config, "codex:worker"))
+        missing = Config(str(self.path / "none"), "test", "/missing/view", "/missing/bridge", "/missing/sock")
+        with self.assertRaises(BaseException):
+            Service.late_notice(missing, "codex:worker")
+        self.assertFalse((self.path / "none").exists())
+
+    def test_the_hidden_late_notice_command_prints_one_json_line_and_fails_with_exit_one(self):
+        from session_dns import cli
+        FakeLate(self.bridge)
+        self.lead.send("worker", "x" * 4001)
+        with patch.dict(os.environ, {"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["late-notice", "codex:worker"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), {"notice": NOTICE.format(count=1, sender="a/lead")})
+            self.worker.check()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["late-notice", "codex:worker"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), {"notice": None})
+            self.assertEqual(cli.main(["late-notice", "not-a-session"]), 1)
+        with patch.dict(os.environ, {"SESSION_DNS_DB": str(self.path / "none")}):
+            self.assertEqual(cli.main(["late-notice", "codex:worker"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

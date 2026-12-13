@@ -247,6 +247,16 @@ class OrcaTests(HostCase):
         host.annotate(NATIVE, {"dns": "x"})
         self.assertEqual(self.calls("orca"), [])
 
+    def test_wake_types_nothing_when_the_notice_is_no_longer_due_after_the_idle_wait(self):
+        host = OrcaHost(self.config)
+        self.state("orca", stages=["input_accepted", "turn_started"])
+        asked = []
+        result = host.wake(NATIVE, "notice", {"terminal": "term_1"}, due=lambda: asked.append(1) or False)
+        self.assertEqual((result["status"], len(asked)), ("withdrawn", 1))
+        self.assertEqual([argv[1] for argv in self.calls("orca")], ["wait"])
+        # Still due: typed as before.
+        self.assertEqual(host.wake(NATIVE, "notice", {"terminal": "term_1"}, due=lambda: True)["status"], "queued")
+
 
 class StateTests(HostCase):
     def test_herdr_state_comes_from_the_snapshot_of_the_located_pane(self):

@@ -36,10 +36,12 @@ class Host:
         """Return a dict describing where the session is shown, or None. recorded is its location record."""
         return None
 
-    def wake(self, native, text, where):
+    def wake(self, native, text, where, due=None):
         """Type one line into the session that locate found at where.
 
-        Return {"status": "queued"|"failed"|"unknown"|"busy", ...}. busy means nothing was typed.
+        due, when given, says whether the notice is still due. A host that waits for the session to be idle
+        calls it after the wait and types nothing when it says no, returning {"status": "withdrawn"}.
+        Return {"status": "queued"|"failed"|"unknown"|"busy"|"withdrawn", ...}. busy means nothing was typed.
         A failed result with "unlocated" counts as not having located the session; "forget" also drops
         the session's recorded location for this host.
         """

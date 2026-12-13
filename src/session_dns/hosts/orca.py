@@ -70,7 +70,7 @@ class OrcaHost(Host):
         # Not idle within the wait is working; a CLI that did not answer tells nothing.
         return "working" if code == "timeout" else None
 
-    def wake(self, native, text, where):
+    def wake(self, native, text, where, due=None):
         terminal = where["terminal"]
         result = {"terminal": terminal}
         status, output, errors = self._orca("terminal", "wait", "--terminal", terminal, "--for", "tui-idle",
@@ -81,6 +81,9 @@ class OrcaHost(Host):
             return {**result, "status": "failed", "code": code, "reason": f"orca reported {code}."}
         if status != 0 or _find(output, "satisfied") is False:
             return {**result, "status": "busy", "reason": "The terminal did not become idle in time."}
+        if due is not None and not due():
+            # The mail was read while the terminal was busy: nothing is typed.
+            return {**result, "status": "withdrawn"}
         status, output, errors = self._orca("terminal", "send", "--terminal", terminal, "--text", text, "--enter",
                                             "--wait-submit", str(_SUBMIT_WAIT), "--json", timeout=_SUBMIT_WAIT + 10)
         code = error_code(errors, output)

@@ -11,6 +11,9 @@ import {
 export const name = 'dsh-bridge';
 export const inject = ['agents', 'sessionController'];
 export const PROTOCOL_VERSION = 1;
+// What this plugin can do beyond send/new/status/turn; health lists it so a loaded older plugin shows up.
+export const ACTIONS = ['health', 'status', 'turn', 'send', 'new', 'queue', 'queue-update', 'queue-delete'];
+const QUEUE_ITEM_GONE = 'session/queue-item-not-found';
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const PRE_REQUEST_TIMEOUT_MS = 10_000;
@@ -275,13 +278,97 @@ function formatError(error) {
   return {code, message, meta};
 }
 
+function itemText(item) {
+  const parts = Array.isArray(item?.content) ? item.content : [];
+  return parts.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('');
+}
+
+function itemIsPlainText(item) {
+  const parts = Array.isArray(item?.content) ? item.content : [];
+  return parts.length > 0 && parts.every(part => part?.type === 'text' && typeof part.text === 'string');
+}
+
+/**
+ * Read the session's queue afresh. Returns {items} with only the entries this bridge queued (placement
+ * 'queued' and a request ID), or {unknown: reason} when the host cannot say: no live agent, no queue
+ * (null is unknown, never empty) or a host without the queue controls. Never loads a session.
+ */
+async function readQueue(ctx, sessionId, signal) {
+  const controller = ctx.sessionController;
+  if (typeof controller?.state !== 'function' || typeof controller?.updateQueue !== 'function') {
+    return {unknown: 'This DSH host does not offer queue controls.'};
+  }
+  if (!ctx.agents?.get?.(sessionId)) return {unknown: 'No live agent loaded in DSH host.'};
+  const state = await controller.state({sessionId}, signal ?? new AbortController().signal);
+  if (!Array.isArray(state?.queue)) return {unknown: 'DSH host reports no queue for this session.'};
+  return {
+    items: state.queue.filter(item => item && item.placement === 'queued'
+      && typeof item.rpcId === 'string' && item.rpcId && typeof item.id === 'string' && item.id),
+  };
+}
+
+async function handleQueue(ctx, req, emit, signal) {
+  const sessionId = parseSessionId(req.sessionId);
+  const base = {type: 'result', ok: true, delivery: 'dsh-host', sessionId};
+  const read = await readQueue(ctx, sessionId, signal);
+  if (req.action === 'queue') {
+    if (read.unknown) emit({...base, known: false, queue: null, reason: read.unknown});
+    else {
+      emit({...base, known: true, queue: read.items.map(item => (
+        {requestId: item.rpcId, text: itemText(item), editable: itemIsPlainText(item)}))});
+    }
+    return;
+  }
+  const requestId = validateRequestId(req.requestId);
+  const edit = req.action === 'queue-update';
+  const key = edit ? 'updated' : 'deleted';
+  if (edit && (typeof req.text !== 'string' || !req.text.trim())) {
+    throw bridgeError('invalid_text', 'Expected nonblank replacement text');
+  }
+  const result = {...base, requestId};
+  if (read.unknown) {
+    // Nothing is called: updateQueue could wake a cold session.
+    emit({...result, [key]: false, known: false, reason: read.unknown});
+    return;
+  }
+  // Exactly one queued entry of this request: anything else is not ours to touch.
+  const matches = read.items.filter(item => item.rpcId === requestId);
+  if (matches.length !== 1) {
+    emit({...result, [key]: false, known: true,
+      reason: matches.length ? 'More than one queued entry carries this request ID.' : 'No queued entry carries this request ID.'});
+    return;
+  }
+  const [item] = matches;
+  if (edit && !itemIsPlainText(item)) {
+    emit({...result, updated: false, known: true, reason: 'The queued entry has content other than text.'});
+    return;
+  }
+  try {
+    const action = edit ? {kind: 'edit', content: [{type: 'text', text: req.text}]} : {kind: 'remove'};
+    const done = await ctx.sessionController.updateQueue({sessionId, itemId: item.id, action});
+    emit({...result, [key]: done?.accepted === true, known: true});
+  } catch (error) {
+    // The entry started or was removed between the read and the call.
+    if (error?.code === QUEUE_ITEM_GONE || String(error?.message ?? '').includes(QUEUE_ITEM_GONE)) {
+      emit({...result, [key]: false, known: true, reason: 'The queued entry already left the queue.'});
+      return;
+    }
+    throw error;
+  }
+}
+
 export async function handleBridgeRequest(ctx, req, emit, signal) {
   if (!req || typeof req !== 'object' || Array.isArray(req)) {
     throw bridgeError('invalid_request', 'Expected a JSON object request');
   }
 
   if (req.action === 'health') {
-    emit({type: 'result', ok: true, version: PROTOCOL_VERSION, delivery: 'dsh-host'});
+    emit({type: 'result', ok: true, version: PROTOCOL_VERSION, delivery: 'dsh-host', actions: ACTIONS});
+    return;
+  }
+
+  if (req.action === 'queue' || req.action === 'queue-update' || req.action === 'queue-delete') {
+    await handleQueue(ctx, req, emit, signal);
     return;
   }
 

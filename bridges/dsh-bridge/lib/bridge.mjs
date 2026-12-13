@@ -104,8 +104,8 @@ export async function runBridge({
   action, sessionId, text, cwd, preset, model, effort, title, requestId,
   socketPath, wait = true, timeoutMs = defaultTimeoutMs,
 }, transport = sendSocketRequest) {
-  if (!['health', 'status', 'turn', 'send', 'new'].includes(action)) {
-    throw new Error('Expected health, status, turn, send, or new');
+  if (!['health', 'status', 'turn', 'send', 'new', 'queue', 'queue-update', 'queue-delete'].includes(action)) {
+    throw new Error('Expected health, status, turn, send, new, queue, queue-update, or queue-delete');
   }
   validateSocketPath(socketPath);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) {
@@ -117,8 +117,11 @@ export async function runBridge({
   if (action === 'send') {
     if (typeof text !== 'string' || !text.trim()) throw new Error('Expected a nonempty prompt');
   }
-  if (action === 'turn') validateRequestId(requestId);
-  if ((action === 'health' || action === 'status' || (action === 'new' && text === undefined)) && requestId !== undefined) {
+  if (action === 'turn' || action === 'queue-update' || action === 'queue-delete') validateRequestId(requestId);
+  if (action === 'queue-update' && (typeof text !== 'string' || !text.trim())) {
+    throw new Error('Expected nonblank replacement text');
+  }
+  if ((action === 'health' || action === 'status' || action === 'queue' || (action === 'new' && text === undefined)) && requestId !== undefined) {
     throw new Error('--request-id is only valid when sending a prompt');
   }
   if (action === 'new') {
@@ -137,10 +140,15 @@ export async function runBridge({
 
   const receipt = {delivery: 'dsh-host'};
   const payload = {action};
-  if (action === 'turn') {
+  if (action === 'turn' || action === 'queue-update' || action === 'queue-delete') {
     receipt.sessionId = parseSessionId(sessionId);
     payload.sessionId = receipt.sessionId;
     payload.requestId = validateRequestId(requestId);
+    if (action === 'queue-update') payload.text = text;
+  }
+  if (action === 'queue') {
+    receipt.sessionId = parseSessionId(sessionId);
+    payload.sessionId = receipt.sessionId;
   }
   if (action === 'status' || action === 'send') {
     recordSession(receipt, sessionId);
@@ -186,7 +194,26 @@ export async function runBridge({
         if (frame.type === 'result') {
           pendingWrite = undefined;
           if (action === 'health') {
-            return {ok: Boolean(frame.ok), version: frame.version, delivery: 'dsh-host'};
+            return {
+              ok: Boolean(frame.ok), version: frame.version, delivery: 'dsh-host',
+              ...(Array.isArray(frame.actions) ? {actions: frame.actions} : {}),
+            };
+          }
+          if (action === 'queue') {
+            // queue is null when the host cannot say what waits: unknown, never empty.
+            return {
+              ok: true, sessionId: receipt.sessionId, known: frame.known === true,
+              queue: Array.isArray(frame.queue) ? frame.queue : null,
+              ...(frame.reason !== undefined ? {reason: frame.reason} : {}),
+            };
+          }
+          if (action === 'queue-update' || action === 'queue-delete') {
+            const key = action === 'queue-update' ? 'updated' : 'deleted';
+            return {
+              ok: true, sessionId: receipt.sessionId, requestId: payload.requestId, [key]: frame[key] === true,
+              known: frame.known === true,
+              ...(frame.reason !== undefined ? {reason: frame.reason} : {}),
+            };
           }
           if (action === 'turn') {
             if (typeof frame.status !== 'string' || !frame.status) {

@@ -394,6 +394,59 @@ class DshBridgeTests(unittest.TestCase):
         self.assertEqual(self.adapter.probe(self.sid)["state"], "unknown")
 
     @patch("session_dns.adapters.dsh.subprocess.run")
+    def test_dsh_queue_edit_lists_updates_and_deletes_by_request_id(self, runner):
+        self.assertTrue(self.adapter.supports_queue_edit)
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "known": True, "queue": [
+            {"requestId": "req-1", "text": "one", "editable": True},
+            {"requestId": "req-2", "text": "two", "editable": False}]})
+        self.assertEqual(self.adapter.queued(self.sid), [
+            {"queue_id": "req-1", "client_user_message_id": "req-1", "text": "one"},
+            {"queue_id": "req-2", "client_user_message_id": "req-2", "text": "two"}])
+        self.assertEqual(runner.call_args.args[0][:3], ["fake-dsh-bridge", "queue", self.sid])
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "known": True, "queue": []})
+        self.assertEqual(self.adapter.queued(self.sid), [])
+        # Unreadable: an unknown queue, a malformed entry, another session, an older plugin, a host that is down.
+        for receipt in ({"ok": True, "sessionId": self.sid, "known": False, "queue": None},
+                        {"ok": True, "sessionId": self.sid, "known": True, "queue": [{"text": "no id"}]},
+                        {"ok": True, "sessionId": "session-other", "known": True, "queue": []}):
+            runner.return_value = output(receipt)
+            self.assertIsNone(self.adapter.queued(self.sid))
+        runner.return_value = subprocess.CompletedProcess([], 1, "", json.dumps(
+            {"status": "error", "error": "Unsupported action: queue", "remoteCode": "unsupported_action"}))
+        self.assertIsNone(self.adapter.queued(self.sid))
+        runner.side_effect = OSError("missing")
+        self.assertIsNone(self.adapter.queued(self.sid))
+        self.assertIsNone(self.adapter.queued("not a session"))
+        runner.side_effect = None
+
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1", "updated": True,
+                                      "known": True})
+        self.assertTrue(self.adapter.queue_update(self.sid, "req-1", "new text"))
+        self.assertEqual(runner.call_args.args[0][:5], ["fake-dsh-bridge", "queue-update", self.sid, "req-1", "-"])
+        self.assertEqual(runner.call_args.kwargs["input"], "new text")
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1", "updated": False,
+                                      "known": True})
+        self.assertFalse(self.adapter.queue_update(self.sid, "req-1", "new text"))
+        runner.reset_mock()
+        self.assertFalse(self.adapter.queue_update(self.sid, "req-1", "  "))
+        self.assertFalse(self.adapter.queue_update(self.sid, "", "text"))
+        runner.assert_not_called()
+
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1", "deleted": True,
+                                      "known": True})
+        self.assertTrue(self.adapter.queue_delete(self.sid, "req-1"))
+        self.assertEqual(runner.call_args.args[0][:4], ["fake-dsh-bridge", "queue-delete", self.sid, "req-1"])
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1", "deleted": False,
+                                      "known": True})
+        self.assertFalse(self.adapter.queue_delete(self.sid, "req-1"))
+        # An answer about another entry is not a deletion of this one.
+        runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "other", "deleted": True,
+                                      "known": True})
+        self.assertFalse(self.adapter.queue_delete(self.sid, "req-1"))
+        runner.return_value = subprocess.CompletedProcess([], 1, "", json.dumps({"status": "error", "error": "x"}))
+        self.assertFalse(self.adapter.queue_delete(self.sid, "req-1"))
+
+    @patch("session_dns.adapters.dsh.subprocess.run")
     def test_dsh_turn_status_reports_how_the_turn_ended(self, runner):
         def turn(status, **fields):
             runner.return_value = output({"ok": True, "sessionId": self.sid, "requestId": "req-1",
@@ -790,10 +843,10 @@ class CodexQueueTests(unittest.TestCase):
                  "input": [{"type": "text", "text": f"one {n}"}, {"type": "text", "text": " two"}]}
                 for n in range(1, count + 1)]
 
-    def test_only_codex_edits_the_queue(self):
+    def test_only_codex_and_dsh_edit_the_queue(self):
         adapters = adapters_for(config())
-        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_queue_edit}, {"codex"})
-        for name in ("agy", "dsh", "claude"):
+        self.assertEqual({name for name, adapter in adapters.items() if adapter.supports_queue_edit}, {"codex", "dsh"})
+        for name in ("agy", "claude"):
             self.assertIsNone(adapters[name].queued("x"))
             self.assertFalse(adapters[name].queue_update("x", "q", "t"))
             self.assertFalse(adapters[name].queue_delete("x", "q"))

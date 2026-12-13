@@ -8,6 +8,9 @@ const help = `dsh-bridge send SESSION TEXT [--wait | --no-wait] [--request-id ID
 dsh-bridge new [--cwd DIR] [--preset PRESET] [--model MODEL] [--effort EFFORT] [--title TITLE] [TEXT] [--wait | --no-wait]
 dsh-bridge status SESSION
 dsh-bridge turn SESSION REQUEST_ID
+dsh-bridge queue SESSION
+dsh-bridge queue-update SESSION REQUEST_ID TEXT
+dsh-bridge queue-delete SESSION REQUEST_ID
 dsh-bridge health
 
 Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUID, or bare UUID.
@@ -22,6 +25,7 @@ Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUI
 --json              Print a machine-readable receipt; errors go to stderr
 
 turn is read-only: reports how the turn that took in REQUEST_ID ended (completed, aborted, error, ..., running, absent, or unknown when the session is not loaded).
+queue lists the prompts this bridge queued that still wait (requestId, text, editable), or queue=null when the host cannot say. queue-update replaces the text of one and queue-delete removes one, by REQUEST_ID; each reports updated or deleted false when the entry is gone or not ours. They never touch a running turn.
 Prompts are always queued at turn boundaries (never steer). Waits for turn completion by default.`;
 
 function output(result, json) {
@@ -76,17 +80,21 @@ try {
     const validArity = (action === 'health' && fields.length === 0)
       || (action === 'status' && fields.length === 1)
       || (action === 'turn' && fields.length === 2)
+      || (action === 'queue' && fields.length === 1)
+      || (action === 'queue-update' && fields.length === 3)
+      || (action === 'queue-delete' && fields.length === 2)
       || (action === 'send' && fields.length === 2)
       || (action === 'new' && fields.length <= 1);
     if (!validArity) {
-      throw new Error('Use health, status SESSION, turn SESSION REQUEST_ID, send SESSION TEXT, or new [TEXT]. See dsh-bridge --help');
+      throw new Error('Use health, status SESSION, turn SESSION REQUEST_ID, queue SESSION, queue-update SESSION REQUEST_ID TEXT, queue-delete SESSION REQUEST_ID, send SESSION TEXT, or new [TEXT]. See dsh-bridge --help');
     }
-    if (action === 'turn' && values['request-id'] !== undefined) {
-      throw new Error('turn takes REQUEST_ID as an argument, not --request-id');
+    const byId = action === 'turn' || action === 'queue-update' || action === 'queue-delete';
+    if (byId && values['request-id'] !== undefined) {
+      throw new Error(`${action} takes REQUEST_ID as an argument, not --request-id`);
     }
     const envSocket = process.env.DSH_BRIDGE_SOCKET?.trim() || undefined;
     const socketPath = values.socket ?? envSocket ?? readConfigSocket() ?? defaultSocketPath();
-    const message = action === 'send' ? fields[1] : (action === 'new' ? fields[0] : undefined);
+    const message = action === 'send' ? fields[1] : (action === 'new' ? fields[0] : (action === 'queue-update' ? fields[2] : undefined));
     let resolvedCwd;
     if (values.cwd !== undefined) {
       if (!values.cwd.trim()) throw new Error('Expected a nonempty --cwd directory');
@@ -101,14 +109,14 @@ try {
     }
     const receipt = await runBridge({
       action,
-      sessionId: (action === 'send' || action === 'status' || action === 'turn') ? fields[0] : undefined,
+      sessionId: ['send', 'status', 'turn', 'queue', 'queue-update', 'queue-delete'].includes(action) ? fields[0] : undefined,
       text: message === '-' ? readFileSync(0, 'utf8') : message,
       cwd: resolvedCwd,
       preset: values.preset,
       model: values.model,
       effort: values.effort,
       title: values.title,
-      requestId: action === 'turn' ? fields[1] : values['request-id'],
+      requestId: byId ? fields[1] : values['request-id'],
       socketPath,
       wait: values.wait,
       timeoutMs,

@@ -56,13 +56,15 @@
   | `gemini-4-hydrogen-medium` | 范围明确的执行类子任务，速度和成本优先 |
   | `gemini-4-carbon-high` | 可以接受较慢响应的开放式长任务 |
 
+- 提示行。agy 是延迟提示：后台回合持有会话的回合锁之后、启动 `agy` 之前，向 session-dns 要此刻该发的提示；信已被读完就不开回合，日志 `agy/<会话 ID>.log` 记下原因。等待中的提示用 `agy/<会话 ID>.notice` 标记，已有一条时新的并入。询问失败时发出原来的文字。
 - 未读标记。不需要处理。后台回合不写入“已看”或“未读”标注，`agy conversations list` 没有未读列，桌面应用的侧栏里也没有这些会话。
 
 ## DSH 与 Kimi
 
 - DSH 需要本机正在运行的桌面或 Web 宿主，并启用 Cordis 插件。新建时沿用宿主的默认 preset、模型和推理设置。显式传 `--model` 或 `--effort` 可能改掉宿主的默认配置。
+- DSH 的提示由宿主排队。桥接插件新增 `queue`、`queue-update`、`queue-delete`（`dsh-bridge queue SESSION`、`queue-update SESSION REQUEST_ID TEXT`、`queue-delete SESSION REQUEST_ID`），只列出和改动 `placement` 为 `queued` 且带请求 ID 的项，每次先重新读 `state`；队列为空值（会话没有在线 agent）视为未知，不调用 `updateQueue`，也从不用 `cancel`。有了它，DSH 和 Codex 一样改写、撤回提示。宿主若已加载旧版插件，需要重新加载插件才有这三个动作；在那之前读不到队列，行为和以前一样，被读完的信可能留下一条过期提示。
 - Kimi 会话只能登记和读历史。
 
 ## 前端
 
-会话显示在 Herdr 或 Orca 里时，session-dns 能看到它是否空闲，并在空闲时键入一行提示。`session-dns tree` 显示每个会话在哪个前端。`SESSION_DNS_HOSTS=` 停用所有前端，`SESSION_DNS_HOSTS=herdr,orca,claude-inbox` 按名单启用。
+会话显示在 Herdr 或 Orca 里时，session-dns 能看到它是否空闲，并在空闲时键入一行提示。`session-dns tree` 显示每个会话在哪个前端。`SESSION_DNS_HOSTS=` 停用所有前端，`SESSION_DNS_HOSTS=herdr,orca,claude-inbox` 按名单启用。前端键入前会再看一次信是否已读（Orca 在空闲等待之后也看一次），已读则不键入。Claude Code 的 Stop 钩子在触发时才生成提示文字，所以不会过期。

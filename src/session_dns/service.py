@@ -3,6 +3,7 @@ import dataclasses
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -265,6 +266,19 @@ def _edits_queue(adapter):
     """Whether the adapter can read and edit the queue entries session-dns made. `is True`: only an adapter
     that declares it, not any object that answers every attribute."""
     return getattr(adapter, "supports_queue_edit", False) is True
+
+
+def _late(adapter):
+    """Whether the adapter holds a notice itself and asks for its text when the turn can start."""
+    return getattr(adapter, "supports_late_notice", False) is True
+
+
+def _accepts_due(function):
+    """Whether a host's wake takes the optional due callback. Hosts written before it keep working."""
+    try:
+        return "due" in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _col(row, name):
@@ -1290,18 +1304,23 @@ class Service:
                 found.append((host, where))
         return found
 
-    def _hand_off(self, route, adapter, native, text, routing_fd, fallback=True, refused=None):
+    def _hand_off(self, route, adapter, native, text, routing_fd, fallback=True, refused=None, notice=False):
         """Deliver text by route. Returns (delivery_status, receipt, error or None).
 
         When every host that located the session is busy, nothing is typed and the status is stored with
         receipt["deferred"] set. A notice the harness refuses goes to the front-ends that show the session
         (fallback); when none does, the mail is stored and deferred, so the waker tries again later. refused
-        is a harness refusal that happened before this call; it is kept in the receipt.
+        is a harness refusal that happened before this call; it is kept in the receipt. notice marks text as a
+        mail notice: an adapter that holds notices itself gets no text, and a front-end is asked again right
+        before it types whether the notice is still due.
         """
         kind, found = route
         if kind == "adapter":
             try:
-                receipt = adapter.send(native.native_id, text, routing_fd=routing_fd)
+                if notice and _late(adapter):
+                    receipt = {**adapter.send_notice(native.native_id, text=text, routing_fd=routing_fd), "late": True}
+                else:
+                    receipt = adapter.send(native.native_id, text, routing_fd=routing_fd)
             except Error as exc:
                 receipt = exc.details.get("receipt") or {}
                 status = "unknown" if exc.details.get("unconfirmed", False) or receipt.get("unconfirmed") else "failed"
@@ -1314,10 +1333,19 @@ class Service:
                 refused = {"route": "adapter", "status": status, "code": exc.code, "message": exc.message}
             else:
                 return receipt["status"], {**receipt, "route": "adapter"}, None
-        status, receipt, failure = self._wake_hosts(found or [], native, text)
+        if notice and found and _edits_queue(adapter):
+            # A notice of ours may still wait in the harness queue: it says the same, so keep one.
+            merged = self._rewrite_notice(adapter, native, text, prune=True)
+            if merged:
+                return "queued", {"route": "adapter", "status": "queued", "queue_id": merged[0],
+                                  "clientUserMessageId": merged[1], "merged": True,
+                                  **({"refused": refused} if refused else {})}, None
+            self._remove_notices(adapter, native)
+        status, receipt, failure = self._wake_hosts(found or [], native, text,
+                                                    (lambda: self._notice_due(native)) if notice else None)
         if refused:
             receipt["refused"] = refused
-            if status == "stored":
+            if status == "stored" and not receipt.get("withdrawn"):
                 receipt["deferred"] = True
         return status, receipt, failure
 
@@ -1381,7 +1409,7 @@ class Service:
             if merged:
                 return "queued", {"route": "adapter", "status": "queued", "queue_id": merged[0],
                                   "clientUserMessageId": merged[1], "merged": True}, None
-        return self._hand_off(route, adapter, target, text, routing_fd)
+        return self._hand_off(route, adapter, target, text, routing_fd, notice=True)
 
     def _withdraw_notices(self, target):
         """Remove the notices of ours still waiting in target's queue once it has read all its mail: they would
@@ -1396,12 +1424,29 @@ class Service:
                     _, rows = self._pending_notice(target)
                 if any(row["kind"] != "note" for row in rows):
                     return
-                entries = self._notice_entries(adapter, target)
-                gone = [entry["queue_id"] for entry, _ in entries or []
-                        if adapter.queue_delete(target.native_id, entry["queue_id"])]
-                self._forget_queue(target, gone)
+                self._remove_notices(adapter, target)
         except Exception:  # noqa: BLE001 - withdrawing never fails the check around it.
             pass
+
+    def _remove_notices(self, adapter, target):
+        """Delete every notice of ours waiting in target's queue. Best effort."""
+        try:
+            entries = self._notice_entries(adapter, target)
+            gone = [entry["queue_id"] for entry, _ in entries or []
+                    if adapter.queue_delete(target.native_id, entry["queue_id"])]
+            self._forget_queue(target, gone)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _notice_due(self, target):
+        """Whether target still has unread mail a notice would announce. Fails open: when the registry cannot
+        be read the notice is delivered as it would have been."""
+        try:
+            with self.store.snapshot():
+                _, rows = self._pending_notice(target)
+            return any(row["kind"] != "note" for row in rows)
+        except Exception:  # noqa: BLE001
+            return True
 
     def _append_queued(self, adapter, target, caller, origin_host, payload, dispatch_id):
         """Add payload to the sender's own full-text message that still waits in target's queue. Returns
@@ -1440,12 +1485,19 @@ class Service:
         except Exception:  # noqa: BLE001 - editing the queue never fails the delivery around it.
             return None
 
-    def _wake_hosts(self, found, native, text):
+    def _wake_hosts(self, found, native, text, due=None):
+        """Type text through the first host that can. due says whether the notice is still due: it is asked
+        right before each host types, and a host that takes it asks again after its own wait."""
         busy, failures, skipped = [], [], []
         for host, where in found:
             name = f"host:{host.name}"
+            if due is not None and not due():
+                return "stored", {"route": None, "withdrawn": True}, None
             try:
-                result = host.wake(native, text, where) or {}
+                if due is not None and _accepts_due(host.wake):
+                    result = host.wake(native, text, where, due=due) or {}
+                else:
+                    result = host.wake(native, text, where) or {}
             except Exception as exc:
                 failures.append(({"route": name}, Error("wake_failed", f"{name} could not wake the session: {exc}")))
                 continue
@@ -1456,6 +1508,9 @@ class Service:
             if status in ("queued", "completed"):
                 self._record_location(native, host, where)
                 return status, receipt, None
+            if status == "withdrawn":
+                # The host saw the mail read while it waited, and typed nothing.
+                return "stored", {"route": None, "withdrawn": True}, None
             if status == "busy":
                 busy.append({"host": host.name, "reason": result.get("reason")})
                 continue
@@ -2262,14 +2317,15 @@ class Service:
                                   (self.config.host, target.harness, target.native_id)).fetchall()
                 payload = _notice(len(rows), self._senders(rows), _notice_number(rows))
             status, receipt, failure = self._hand_off(("host", found), adapter, target, payload, routing_fd,
-                                                      refused=refused)
+                                                      refused=refused, notice=True)
         refusal = (receipt.get("refused") or {}).get("message")
         with self.store.write() as db:
             db.execute(f"UPDATE dispatches SET delivery_status=?,queue_id=?,turn_id=?,client_user_message_id=?,"
                        f"error=?,updated_at=({NOW}) WHERE dispatch_id=?",
                        (status, receipt.get("queue_id"), receipt.get("turnId"), receipt.get("clientUserMessageId"),
                         failure.message if failure else refusal, dispatch_id))
-            if form == "wake" and status in ("queued", "completed"):
+            # A late notice is counted when its text is made, not when it is queued.
+            if form == "wake" and status in ("queued", "completed") and not receipt.get("late"):
                 db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
             saved = dict(db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone())
         if receipt.get("merged_into"):
@@ -2278,6 +2334,10 @@ class Service:
             saved["notice"] = {"route": receipt.get("route"), "text": payload, "coalesced": False}
             if receipt.get("merged"):
                 saved["notice"]["merged"] = True
+            if receipt.get("late"):
+                saved["notice"]["late"] = True
+            if receipt.get("withdrawn"):
+                saved["notice"]["withdrawn"] = True
             if receipt.get("deferred"):
                 saved["notice"].update(deferred=True, busy=receipt.get("busy"))
             if receipt.get("refused"):
@@ -2308,7 +2368,7 @@ class Service:
             if route[0] is None:
                 return {**result, "delivery_status": "stored"}
             status, receipt, failure = self._hand_off_notice(route, adapter, target, text, routing_fd)
-            if status in ("queued", "completed"):
+            if status in ("queued", "completed") and not receipt.get("late"):
                 with self.store.write() as db:
                     db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
         if status in ("queued", "completed") and not receipt.get("deferred"):
@@ -2319,6 +2379,8 @@ class Service:
                       client_user_message_id=receipt.get("clientUserMessageId"))
         if receipt.get("merged"):
             result["merged"] = True
+        if receipt.get("withdrawn"):
+            result["withdrawn"] = True
         if receipt.get("refused"):
             result["refused"] = receipt["refused"]
         if receipt.get("deferred"):
@@ -2861,7 +2923,7 @@ class Service:
                                 f"error=?,updated_at=({NOW}) WHERE dispatch_id=?",
                                 [(status, receipt.get("queue_id"), receipt.get("clientUserMessageId"),
                                   failure.message if failure else None, row["dispatch_id"]) for row in waiting])
-                            if status in ("queued", "completed"):
+                            if status in ("queued", "completed") and not receipt.get("late"):
                                 db.execute(_COUNT_NOTICE, (self.config.host, target.harness, target.native_id))
                 if status != "stored":
                     self._annotate(target)
@@ -2877,6 +2939,9 @@ class Service:
                     if notified:
                         result["dispatches"] = notified["dispatches"] + result["dispatches"]
                     notified = result
+                    if receipt.get("late"):
+                        # The adapter counts the notice when it makes its text and merges mail sent meanwhile.
+                        return notified
                     continue
             if time.monotonic() + interval > deadline:
                 return {"target": str(target), "status": "timed_out", "attempts": attempts}
@@ -2990,14 +3055,24 @@ class Service:
         mail like a notice a front-end delivered, so the next hook of the same session passes. One registry
         open, no adapter or host calls; the registry is never created or upgraded.
         """
-        target = identity.native(f"claude:{session_id}")
+        return cls._due_notice(config, identity.native(f"claude:{session_id}"), fresh=True)
+
+    @classmethod
+    def late_notice(cls, config, native_id):
+        """The notice due now for a session whose adapter holds a notice until its turn can start, or None
+        when its mail was read meanwhile. Unlike a hook, a notice that was asked for is due while any mail is
+        unread, so that a later notice (nudge) works. Counted when made, in the same way."""
+        return cls._due_notice(config, identity.native(native_id), fresh=False)
+
+    @classmethod
+    def _due_notice(cls, config, target, fresh):
         service = cls(config, self_ref=str(target))
         service.helper, service.remember = True, False
         try:
             key = (config.host, target.harness, target.native_id)
             with service.store.write() as db:
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid", key).fetchall()
-                waiting = [row for row in rows if row["kind"] != "note" and not row["wake_count"]]
+                waiting = [row for row in rows if row["kind"] != "note" and not (fresh and row["wake_count"])]
                 if not waiting:
                     return None
                 text = _notice(len(rows), service._senders(rows), _notice_number(rows))

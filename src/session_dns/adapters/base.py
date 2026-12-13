@@ -12,8 +12,16 @@ class HarnessAdapter:
     supports_mark_read = False
     # Whether turn_status can say how the turn that carries a delivered message ended.
     supports_turn_status = False
-    # Whether queued(), queue_update() and queue_delete() can read and edit entries session-dns queued.
+    # What an adapter can do about a notice that waits for a turn to start, so that a notice for mail already
+    # read never starts a turn and a session never has two pending. Three levels, from best to none:
+    #   supports_queue_edit: queued(), queue_update() and queue_delete() can read and edit entries
+    #     session-dns queued (the harness holds the queue). Notices are rewritten or removed in place.
+    #   supports_late_notice: send_notice() holds the notice itself until the turn can start and asks
+    #     session-dns for its text at that moment, so a notice whose mail was read meanwhile starts nothing.
+    #   neither: the notice is sent as it is. (Front-ends are a route, not an adapter: they are asked again
+    #     right before they type, whatever the adapter can do.)
     supports_queue_edit = False
+    supports_late_notice = False
 
     def mark_read(self, native_id: str, ours) -> dict:
         return {"status": "unsupported", "reason": f"{self.harness} keeps no unread marker session-dns can clear."}
@@ -26,6 +34,12 @@ class HarnessAdapter:
 
     def queue_delete(self, native_id: str, queue_id: str) -> bool:
         return False
+
+    def send_notice(self, native_id: str, *, text: Optional[str] = None, routing_fd: Optional[int] = None) -> dict:
+        """Start a late notice. text is the notice to send if session-dns cannot be asked at start time.
+        Returns {"status": "queued", ...}; when one is already pending for this session, its receipt with
+        "merged": True and nothing new started."""
+        raise Error("unsupported_send", f"{self.harness} does not support late notices.")
 
     def probe(self, native_id: str) -> dict:
         return {
