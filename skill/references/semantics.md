@@ -44,6 +44,7 @@
 - 结果为 `unknown` 的提示可能已送达，不会自动重发。
 - 有身份的会话发出的 `inline` 任务开头有一行 `[session-dns] task <ID> from <发件人>`，写明回复和汇报的命令。`spawn` 的首条任务也一样，可以 `reply`；头行之后是前言（房间、身份、范围、队友和签到约定），再是任务，`--no-preamble` 只去掉前言。记录的正文只有任务；首条任务改为存信时，正文带上前言。没有身份的调用者拉起的会话没有头行，前言里写明怎样 `report`。
 - `check` 写入 `read_at`，`--peek` 不写。它末尾说明信件来自本机注册库（和登记过的机器），`reply` 写回同一个注册库。
+- Claude Code 的 Stop hook 不拦下停止时，这个回合真的结束了：会话已读、还没关闭的任务和问题随之关闭，不再出现在 `tree` 的 `in_flight` 里，之后的回复照样有效。hook 拦下停止（还有没提示过的信件）时什么都不关，未读的信件也不关。
 
 ### 前端与唤醒
 
@@ -74,13 +75,13 @@
   - 回合没结束时那段文字只放在 `partial_answer`。Codex 的回合记录为失败或被打断、DSH 的回合以 `completed` 以外的方式结束（如 `aborted`）时，结果是 `failed` 加 `turn-<状态>`，已写出的文字不算回答。DSH 的这项检查由宿主里的 dsh-bridge 插件回答：会话没有加载在宿主里，或插件是旧版时查不到，按原来的方式只看记录。agy 和 Claude Code 报不出回合是否异常结束，只能看到“结束”。
   - agy 把收到的消息记在 `<USER_REQUEST>` 标签里，`ask` 按这个格式找问题；正文里引用的 `[session-dns]` 字样不算。
   - 会话空闲而记录里始终没有这条消息，结果是 `stalled` 加 `queued-not-started`：宿主接受了消息，但没有会话在消费它的队列。
-  - 消息以存信方式送达（过长，或对方不支持排队）时只认 `reply`；对方读到这条信之前结束的回合与它无关，结果是 `stalled` 加 `no-reply-yet`。
+  - 消息以存信方式送达（过长，或对方不支持排队）时只认 `reply`；对方读到这条信之前结束的回合与它无关，结果是 `stalled` 加 `no-reply-yet`。读到它的回合已经结束（Claude Code 的 Stop hook 关闭了它）而没有回复时，`ask --dispatch` 的结果是 `settled-no-reply`，之后的回复仍算 `answered`。
   - 宿主没有确认是否收下消息时结果是 `unknown` 加 `delivery-unconfirmed`，用同一个键再看；只有明确拒收才是 `failed`。
   - 别的进程（Desktop 或终端）持有 Codex 会话时，正在跑的回合在记录里显示为被打断且没有结束时间；一天之内的这种回合按进行中处理。
   - 启用 Desktop 队列时，没加载的 Codex 会话分两种：session-dns 自己建的会话由受管 daemon 重新加载并立刻开始回合，其余的只排进队列，等创建它的应用（Desktop）加载后消费。自己建的会话靠建会话时写入的 `threadSource: session-dns` 识别，早先建的按 originator（`waystone-codex-bridge` 或 `session-dns`）识别；daemon 给新会话记的 originator 是它启动后第一个连接的客户端名，所以不能只靠它。
   - `ask` 得出不会再变的结论后，这条消息不再出现在 `tree` 的 `in_flight` 里。
 - 监督进程（其他机器上的目标由跟进进程）最长观察 24 小时。结束后若目标没有能到达发件人的汇报或回复，发件人收到一封 `settled` 信件，写明状态、观察位置、消息是否仍未读和末条可见消息。
-- 无法观察时只发一封信，说明不会再有停下通知。每条消息最多一封 `settled`（幂等键 `settled-<dispatch>`），停在审批时一封提醒（`blocked-<dispatch>`）。
+- 无法观察时先等 15 分钟回复或汇报；期间 Stop hook 表明读到这封信的回合已结束时，立即发信说明对方读了信、回合结束而没有回复或汇报。都没有时只发一封信，说明不会再有停下通知。每条消息最多一封 `settled`（幂等键 `settled-<dispatch>`），停在审批时一封提醒（`blocked-<dispatch>`）。
 - 监督进程在 `send --notify`、`spawn`（调用者有身份时默认）和 `reply --notify` 时启动；结果为 `unknown` 时也启动，`failed` 不启动。`--wait` 看到真正的结束时不启动。
 
 ### Codex 未读标记

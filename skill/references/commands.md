@@ -59,9 +59,9 @@
 - `report --done|--failed '<摘要>' [--handoff '<交接>'] [--to <地址>]`：签到并通知交给自己工作的会话。找不到对象时报 `no_parent`，用 `inbox` 看谁来过信或加 `--to`。
 - `tree [<地址>|@<room>] [--live] [--watch [<秒>]]`：按上下级显示活跃成员、所在前端（`shown`）和未读数；`--watch` 每 3 秒重绘，Ctrl-C 结束。
   - JSON 顶层带 `schema_version`、`host`、`generated_at`。每个本机节点带 `id`、`host`、`parent`（上级在别的房间时也给出）、`in_flight` 和 `last_report`（最近一次 `report` 的 `id`、`kind`、`at`、是否带交接），不含任何正文。
-  - `in_flight`：最近 24 小时内送达、还没有回复、汇报、停止通知或 `ask` 结论的任务和问题，最多 5 条，新的在前；每条有 `dispatch_id`、`idempotency_key`、`kind`、`from`、`stage`（`queued`、`stored`、`read`）、`queue_id`、`turn_id`、`age_seconds`。会话空闲却还有条目，说明那条消息没有得到回答。
+  - `in_flight`：最近 24 小时内送达、还没有回复、汇报、停止通知或 `ask` 结论、承载或读到它的回合也没有结束的任务和问题，最多 5 条，新的在前；每条有 `dispatch_id`、`idempotency_key`、`kind`、`from`、`stage`（`queued`、`stored`、`read`）、`queue_id`、`turn_id`、`age_seconds`。会话空闲却还有条目，说明那条消息没有得到回答。
   - `--live` 另给 `state`、`source`（状态由谁报告）、`last_active`（会话记录里最后一条的时间）和 `blocked`。`blocked` 只在能证实时出现：`needs-input`（停在审批或提问上），或 `queued-not-started`（Codex：消息已被接受 1 分钟到 1 小时，会话不在运行，从发出到现在的回合都读过且没有一个带着它），附 `evidence` 和 `observed_at`。查不清时不报。
-- `hook claude-stop`：Claude Code 的 Stop hook。从 stdin 读 hook JSON，以其中的 `session_id` 为收件人；有还没提示过的信件时输出 `{"decision": "block", "reason": "<提示行>"}`，否则什么都不输出；从不让回合失败。安装（`settings.json` 的 `"hooks"` 下）：
+- `hook claude-stop`：Claude Code 的 Stop hook。从 stdin 读 hook JSON，以其中的 `session_id` 为收件人；有还没提示过的信件时输出 `{"decision": "block", "reason": "<提示行>"}`；否则什么都不输出，回合结束，已读而没回答的任务和问题不再算在途；从不让回合失败。安装（`settings.json` 的 `"hooks"` 下）：
 
   ```json
   "Stop": [{"hooks": [{"type": "command", "timeout": 10, "command": "command -v session-dns >/dev/null 2>&1 && session-dns hook claude-stop || true"}]}]

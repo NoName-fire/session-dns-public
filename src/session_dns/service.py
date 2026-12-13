@@ -101,6 +101,13 @@ def _unread_note(row):
     return f" No notice reached it; message {row['dispatch_id']} is unread."
 
 
+def _end_read_work(db, key):
+    """Close the tasks and questions the session key names has read from its mail: the turn that read them has
+    ended. A Claude Code session's Stop hook is the one sign of that. Unread mail stays open."""
+    db.execute(f"UPDATE dispatches SET closed_at=({NOW}) WHERE host=? AND target_harness=? AND target_native_id=? "
+               "AND form='wake' AND kind IN ('task','question') AND read_at IS NOT NULL AND closed_at IS NULL", key)
+
+
 def _backoff(elapsed, interval):
     """Seconds between pulls for a remote dispatch whose target cannot be observed, by its age."""
     return interval if elapsed < 300 else 60.0 if elapsed < 3600 else 300.0
@@ -1922,6 +1929,9 @@ class Service:
         ended = status == "completed" or (status != "inProgress" and (
             bool(found and exchange.get("followed"))
             or (result["turn_state"] in ("ended", "idle") and (found or not inline))))
+        if not inline and current["read_at"] and _col(current, "closed_at"):
+            # The turn that read it from the mail has ended: a Claude Code session's Stop hook says so.
+            ended = True
         if ended:
             result["turn_state"], result["error"] = "ended", None
         elif result["turn_state"] == "gone":
@@ -2920,11 +2930,13 @@ class Service:
                         result["read"] = read
                         self._log({"event": "read", "target": str(target), **read})
                     self._settle_turns(target, state)
+            closed = False
             if unobserved:
                 # Its end cannot be seen, but its answer can. A session that is reached only through its mail
                 # (Claude Code) often answers soon after it reads: a letter saying it cannot be observed would
-                # then follow the answer it already gave.
-                self._await_answer(dispatch_id, target, sender, min(timeout, _UNOBSERVED_GRACE), interval)
+                # then follow the answer it already gave. The end of the turn that read the mail is seen too.
+                closed = self._await_answer(dispatch_id, target, sender, min(timeout, _UNOBSERVED_GRACE),
+                                            interval) == "ended"
             # The last visible message comes from the session's history, whoever observed the end.
             with self.store.snapshot():
                 member = self._wait_targets([str(target)])[0]
@@ -2942,7 +2954,11 @@ class Service:
             if earlier:
                 # Another supervisor of this dispatch already told the sender.
                 return {**result, "status": result.get("status", "duplicate"), "settled": dict(earlier)}
-            if unobserved:
+            if closed:
+                body = (f"{label} read message {dispatch_id} and ended the turn that read it without a reply or "
+                        "report.")
+                result["status"] = "ended"
+            elif unobserved:
                 body = (f"{label} cannot be observed after message {dispatch_id}: {unobserved.message.rstrip('.')}. "
                         f"No stop notice will follow; check with session-dns status {label} --live or "
                         f"session-dns read {label}.")
@@ -3029,15 +3045,19 @@ class Service:
             self.sleep(min(interval, max(0.0, deadline - now)))
 
     def _await_answer(self, dispatch_id, target, sender, timeout, interval):
-        """Look for target's answer to dispatch_id (as _answer) until it comes or timeout seconds pass."""
+        """Look for target's answer to dispatch_id (as _answer) until it comes ("answered"), the turn that read it
+        from the mail ended without one ("ended"), or timeout seconds pass (None)."""
         deadline = self.clock() + timeout
         while True:
             with self._ledger() as db:
                 if self._answer(dispatch_id, target, sender, db) is not None:
-                    return True
+                    return "answered"
+                row = db.execute("SELECT * FROM dispatches WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+                if row["form"] == "wake" and row["read_at"] and _col(row, "closed_at"):
+                    return "ended"
             now = self.clock()
             if now >= deadline:
-                return False
+                return None
             self.sleep(min(interval, deadline - now))
 
     def _answer(self, dispatch_id, target, sender, db=None):
@@ -3260,10 +3280,11 @@ class Service:
         """The notice for a Claude Code session's hook, or None.
 
         Mail still waiting for its first notice (as for the deferred waker) gets one, counted on all unread
-        mail like a notice a front-end delivered, so the next hook of the same session passes. One registry
-        open, no adapter or host calls; the registry is never created or upgraded.
+        mail like a notice a front-end delivered, so the next hook of the same session passes. Without one the
+        turn ends here, and with it the work of the mail it read: see _end_read_work. One registry open, no
+        adapter or host calls; the registry is never created or upgraded.
         """
-        return cls._due_notice(config, identity.native(f"claude:{session_id}"), fresh=True)
+        return cls._due_notice(config, identity.native(f"claude:{session_id}"), fresh=True, turn_end=True)
 
     @classmethod
     def late_notice(cls, config, native_id):
@@ -3273,7 +3294,7 @@ class Service:
         return cls._due_notice(config, identity.native(native_id), fresh=False)
 
     @classmethod
-    def _due_notice(cls, config, target, fresh):
+    def _due_notice(cls, config, target, fresh, turn_end=False):
         service = cls(config, self_ref=str(target))
         service.helper, service.remember = True, False
         try:
@@ -3282,6 +3303,8 @@ class Service:
                 rows = db.execute(f"SELECT * FROM dispatches WHERE {_UNREAD} ORDER BY rowid", key).fetchall()
                 waiting = [row for row in rows if row["kind"] != "note" and not (fresh and row["wake_count"])]
                 if not waiting:
+                    if turn_end:
+                        _end_read_work(db, key)
                     return None
                 text = _notice(len(rows), service._senders(rows), _notice_number(rows))
                 db.executemany(f"UPDATE dispatches SET delivery_status='queued',updated_at=({NOW}) "

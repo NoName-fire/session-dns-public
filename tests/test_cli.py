@@ -403,6 +403,11 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(self.hook("claude-stop", {"session_id": "1c1d2e3f-4a5b-4c6d-8e7f-901234567890"},
                                     "--self", f"claude:{session}"))
         self.assertEqual(self.hook("claude-stop", stop, "--bogus-flag")["decision"], "block")
+        # A Stop that passes ends the turn, and the work of the mail it read: silently.
+        self.assertEqual(len(self.result("tree", "claude")["roots"][0]["in_flight"]), 5)
+        self.assertEqual(len(self.result("check", "--self", f"claude:{session}")["messages"]), 6)
+        self.assertEqual(self.hook("claude-stop", stop), None)
+        self.assertEqual(self.result("tree", "claude")["roots"][0]["in_flight"], [])
 
     def test_claude_code_hooks_never_create_or_upgrade_a_registry(self):
         payload = {"session_id": "0c1d2e3f-4a5b-4c6d-8e7f-901234567890"}

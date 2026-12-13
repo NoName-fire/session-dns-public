@@ -1678,6 +1678,59 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(clock[0], 900)
         self.assertTrue(result["settled"]["body"].startswith(f"a/claude cannot be observed after message {second}"))
 
+    def test_a_claude_code_turn_end_ends_the_work_of_the_mail_it_read(self):
+        claude = self.open(CLAUDE)
+        session = CLAUDE.split(":", 1)[1]
+        stop = lambda: Service.hook_notice(self.config, session)
+        flight = lambda: [(item["dispatch_id"], item["stage"])
+                          for item in self.lead.tree("claude")["roots"][0]["in_flight"]]
+        task = self.lead.send("claude", "review it", form="wake")["dispatch_id"]
+        question = self.lead.send("claude", "which branch?", kind="question")["dispatch_id"]
+        # The hook tells the session about its mail: the turn goes on, and nothing ends.
+        self.assertIsNotNone(stop())
+        self.assertEqual(len(claude.check()["messages"]), 2)
+        later = self.lead.send("claude", "and the tests?", kind="question")["dispatch_id"]
+        self.assertEqual(flight(), [(later, "stored"), (question, "read"), (task, "read")])
+        # New mail keeps the turn going at its end: still nothing ends.
+        self.assertIsNotNone(stop())
+        self.assertEqual(flight(), [(later, "queued"), (question, "read"), (task, "read")])
+        # The turn that read the first two ends unanswered: they stop being in flight, the unread one stays.
+        self.assertIsNone(stop())
+        self.assertEqual(flight(), [(later, "queued")])
+        self.assertIsNone(stop())
+        self.assertEqual(flight(), [(later, "queued")])
+        # A later look at the read question says its turn ended without a reply; an answer still counts.
+        settled = self.lead.ask(dispatch=question)
+        self.assertEqual((settled["status"], settled["reason_code"], settled["turn_state"]),
+                         ("settled-no-reply", "no-reply", "ended"))
+        claude.reply(question, "main")
+        self.assertEqual(self.lead.ask(dispatch=question)["status"], "answered")
+        # The unread question is still waiting on its answer.
+        self.assertEqual(self.lead.ask(dispatch=later)["retryable"], True)
+        # Mail nobody read is never closed by a hook, whichever session's it is.
+        Service.hook_notice(self.config, "12345678-1234-1234-1234-123456789abc")
+        claude.check()
+        self.assertEqual(flight(), [(later, "read")])
+
+    def test_a_supervisor_hears_of_the_end_of_the_turn_that_read_its_mail(self):
+        self.idle_view(self.lead)
+        claude = self.open(CLAUDE)
+        dispatch = self.lead.send("claude", "review it", form="wake")["dispatch_id"]
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if clock[0] == 30:
+                claude.check()
+            if clock[0] == 60:
+                Service.hook_notice(self.config, CLAUDE.split(":", 1)[1])
+        self.lead.clock, self.lead.sleep = (lambda: clock[0]), sleep
+        result = self.lead.supervise(dispatch, interval=5)
+        # Not 15 minutes later, and not "cannot be observed": what happened to the message.
+        self.assertEqual((result["status"], clock[0]), ("ended", 60))
+        self.assertEqual(result["settled"]["body"], f"a/claude read message {dispatch} and ended the turn that "
+                                                    "read it without a reply or report.")
+
 
 class FakeQueue:
     """A harness queue session-dns may edit: entries wait until start() takes the first one into a turn."""

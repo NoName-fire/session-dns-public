@@ -82,7 +82,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 带调用者身份运行的命令会尽力记录前端注入的位置变量：Herdr 的 `HERDR_PANE_ID`、`HERDR_WORKSPACE_ID`、`HERDR_TAB_ID` 和 `HERDR_SESSION`，Orca 的 `ORCA_TERMINAL_HANDLE`、`ORCA_PANE_KEY` 和 `ORCA_WORKTREE_ID`。只读命令和显式 `--self` 不记录。Herdr 记录的窗格只作线索，仍须与实时快照中的 agent 吻合。
 
-不在 Herdr / Orca 中的 Claude Code 会话可以用 Claude Code 的 Stop hook 收到提示：在 `settings.json` 的 `"hooks"` 下加 `"Stop": [{"hooks": [{"type": "command", "timeout": 10, "command": "command -v session-dns >/dev/null 2>&1 && session-dns hook claude-stop || true"}]}]`（没有安装 session-dns 的机器上也不出错）。回合结束时有新信件就拦下这次停止，把提示行交给会话，同一批信件只提示一次。没有提交提示时的 hook：那时的提示可能被本回合忽略，而每个回合都以 Stop 结束。发给这类会话的信件回执写 `stored; the recipient reads it at its next turn end or check`。
+不在 Herdr / Orca 中的 Claude Code 会话可以用 Claude Code 的 Stop hook 收到提示：在 `settings.json` 的 `"hooks"` 下加 `"Stop": [{"hooks": [{"type": "command", "timeout": 10, "command": "command -v session-dns >/dev/null 2>&1 && session-dns hook claude-stop || true"}]}]`（没有安装 session-dns 的机器上也不出错）。回合结束时有新信件就拦下这次停止，把提示行交给会话，同一批信件只提示一次。hook 放行时回合真正结束，会话已读而没有回答的任务和问题随之不再算在途。没有提交提示时的 hook：那时的提示可能被本回合忽略，而每个回合都以 Stop 结束。发给这类会话的信件回执写 `stored; the recipient reads it at its next turn end or check`。
 
 某个宿主送达失败时，下一个能定位目标的宿主接着尝试；都没送达时信件留待 `check`。harness 的队列拒绝提示时（例如终端界面占着 Codex 线程），同样改由前端宿主键入，都不显示时由后台唤醒进程稍后再试；被拒绝的全文改存为信件，回复和汇报不会因此丢失。同一批未读信件再次提示（`nudge`、`--rewake`、后台唤醒）时，提示行末尾带序号 `(notice #N)`，因为 Claude Code 会丢弃短时间内重复的相同消息。
 
