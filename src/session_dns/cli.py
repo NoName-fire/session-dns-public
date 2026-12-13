@@ -16,7 +16,7 @@ from .models import Error
 _READONLY_OPERATIONS = frozenset({
     "group_list", "group_show", "resolve", "check_scope",
     "read", "search", "dispatches", "suggest", "wait", "inbox", "tree", "version", "machine_list", "on",
-    "mark_read",
+    "mark_read", "open_session",
 })
 _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
@@ -25,7 +25,7 @@ _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 EVERYDAY = ("send", "ask", "check", "reply", "spawn", "report", "wait", "read", "whoami")
 _TOPICS = (
     ("rooms and members", ("group", "join", "parent", "leave", "suggest", "checkin")),
-    ("status and reading", ("status", "resolve", "search", "tree", "inbox", "dispatches")),
+    ("status and reading", ("status", "resolve", "search", "tree", "open", "inbox", "dispatches")),
     ("scope", ("check-scope",)),
     ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook")),
     ("other machines", ("machine", "sync", "on", "outbox", "version")),
@@ -351,6 +351,10 @@ def _build_parser():
                       help="also list each member's subagents from its harness's records (read-only)")
     tree.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS",
                       help="redraw every SECONDS (default: 3) until interrupted")
+
+    opener = command(commands, "open", "Bring a session in front of you in its app or terminal", "open_session")
+    opener.add_argument("ref", metavar="REF", help="member reference or harness:id")
+    opener.add_argument("--print", dest="print_only", action="store_true", help="only say what would be done")
 
     wait = command(commands, "wait", "Wait until one or more sessions finish running", "wait")
     wait.add_argument("refs", nargs="+", metavar="REF|@GROUP", help="session or @group references to wait on")
@@ -965,6 +969,18 @@ def _subagent_lines(node, depth):
     return lines
 
 
+def _open_result(result):
+    plan = result["open"]
+    project = result.get("project") or {}
+    where = " | ".join(part for part in (project.get("cwd"), project.get("branch")) if part)
+    lines = [f"{result['ref']} | {result['native']}" + (f" | {where}" if where else "")]
+    if plan["kind"] == "none" or not result.get("argv"):
+        lines.append(f"{plan['kind']}: {plan.get('reason') or 'nothing to open'}")
+    else:
+        lines.append(f"{'opened' if result['performed'] else 'would run'}: {' '.join(result['argv'])}")
+    return "\n".join(lines)
+
+
 def _watch_tree(config, self_ref, arguments, interval, json_output):
     """Redraw the tree until interrupted. Each frame reads a fresh snapshot of the registry."""
     from .service import Service
@@ -1145,6 +1161,7 @@ _FORMATTERS = {
     "reply": _receipt,
     "report": _report_result,
     "tree": _tree_result,
+    "open_session": _open_result,
     "wait": _wait_result,
     "mark_read": _mark_read_result,
     "dispatches": _dispatches,

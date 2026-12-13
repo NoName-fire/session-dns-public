@@ -107,6 +107,8 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 
 限制：对方不能主动推送，信件只在发起方 `sync` 或跟进进程拉取时到达。需要交互登录的跳板机，要先有一条已打开的复用连接（`ControlMaster`）。
 
+`tree --live` 的每个本机节点还带 `project`（文件夹、git 分支、仓库名）和 `open`（怎样回到这个会话：Claude 桌面 App 或 Codex Desktop 的链接、Herdr 窗格，或说明为什么不能）。`session-dns open REF` 照此把会话带到眼前，`--print` 只说要做什么。Claude 桌面 App 的会话由 App 自己的会话记录（`cliSessionId`）对应到 `claude://claude.ai/epitaxy/local_<ID>`，只读不写；Codex 线程只有由 App Server 客户端开出（rollout 的 `source` 为 `vscode`）时才给 `codex://threads/<ID>`。
+
 ## 命令速查
 
 | 操作 | 用法 |
@@ -119,7 +121,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
 | 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
 | 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
-| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
+| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`open REF [--print]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 已读 | `mark-read REF [REF ...]`、`mark-read @GROUP`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读 |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |

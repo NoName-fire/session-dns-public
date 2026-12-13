@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import hosts, identity, reading, remote, scope
+from . import hosts, identity, opening, reading, remote, scope
 from .adapters import SessionView, adapters_for
 from .adapters.base import HarnessAdapter
 from .config import Config, discovery_timeout
@@ -891,7 +891,8 @@ class Service:
             page = self.view.read(_target(member), last=1)
             messages = page["messages"]
             return {"last_active": page["last_time"],
-                    "snippet": _clean_snippet(messages[0]["text"]) if messages else None}
+                    "snippet": _clean_snippet(messages[0]["text"]) if messages else None,
+                    "cwd": page.get("cwd"), "path": page.get("path")}
         db = self.store.db
         cached = db.execute("SELECT * FROM metadata_cache WHERE member_id=?", (member["id"],)).fetchone()
         if cached:
@@ -908,6 +909,8 @@ class Service:
         path = info.get("path")
         stamp = _activity(info.get("last_time")) or _activity(info.get("view_last_time"))
         data = {"last_active": stamp.isoformat() if stamp else None, "fetched_at": time.time()}
+        # Where the session works and its record, for tree --live's project and open (see opening).
+        data.update(cwd=info.get("cwd"), path=path)
         if not path:
             return data
         try:
@@ -2708,9 +2711,10 @@ class Service:
                 # What reported the state; a harness that could not say leaves it to the transcript's time.
                 nodes[m["id"]]["source"] = probe.get("source") or m["harness"]
                 try:
-                    nodes[m["id"]]["last_active"] = self._metadata(m, reader).get("last_active")
+                    meta = self._metadata(m, reader)
                 except (Error, OSError, sqlite3.Error):
-                    nodes[m["id"]]["last_active"] = None
+                    meta = {}
+                nodes[m["id"]]["last_active"] = meta.get("last_active")
                 turns = {}
                 ended = self._ended_turns(m, probe.get("state") in ("live:idle", "live:loaded"),
                                           nodes[m["id"]]["in_flight"], turns)
@@ -2720,7 +2724,7 @@ class Service:
                     self._close(Native(m["harness"], m["native_id"]), ended)
                 nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"], turns)
                 native = Native(m["harness"], m["native_id"])
-                found = []
+                found, located = [], []
                 for host in self._hosts_for(native):
                     try:
                         where = host.locate(native, recorded=self._recorded(native, host.name))
@@ -2728,11 +2732,30 @@ class Service:
                         where = None
                     if where:
                         found.append(_shown(host.name, where))
+                        located.append((host.name, where))
                 if found:
                     nodes[m["id"]]["shown"] = ", ".join(found)
+                nodes[m["id"]]["project"], nodes[m["id"]]["open"] = self._opened(m, meta, located)
         if subagents:
             _attach_subagents(roots, members, nodes)
         return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots}
+
+    def opening(self):
+        """This run's project and open lookups (opening.Opening), made on first use."""
+        if getattr(self, "_opening", None) is None:
+            self._opening = opening.Opening()
+        return self._opening
+
+    def _opened(self, member, meta, located):
+        """(project, open) of a local member for tree --live. Never raises."""
+        try:
+            return opening.describe(self, member, meta, located, self.opening())
+        except Exception as exc:  # noqa: BLE001 - extra fields never fail the tree.
+            return None, {"kind": "none", "app": None, "url": None, "reason": f"Could not tell: {exc}"}
+
+    def open_session(self, ref, print_only=False):
+        """Bring the session at ref in front of the person (see opening.open_member)."""
+        return opening.open_member(self, ref, print_only)
 
     def _work(self, member):
         """What a member still owes and last reported: `in_flight` holds the tasks and questions of the last day

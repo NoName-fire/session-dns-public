@@ -123,6 +123,12 @@ class HerdrHost(Host):
             return {**result, "status": "unknown", "code": code, "reason": f"herdr reported {code}."}
         return {**result, "status": "failed", "code": code, "reason": f"herdr agent prompt failed ({code or status})."}
 
+    def focus(self, argv):
+        """Run `herdr [--session S] agent focus PANE` (argv after the executable): (status, error text)."""
+        session = argv[1] if argv[:1] == ["--session"] else None
+        status, output, errors = self._herdr(*(argv[2:] if session else argv), session=session)
+        return status, error_code(errors, output) or ""
+
     def annotate(self, native, tokens, recorded=None):
         try:
             where = self.locate(native, recorded)
