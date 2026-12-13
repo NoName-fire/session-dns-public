@@ -1,10 +1,14 @@
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import shlex
+import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -13,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from session_dns.adapters import SessionView, adapters_for, claude
+from session_dns.config import Config
 from session_dns.models import Error
 
 
@@ -338,15 +343,312 @@ class ClaudeHistoryTests(unittest.TestCase):
             self.error("invalid_argument", view.read, "codex:other", offset=10)
             runner.assert_not_called()
 
-    def test_adapter_offers_history_only(self):
+    def test_sessions_session_dns_did_not_create_offer_history_only(self):
         adapter = adapters_for(type("Config", (), {
             "db": str(self.root / "registry.sqlite3"), "codex_bridge": None, "socket_path": None,
             "agy_address": None, "agy_token": None,
         }))["claude"]
-        self.assertFalse(adapter.supports_send or adapter.supports_spawn or adapter.supports_probe)
+        self.assertFalse(adapter.supports_send or adapter.supports_probe or adapter.supports_late_notice)
+        for capability in ("send", "late_notice", "probe"):
+            self.assertFalse(adapter.session_supports(self.session, capability))
         self.assertEqual(adapter.probe(self.session)["state"], "unknown")
         self.error("unsupported_send", adapter.send, self.session, "prompt")
-        self.error("unsupported_spawn", adapter.spawn, "/repo")
+        self.error("unsupported_send", adapter.send_notice, self.session, text="notice")
+        # Spawn is offered; without a claude executable it cannot run.
+        self.assertTrue(adapter.supports_spawn)
+        self.error("bridge_unavailable", adapter.spawn, "/repo")
+
+
+FAKE_CLAUDE = """\
+import json, os, sys, time, uuid
+from pathlib import Path
+
+root = Path(os.environ["FAKE_CLAUDE_ROOT"])
+args = sys.argv[1:]
+prompt = args[args.index("--") + 1]
+options = args[:args.index("--")]
+session = options[options.index("--session-id") + 1] if "--session-id" in options else None
+resumed = options[options.index("--resume") + 1] if "--resume" in options else None
+started = time.time()
+projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "-fake"
+known = resumed and (projects / (resumed + ".jsonl")).exists()
+if session and not os.environ.get("FAKE_CLAUDE_FAIL_EARLY"):
+    projects.mkdir(parents=True, exist_ok=True)
+    (projects / (session + ".jsonl")).touch()
+time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP") or 0))
+with (root / "calls.jsonl").open("a") as calls:
+    print(json.dumps({"argv": args, "cwd": os.getcwd(), "prompt": prompt, "start": started, "end": time.time(),
+                      "env": sorted(key for key in os.environ if key.startswith(("CLAUDE", "CODEX", "ANTHROPIC")))}),
+          file=calls)
+failed = os.environ.get("FAKE_CLAUDE_FAIL") or os.environ.get("FAKE_CLAUDE_FAIL_EARLY") or (resumed and not known)
+print(json.dumps({"type": "result", "is_error": bool(failed), "session_id": session or resumed or str(uuid.uuid4()),
+                  "result": "fake claude failure" if failed else "reply to " + prompt}))
+sys.exit(1 if failed else 0)
+"""
+
+
+class ClaudeTurnCase(unittest.TestCase):
+    def setUp(self):
+        parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
+        parent.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix="claude-", dir=parent)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.fake = self.root / "fake-claude"
+        self.fake.mkdir()
+        self.cwd = self.root / "project"
+        self.cwd.mkdir()
+        self.home = self.root / "claude-home"
+        self.home.mkdir()
+        self.state = self.root / "state" / "claude"
+        self.registry = self.root / "state" / "registry.sqlite3"
+        self.executable = self.root / "bin" / "claude"
+        self.executable.parent.mkdir()
+        self.executable.write_text(f"#!{sys.executable}\n{FAKE_CLAUDE}", encoding="utf-8")
+        self.executable.chmod(0o700)
+        env = patch.dict(os.environ, {"HOME": str(self.root / "user"), "FAKE_CLAUDE_ROOT": str(self.fake),
+                                      "CLAUDE_CONFIG_DIR": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("FAKE_CLAUDE_FAIL", "FAKE_CLAUDE_FAIL_EARLY", "FAKE_CLAUDE_SLEEP", "SESSION_DNS_CLAUDE",
+                     "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "DSH_SESSION_ID",
+                     "ANTIGRAVITY_CONVERSATION_ID"):
+            os.environ.pop(name, None)
+
+    def calls(self):
+        path = self.fake / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def until(self, check, what, timeout=60):
+        deadline = time.monotonic() + timeout
+        while not check():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def error(self, code, method, *args, **kwargs):
+        with self.assertRaises(Error) as ctx:
+            method(*args, **kwargs)
+        self.assertEqual(ctx.exception.code, code)
+        return ctx.exception
+
+
+class ClaudeTurnTests(ClaudeTurnCase):
+    def setUp(self):
+        super().setUp()
+        self.adapter = adapters_for(Config(str(self.registry), "test", "/missing/view", "/missing/bridge",
+                                           "/missing/sock", claude=str(self.executable)))["claude"]
+
+    def settle(self, session):
+        self.until(lambda: self.adapter.probe(session)["state"] != "live:running", "the fake turn did not finish")
+
+    def spawn(self, **options):
+        return self.adapter.spawn(str(self.cwd), **options)
+
+    def open_elsewhere(self, session, pid):
+        """Write the process file a Claude Code process keeps while it has session open."""
+        processes = self.home / claude.PROCESSES
+        processes.mkdir(exist_ok=True)
+        (processes / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": session}), encoding="utf-8")
+
+    def test_spawn_chooses_the_session_id_and_records_options(self):
+        receipt = self.spawn(model="haiku", effort="low", name="room/worker")
+        session = receipt["threadId"]
+        self.assertEqual(receipt, {"status": "created", "threadId": session, "model": "haiku"})
+        call, = self.calls()
+        self.assertEqual(call["cwd"], str(self.cwd))
+        argv = call["argv"]
+        self.assertEqual(argv[:4], ["-p", "--session-id", session, "--model"])
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
+        self.assertEqual(argv[argv.index("-n") + 1], "room/worker")
+        self.assertEqual(argv[-4:-1], ["--output-format", "json", "--"])
+        self.assertIn('"room/worker"', call["prompt"])
+        self.assertIn("READY", call["prompt"])
+        # Nothing that changes permissions, hooks or settings.
+        for option in ("--permission-mode", "--dangerously-skip-permissions", "--settings", "--bare",
+                       "--setting-sources"):
+            self.assertNotIn(option, argv)
+        record = self.state / f"{session}.json"
+        self.assertEqual(json.loads(record.read_text()), {"cwd": str(self.cwd), "model": "haiku", "effort": "low"})
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        probe = self.adapter.probe(session)
+        self.assertEqual((probe["state"], probe["source"]), ("live:idle", claude.CLI_SOURCE))
+        for capability in ("send", "late_notice", "probe"):
+            self.assertTrue(self.adapter.session_supports(session.upper(), capability))
+        self.assertNotIn("--model", self.calls()[-1]["argv"][:3])
+        self.spawn()
+        self.assertNotIn("-n", self.calls()[-1]["argv"])
+
+    def test_turns_queue_in_order_with_the_recorded_options(self):
+        session = self.spawn(model="haiku")["threadId"]
+        os.environ["FAKE_CLAUDE_SLEEP"] = "1"
+        started = time.monotonic()
+        first = self.adapter.send(session, "-p --model opus: first")
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual((first["status"], first["threadId"]), ("queued", session))
+        self.assertEqual(self.adapter.probe(session)["state"], "live:running")
+        self.assertEqual(self.adapter.send(session, "second")["status"], "queued")
+        self.until(lambda: len(self.calls()) == 3, "both turns were not run")
+        self.settle(session)
+        one, two = self.calls()[1:]
+        self.assertEqual([one["prompt"], two["prompt"]], ["-p --model opus: first", "second"])
+        self.assertGreaterEqual(two["start"], one["end"])
+        self.assertEqual(one["argv"], ["-p", "--resume", session, "--model", "haiku", "--output-format", "json", "--",
+                                       "-p --model opus: first"])
+        self.assertEqual(one["cwd"], str(self.cwd))
+        log = self.state / f"{session}.log"
+        self.assertIn('"reply to second"', log.read_text())
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+    def test_turns_do_not_inherit_the_callers_session(self):
+        caller = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": str(uuid4()), "CLAUDE_CODE_ENTRYPOINT": "cli",
+                  "CLAUDE_CODE_MESSAGING_TOKEN": "fixture-token", "CLAUDE_AGENT_SDK_VERSION": "0",
+                  "CLAUDE_EFFORT": "max", "CLAUDE_PID": "1", "CODEX_THREAD_ID": "fixture-thread",
+                  "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "CLAUDE_CONFIG_DIR": str(self.home)}
+        with patch.dict(os.environ, caller):
+            session = self.spawn()["threadId"]
+            self.adapter.send(session, "hello")
+            self.until(lambda: len(self.calls()) == 2, "the turn did not run")
+        for call in self.calls():
+            self.assertLessEqual({"ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"}, set(call["env"]))
+            self.assertFalse(set(caller) - {"ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"} & set(call["env"]))
+            self.assertFalse([key for key in call["env"] if key.startswith(("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_"))])
+
+    def test_a_session_open_in_another_process_takes_no_turn(self):
+        session = self.spawn()["threadId"]
+        self.open_elsewhere(session, os.getpid())
+        self.assertFalse(self.adapter.session_supports(session, "send"))
+        self.assertFalse(self.adapter.session_supports(session, "late_notice"))
+        self.assertTrue(self.adapter.session_supports(session, "probe"))
+        self.assertIn("another Claude Code process", self.adapter.probe(session)["reason"])
+        self.error("target_busy", self.adapter.send, session, "hello")
+        self.error("target_busy", self.adapter.send_notice, session, text="notice")
+        self.assertFalse((self.state / f"{session}.notice").exists())
+        # A session-dns turn of our own still running makes later sends queue.
+        ours = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(ours, fcntl.LOCK_EX)
+        self.assertTrue(self.adapter.session_supports(session, "send"))
+        self.assertEqual(self.adapter.send(session, "queued behind ours")["status"], "queued")
+        os.close(ours)
+        self.until(lambda: len(self.calls()) == 2, "the queued turn did not run")
+        self.settle(session)
+        # A process file whose process is gone does not count.
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        (self.home / claude.PROCESSES / f"{os.getpid()}.json").unlink()
+        self.open_elsewhere(session, dead.pid)
+        self.assertTrue(self.adapter.session_supports(session, "send"))
+
+    def test_spawn_failures_keep_a_session_that_was_written(self):
+        os.environ["FAKE_CLAUDE_FAIL_EARLY"] = "1"
+        failure = self.error("bridge_failed", self.spawn)
+        self.assertEqual((failure.message, failure.details), ("fake claude failure", {}))
+        self.assertFalse(self.state.exists() and any(self.state.iterdir()))
+        del os.environ["FAKE_CLAUDE_FAIL_EARLY"]
+        os.environ["FAKE_CLAUDE_FAIL"] = "1"
+        failure = self.error("bridge_failed", self.spawn)
+        session = failure.details["receipt"]["threadId"]
+        self.assertTrue((self.state / f"{session}.json").is_file())
+        del os.environ["FAKE_CLAUDE_FAIL"]
+        os.environ["FAKE_CLAUDE_SLEEP"] = "5"
+        with patch.object(claude, "SPAWN_TIMEOUT", 0.5):
+            failure = self.error("bridge_timeout", self.spawn)
+        self.assertTrue(failure.details["unconfirmed"])
+        self.assertTrue((self.state / f"{failure.details['receipt']['threadId']}.json").is_file())
+        self.adapter.executable = None
+        self.assertEqual(self.error("bridge_unavailable", self.spawn).message, "claude executable is unavailable.")
+        self.assertFalse(self.adapter.session_supports(session, "send"))
+
+    def test_a_late_notice_runs_only_when_one_is_due(self):
+        session = self.spawn()["threadId"]
+        marker = self.state / f"{session}.notice"
+        script = self.root / "callback.py"
+        script.write_text("import os, sys\nprint(open(os.environ['FAKE_CLAUDE_ROOT'] + '/answer').read())\n")
+        self.adapter.notice_command = [sys.executable, str(script)]
+        for answer, prompts in (('{"notice": null}', []), ('{"notice": "fresh text"}', ["fresh text"])):
+            with self.subTest(answer=answer):
+                (self.fake / "answer").write_text(answer)
+                before = len(self.calls())
+                turn = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(turn, fcntl.LOCK_EX)
+                receipt = self.adapter.send_notice(session, text="given text")
+                self.assertEqual(receipt, {"status": "queued", "threadId": session, "late": True})
+                self.assertEqual(self.adapter.send_notice(session, text="again")["merged"], True)
+                os.close(turn)
+                self.until(lambda: not marker.exists() and self.adapter.probe(session)["state"] == "live:idle",
+                           "the notice runner did not finish")
+                self.assertEqual([call["prompt"] for call in self.calls()[before:]], prompts)
+        self.assertEqual(json.loads(self.adapter._callback(session))["argv"][-1], str(Path(script)))
+
+    def test_executable_comes_from_the_environment_or_path(self):
+        with patch.dict(os.environ, {"SESSION_DNS_CLAUDE": "/chosen/claude", "PATH": str(self.executable.parent)}):
+            self.assertEqual(Config.from_env().claude, "/chosen/claude")
+            del os.environ["SESSION_DNS_CLAUDE"]
+            self.assertEqual(Config.from_env().claude, str(self.executable))
+            os.environ["PATH"] = str(self.root / "empty")
+            self.assertIsNone(Config.from_env().claude)
+
+
+class ClaudeCliTests(ClaudeTurnCase):
+    def cli(self, *args, expected=0, caller=None):
+        env = {**os.environ, "SESSION_DNS_DB": str(self.registry), "SESSION_DNS_HOST": "fixture-host",
+               "SESSION_DNS_CLAUDE": str(self.executable), "SESSION_DNS_SESSION_VIEW": str(self.root / "missing-view"),
+               "SESSION_DNS_HOSTS": "", "GIT_CEILING_DIRECTORIES": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
+        for name in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"):
+            env.pop(name, None)
+        if caller:
+            env["CLAUDE_CODE_SESSION_ID"] = caller
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "bin/session-dns"), "--json", *map(str, args)],
+            cwd=self.cwd, env=env, encoding="utf-8", capture_output=True, timeout=60, check=False,
+        )
+        self.assertEqual(result.returncode, expected, (args, result.stdout, result.stderr))
+        return json.loads(result.stdout)
+
+    def test_spawn_send_wait_and_late_notice_through_the_room(self):
+        self.cli("group", "create", "room", "--scope", self.cwd)
+        os.environ["FAKE_CLAUDE_SLEEP"] = "0.5"
+        spawned = self.cli("spawn", "room/worker", "--harness", "claude", "--model", "haiku", "--name", "Worker",
+                           "--prompt", "Check the fixture", "--wait", "--interval", "0.2")
+        member = spawned["member"]
+        session = member["native_id"]
+        self.assertEqual((member["harness"], member["model"]), ("claude", "haiku"))
+        self.assertEqual(spawned["dispatch"]["delivery_status"], "queued")
+        self.assertEqual((spawned["wait"]["timed_out"], spawned["wait"]["settled"]), (False, ["room/worker"]))
+        created, first = self.calls()
+        self.assertIn('"Worker"', created["prompt"])
+        self.assertIn("Room room/worker. Identity claude:" + session, first["prompt"])
+        self.assertIn("session-dns report --done", first["prompt"])
+
+        sent = self.cli("send", "room/worker", "--task", "Summarize", "--wait", "--interval", "0.2")
+        self.assertEqual((sent["delivery_status"], sent["form"]), ("queued", "inline"))
+        self.assertEqual(self.calls()[-1]["prompt"], "Summarize")
+        card = self.cli("status", "room/worker", "--live")["members"][0]
+        self.assertEqual((card["state"], card["source"]), ("live:idle", claude.CLI_SOURCE))
+        self.assertEqual(self.cli("tree", "@room", "--live")["roots"][0]["state"], "live:idle")
+
+        # Mail sent while a turn runs waits as a late notice. Read before the turn ends, it starts no turn.
+        turns = len(self.calls())
+        held = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        long = self.cli("send", "room/worker", "--task", "x" * 4500)
+        self.assertEqual((long["form"], long["delivery_status"]), ("wake", "queued"))
+        self.assertTrue((self.state / f"{session}.notice").exists())
+        self.assertEqual(len(self.cli("check", "--self", f"claude:{session}")["messages"]), 1)
+        os.close(held)
+        self.until(lambda: not (self.state / f"{session}.notice").exists(), "the notice runner did not finish")
+        self.until(lambda: "No notice was due" in (self.state / f"{session}.log").read_text(), "no log line")
+        self.assertEqual(len(self.calls()), turns)
+
+    def test_a_session_session_dns_did_not_create_keeps_stored_mail(self):
+        self.cli("group", "create", "room", "--scope", self.cwd)
+        other = str(uuid4())
+        self.cli("join", "room/other", f"claude:{other}")
+        refused = self.cli("send", "room/other", "--task", "Do it", expected=1)["error"]
+        self.assertEqual(refused["code"], "unsupported_send")
+        stored = self.cli("send", "room/other", "--task", "Do it", "--form", "wake")
+        self.assertEqual(stored["delivery_status"], "stored")
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

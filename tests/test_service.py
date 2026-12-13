@@ -296,7 +296,9 @@ class ServiceTests(unittest.TestCase):
         self.error("unsupported_send", self.service.send, "claude", "task")
         self.error("unsupported_send", self.service.send, f"claude:{native[:-1]}0", "task")
         self.error("unsupported_wait", self.service.wait, ["claude"])
-        self.error("unsupported_spawn", self.service.spawn, "a/new", harness="claude")
+        # Claude Code sessions can be created; this service has no claude executable, and keeps no reservation.
+        self.error("bridge_unavailable", self.service.spawn, "a/new", harness="claude")
+        self.assertEqual(self.service.store.db.execute("SELECT COUNT(*) FROM spawn_reservations").fetchone()[0], 0)
         self.assertEqual(self.service.store.db.execute("SELECT COUNT(*) FROM dispatches").fetchone()[0], 0)
 
     def test_claude_caller_scope_and_page_continuation(self):

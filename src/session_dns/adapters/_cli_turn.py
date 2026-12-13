@@ -1,7 +1,12 @@
-"""Run one queued turn of an agy conversation. AgyAdapter.send starts this file as a detached script.
+"""Run one queued turn of a session whose harness CLI runs one turn per process (agy, Claude Code).
 
-In notice mode (AgyAdapter.send_notice) the runner holds a pending marker, and once it owns the turn lock it
-asks session-dns whether a notice is still due: a notice for mail read meanwhile starts no turn.
+DetachedTurns._start (in _cli_session.py) starts this file as a detached script with the state directory and
+the session ID as arguments, and writes one JSON job to its stdin: {"argv": the turn's command, whose last
+element the prompt is appended to, "cwd": where it runs, "text": the prompt, "share_lock": whether the turn's
+processes inherit the turn lock}.
+
+In notice mode (send_notice) the runner holds a pending marker, and once it owns the turn lock it asks
+session-dns whether a notice is still due: a notice for mail read meanwhile starts no turn.
 """
 
 import fcntl
@@ -10,16 +15,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-
-
-def arguments(prompt, model=None, effort=None, conversation=None):
-    args = ["--conversation", conversation] if conversation else []
-    if model:
-        args += ["--model", model]
-    if effort:
-        args += ["--effort", effort]
-    # agy mis-parses a separate -p value after other options; -p=<text> is one element.
-    return [*args, "--output-format", "json", f"-p={prompt}"]
 
 
 # How long the runner waits for session-dns to say whether a notice is due.
@@ -53,14 +48,14 @@ def due(callback, given):
     return given, note
 
 
-def drop_marker(state, conversation, held):
+def drop_marker(state, session, held):
     """Remove the pending marker (only the file this runner holds) and release it. held lists its descriptor,
     emptied here, so that a second call never closes a descriptor reused since."""
     if not held:
         return
     descriptor = held.pop()
     try:
-        path = Path(state) / f"{conversation}.notice"
+        path = Path(state) / f"{session}.notice"
         if os.stat(path).st_ino == os.fstat(descriptor).st_ino:
             os.unlink(path)
     except OSError:
@@ -72,18 +67,18 @@ def drop_marker(state, conversation, held):
             pass
 
 
-def main(executable, state, conversation, notice_fd=None, callback=None):
-    text = sys.stdin.buffer.read().decode("utf-8")
+def main(state, session, notice_fd=None, callback=None):
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     state = Path(state)
     marker = [int(notice_fd)] if notice_fd is not None else []
     try:
-        return run(executable, state, conversation, text, marker, callback)
+        return run(state, session, job, marker, callback)
     finally:
-        drop_marker(state, conversation, marker)
+        drop_marker(state, session, marker)
 
 
-def run(executable, state, conversation, text, marker, callback):
-    lock = os.open(state / f"{conversation}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+def run(state, session, job, marker, callback):
+    lock = os.open(state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         report = "running"
@@ -99,27 +94,25 @@ def run(executable, state, conversation, text, marker, callback):
     os.dup2(devnull, 1)
     if report == "waiting":
         fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        recorded = json.loads((state / f"{conversation}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        recorded = {}
-    note = None
+    text, note = job["text"], None
     if marker:
         # Mail sent from here on gets a notice of its own, so the marker goes before the look.
-        drop_marker(state, conversation, marker)
+        drop_marker(state, session, marker)
         text, note = due(callback, text) if callback else (text, None)
-    log = os.open(state / f"{conversation}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    log = os.open(state / f"{session}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if note:
         os.write(log, f"{note}\n".encode("utf-8"))
     if text is None:
         return 0
-    argv = [executable, *arguments(text, recorded.get("model"), recorded.get("effort"), conversation)]
+    argv = list(job["argv"])
+    argv[-1] += text
     try:
-        # agy inherits the lock, so the conversation stays busy until every process of the turn exits.
-        return subprocess.run(argv, cwd=recorded.get("cwd") or os.getcwd(), stdin=devnull, stdout=log,
-                              stderr=log, pass_fds=(lock,)).returncode
+        # With share_lock the turn's processes inherit the lock, so the session stays busy until every one of
+        # them exits; otherwise this runner alone holds it until the CLI exits.
+        return subprocess.run(argv, cwd=job.get("cwd") or os.getcwd(), stdin=devnull, stdout=log, stderr=log,
+                              pass_fds=(lock,) if job.get("share_lock") else ()).returncode
     except OSError as exc:
-        os.write(log, f"Could not run agy: {exc}\n".encode("utf-8"))
+        os.write(log, f"Could not run {Path(argv[0]).name}: {exc}\n".encode("utf-8"))
         return 127
 
 

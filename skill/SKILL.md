@@ -15,7 +15,7 @@ session-dns 给每个会话一个地址，把消息送到对方的回合边界�
 |---|---|
 | 看到 `[session-dns] N new message(s) …` | `session-dns check`，再按每封信末尾给出的命令回复 |
 | 给另一个会话发消息或派任务 | `session-dns send <地址> '<文本>'` |
-| 新建一个工作会话（默认 Codex，`--harness agy` 等换宿主） | `session-dns spawn <room>/<alias> --cwd <目录> --task-file <文件>`；房间不存在时先 `session-dns group create <room> --scope <目录>` |
+| 新建一个工作会话（默认 Codex，`--harness claude --model sonnet`、`--harness agy` 等换宿主） | `session-dns spawn <room>/<alias> --cwd <目录> --task-file <文件>`；房间不存在时先 `session-dns group create <room> --scope <目录>` |
 | 自己是被新建的会话，任务做完 | `session-dns report --done '<摘要>'`，失败用 `--failed` |
 | 问一个问题并当场拿到回答 | `session-dns ask <地址> '<问题>' --json`；只有 `status` 为 `answered` 时 `answer` 才是回答 |
 | 等对方这一轮结束 | `session-dns wait <地址>`，或发送时加 `--wait` |

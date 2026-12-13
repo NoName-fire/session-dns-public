@@ -23,6 +23,12 @@ class HarnessAdapter:
     supports_queue_edit = False
     supports_late_notice = False
 
+    def session_supports(self, native_id: str, capability: str) -> bool:
+        """Whether one session can use capability ("send", "late_notice", "probe", ...) now. The class flags
+        say what every session of the harness can do; an adapter whose sessions differ (Claude Code takes turns
+        only in sessions session-dns created) answers here for the one session."""
+        return getattr(self, f"supports_{capability}", False) is True
+
     def mark_read(self, native_id: str, ours) -> dict:
         return {"status": "unsupported", "reason": f"{self.harness} keeps no unread marker session-dns can clear."}
 

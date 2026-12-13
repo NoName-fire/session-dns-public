@@ -6,7 +6,7 @@ from .session_view import SessionView
 
 
 def adapters_for(config):
-    adapters = (CodexAdapter(config), AgyAdapter(config), DshAdapter(config), KimiAdapter(), ClaudeAdapter())
+    adapters = (CodexAdapter(config), AgyAdapter(config), DshAdapter(config), KimiAdapter(), ClaudeAdapter(config))
     return {adapter.harness: adapter for adapter in adapters}
 
 

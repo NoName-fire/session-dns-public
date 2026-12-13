@@ -1,20 +1,14 @@
-import fcntl
 import http.client
 import ipaddress
 import json
-import os
 from pathlib import Path
 import re
-import select
 import subprocess
-import sys
 from typing import Optional
 from urllib.parse import urlsplit
-import uuid
 
 from ..models import Error
-from . import _agy_turn
-from .base import HarnessAdapter
+from ._cli_session import DetachedTurns, locked as _locked, result as _result
 
 
 CONVERSATION_PATH = "/product.v1.ConversationService/GetConversation"
@@ -26,12 +20,6 @@ CLI_SOURCE = "session-dns.agy-cli"
 CONVERSATIONS = ".gemini/antigravity-cli/conversations"
 PRESENCE = ".gemini/antigravity-cli/presence"
 SPAWN_TIMEOUT = 180
-REPORT_TIMEOUT = 5
-# Sent when a late notice's runner cannot ask session-dns what is due and was given no text.
-_LATE_TEXT = "[session-dns] New message(s) may be waiting. Run `session-dns check` to read and handle them."
-# What the runner executes to ask for the notice due now; the registry is named in its environment.
-_NOTICE_BOOTSTRAP = ("import sys; sys.path.insert(0, sys.argv[1]); "
-                     "from session_dns.cli import main; sys.exit(main(['late-notice', sys.argv[2]]))")
 _CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
@@ -39,29 +27,14 @@ def _conversation_id(value):
     return value.lower() if isinstance(value, str) and _CONVERSATION_ID.fullmatch(value) else None
 
 
-def _result(text):
-    for candidate in (text, *reversed(text.strip().splitlines())):
-        try:
-            value = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            return value
-    return {}
-
-
-def _locked(path):
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except OSError:
-        return True
-    finally:
-        os.close(descriptor)
+def arguments(prompt, model=None, effort=None, conversation=None):
+    args = ["--conversation", conversation] if conversation else []
+    if model:
+        args += ["--model", model]
+    if effort:
+        args += ["--effort", effort]
+    # agy mis-parses a separate -p value after other options; -p=<text> is one element.
+    return [*args, "--output-format", "json", f"-p={prompt}"]
 
 
 def _loopback_addresses(address):
@@ -80,24 +53,20 @@ def _loopback_addresses(address):
     return (str(host),), url.port
 
 
-class AgyAdapter(HarnessAdapter):
+class AgyAdapter(DetachedTurns):
     """Create and continue conversations with the agy CLI. Inside agy, probe its language server."""
 
     harness = "agy"
+    label = "agy"
     supports_probe = True
     supports_send = True
     supports_spawn = True
     supports_late_notice = True
 
     def __init__(self, config):
+        super().__init__(config, getattr(config, "agy", None))
         self.address = config.agy_address
         self.token = config.agy_token
-        self.executable = getattr(config, "agy", None)
-        # Turn locks, logs and spawn records live beside the registry.
-        self.state = Path(config.db).parent / "agy"
-        self.registry = (config.db, getattr(config, "host", None))
-        # What a late notice's runner runs to ask session-dns for the notice due now. Replaceable in tests.
-        self.notice_command = None
 
     def probe(self, native_id: str) -> dict:
         def status(state, reason):
@@ -106,7 +75,7 @@ class AgyAdapter(HarnessAdapter):
         conversation = _conversation_id(native_id)
         if not conversation:
             return status("unknown", "A full agy conversation UUID is required.")
-        if _locked(self.state / f"{conversation}.lock"):
+        if self.running(conversation):
             return status("live:running", "A session-dns turn is running in this conversation.")
         if self.address and self.token:
             return self._probe_server(conversation)
@@ -122,14 +91,9 @@ class AgyAdapter(HarnessAdapter):
         prompt = (f"This session was created by session-dns{named}. "
                   "Its task arrives in the next message; reply READY only.")
         try:
-            done = subprocess.run(
-                [executable, *_agy_turn.arguments(prompt, model, effort)], cwd=cwd,
-                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=SPAWN_TIMEOUT, check=False,
-            )
+            done = self._run_once([executable, *arguments(prompt, model, effort)], cwd, SPAWN_TIMEOUT, "agy")
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", "agy did not finish creating the conversation.", unconfirmed=True) from exc
-        except (OSError, ValueError) as exc:
-            raise Error("bridge_unavailable", "Could not execute agy.") from exc
         result = _result(done.stdout)
         conversation = _conversation_id(result.get("conversation_id"))
         if done.returncode or result.get("status") != "SUCCESS" or not conversation:
@@ -138,9 +102,7 @@ class AgyAdapter(HarnessAdapter):
             details = {"receipt": {"threadId": conversation}} if conversation else {}
             raise Error("bridge_failed", str(message), **details)
         # Later turns run with the directory, model and effort the conversation was created with.
-        descriptor = os.open(self._states() / f"{conversation}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with open(descriptor, "w", encoding="utf-8") as record:
-            json.dump({"cwd": cwd, "model": model, "effort": effort}, record)
+        self._write_record(conversation, {"cwd": cwd, "model": model, "effort": effort})
         return {"status": "created", "threadId": conversation, **({"model": model} if model else {})}
 
     def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
@@ -158,38 +120,10 @@ class AgyAdapter(HarnessAdapter):
         conversation = _conversation_id(native_id)
         if not conversation:
             raise Error("invalid_ref", "Queued delivery requires a full agy conversation UUID.")
-        receipt = {"status": "queued", "threadId": conversation, "late": True}
-        marker = self._states() / f"{conversation}.notice"
-        # The runner holds the marker's lock while the notice is pending, so a runner that died leaves none.
-        if _locked(marker):
-            return {**receipt, "merged": True}
-        held = os.open(marker, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            # Another delivery just started one.
-            os.close(held)
-            return {**receipt, "merged": True}
-        try:
-            self._check(conversation)
-            self._start(conversation, text or _LATE_TEXT, notice=held)
-        except BaseException:
-            try:
-                os.unlink(marker)
-            except OSError:
-                pass
-            raise
-        finally:
-            os.close(held)
-        return receipt
+        return self._late_notice(conversation, text)
 
-    def _callback(self, conversation):
-        """The command the runner runs to ask for the notice due now, as JSON."""
-        argv = self.notice_command or [sys.executable, "-I", "-B", "-c", _NOTICE_BOOTSTRAP,
-                                       str(Path(__file__).resolve().parents[2]), f"agy:{conversation}"]
-        return json.dumps({"argv": list(argv), "env": {
-            key: value for key, value in (("SESSION_DNS_DB", self.registry[0]),
-                                          ("SESSION_DNS_HOST", self.registry[1])) if value}})
+    def _turn(self, conversation, record):
+        return [self._executable(), *arguments("", record.get("model"), record.get("effort"), conversation)]
 
     def _check(self, conversation):
         self._executable()
@@ -197,58 +131,8 @@ class AgyAdapter(HarnessAdapter):
             raise Error("bridge_failed", f'conversation "{conversation}" not found.')
         # An agy process flocks presence/<id>.lock while it has the conversation
         # open. Our own running turn holds our lock first, so later sends queue.
-        if (not _locked(self.state / f"{conversation}.lock")
-                and _locked(Path.home() / PRESENCE / f"{conversation}.lock")):
+        if not self.running(conversation) and _locked(Path.home() / PRESENCE / f"{conversation}.lock"):
             raise Error("target_busy", "The agy conversation is open in another agy process.")
-
-    def _start(self, conversation, text, notice=None):
-        executable = self._executable()
-        # In notice mode the runner inherits the pending marker's lock and asks session-dns for the notice
-        # due when it owns the turn lock.
-        extra = [str(notice), self._callback(conversation)] if notice is not None else []
-        # The turn outlives this command, so its runner is detached and does not
-        # inherit the routing lock. It reports once it holds or awaits the turn lock.
-        try:
-            runner = subprocess.Popen(
-                [sys.executable, "-I", "-B", str(Path(_agy_turn.__file__).resolve()), executable,
-                 str(self._states()), conversation, *extra],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                pass_fds=(notice,) if notice is not None else (),
-            )
-        except OSError as exc:
-            raise Error("bridge_unavailable", "Could not start the agy turn runner.") from exc
-        report = b""
-        try:
-            runner.stdin.write(text.encode("utf-8"))
-            runner.stdin.close()
-            if select.select([runner.stdout], [], [], REPORT_TIMEOUT)[0]:
-                report = runner.stdout.readline().strip()
-        except OSError:
-            pass
-        finally:
-            runner.stdout.close()
-        if report not in (b"running", b"waiting"):
-            timed_out = runner.poll() is None
-            runner.kill()
-            runner.wait()
-            if timed_out:
-                raise Error("bridge_timeout", "The agy turn runner did not report in time.", unconfirmed=True)
-            raise Error("bridge_unavailable", "The agy turn runner exited before queuing the turn.")
-        try:
-            runner.wait(timeout=REPORT_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            pass
-        return {"status": "queued", "threadId": conversation, "queue_id": str(uuid.uuid4()),
-                "clientUserMessageId": str(uuid.uuid4())}
-
-    def _executable(self):
-        if not self.executable:
-            raise Error("bridge_unavailable", "agy executable is unavailable.")
-        return self.executable
-
-    def _states(self):
-        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return self.state
 
     def _known(self, conversation):
         return ((self.state / f"{conversation}.json").is_file()

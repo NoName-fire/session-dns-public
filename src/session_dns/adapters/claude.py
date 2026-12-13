@@ -1,4 +1,5 @@
-"""Offline, text-only view of a native Claude Code main conversation."""
+"""Offline, text-only view of a native Claude Code main conversation, and turns of the sessions session-dns
+created headlessly with the claude CLI."""
 
 from contextlib import ExitStack, contextmanager
 import errno
@@ -9,9 +10,12 @@ from pathlib import Path
 import re
 import shlex
 import stat
+import subprocess
+from typing import Optional
+import uuid
 
 from ..models import Error
-from .base import HarnessAdapter
+from ._cli_session import DetachedTurns, result as _result
 
 
 DEFAULT_BUDGET = 5000
@@ -38,8 +42,178 @@ _PRIVATE_BLOCK = re.compile(
     r"tool_result|thinking|secret|private_key)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
 
 
-class ClaudeAdapter(HarnessAdapter):
+CLI_SOURCE = "session-dns.claude-cli"
+SPAWN_TIMEOUT = 180
+# Relative to the Claude configuration directory: each running Claude Code process (interactive, desktop app or
+# claude -p) keeps <pid>.json there with its sessionId, and removes it when it exits.
+PROCESSES = "sessions"
+MAX_PROCESSES = 4096
+# Variables that tell a process which session runs it. A turn session-dns starts is a session of its own: it
+# must not inherit the caller's identity, or the identity, entry point and host connection (messaging socket and
+# its token, the desktop app's host session) of a Claude Code session that runs session-dns. CLAUDE_CODE_*
+# variables the owner set in settings.json come back from settings in the new session.
+_IDENTITY = frozenset(("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_PID",
+                       "CLAUDE_EFFORT"))
+_HOST_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_")
+
+
+def _child_environment(env):
+    return {key: value for key, value in env.items()
+            if key not in _IDENTITY and not key.startswith(_HOST_PREFIXES)}
+
+
+def _options(model, effort):
+    return [*(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
+
+
+class ClaudeAdapter(DetachedTurns):
+    """Read any Claude Code session. Sessions session-dns created (spawn) also take queued turns, late notices
+    and probes, run as claude -p --resume in the recorded directory, while no other Claude Code process has them
+    open. Other sessions get mail as stored mail and a notice from the Stop hook or a front-end, as before."""
+
     harness = "claude"
+    label = "Claude Code"
+    supports_spawn = True
+    # A turn's processes do not inherit the lock: hooks and MCP servers may leave daemons that outlive the turn.
+    share_lock = False
+
+    def __init__(self, config):
+        super().__init__(config, getattr(config, "claude", None))
+
+    def session_supports(self, native_id: str, capability: str) -> bool:
+        session = _session_id(native_id)
+        if capability in ("send", "late_notice", "probe") and session and self._owned(session):
+            # Delivery waits while another Claude Code process has the session open: two writers would fork it.
+            return capability == "probe" or (bool(self.executable) and not self._open_elsewhere(session))
+        return super().session_supports(native_id, capability)
+
+    def probe(self, native_id: str) -> dict:
+        session = _session_id(native_id)
+        if not session or not self._owned(session):
+            return super().probe(native_id)
+        if self.running(session):
+            return {"state": "live:running", "source": CLI_SOURCE,
+                    "reason": "A session-dns turn is running in this session."}
+        reason = "No session-dns turn is running in this session."
+        if self._open_elsewhere(session):
+            reason += " It is open in another Claude Code process."
+        return {"state": "live:idle", "source": CLI_SOURCE, "reason": reason}
+
+    def spawn(
+        self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
+    ) -> dict:
+        executable = self._executable()
+        # The ID is chosen here, so a spawn that times out still names the session it may have created.
+        session = str(uuid.uuid4())
+        named = f' as "{name}"' if name else ""
+        prompt = (f"This session was created by session-dns{named}. "
+                  "Its task arrives in the next message; reply READY only.")
+        argv = [executable, "-p", "--session-id", session, *_options(model, effort), *(["-n", name] if name else []),
+                "--output-format", "json", "--", prompt]
+        record = {"cwd": cwd, "model": model, "effort": effort}
+        try:
+            done = self._run_once(argv, cwd, SPAWN_TIMEOUT, "claude")
+        except subprocess.TimeoutExpired as exc:
+            self._write_record(session, record)
+            raise Error("bridge_timeout", "Claude Code did not finish creating the session.", unconfirmed=True,
+                        receipt={"threadId": session}) from exc
+        result = _result(done.stdout)
+        if done.returncode or result.get("is_error") or result.get("session_id") != session:
+            message = ((result.get("result") if result.get("is_error") else None)
+                       or (done.stderr or "").strip()[-300:] or f"claude exited with status {done.returncode}.")
+            # A first turn that failed after the session was written still leaves a session to keep.
+            created = _exists(session)
+            if created:
+                self._write_record(session, record)
+            raise Error("bridge_failed", str(message), **({"receipt": {"threadId": session}} if created else {}))
+        # Later turns run with the directory, model and effort the session was created with.
+        self._write_record(session, record)
+        return {"status": "created", "threadId": session, **({"model": model} if model else {})}
+
+    def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
+        session = self._deliverable(native_id)
+        if not text.strip():
+            raise Error("invalid_argument", "Queued delivery requires a nonempty prompt.")
+        self._check(session)
+        return self._start(session, text)
+
+    def send_notice(self, native_id: str, *, text: Optional[str] = None, routing_fd: Optional[int] = None) -> dict:
+        """As AgyAdapter.send_notice: the runner asks session-dns for the notice due when the turn can start."""
+        return self._late_notice(self._deliverable(native_id), text)
+
+    def _deliverable(self, native_id):
+        session = _session_id(native_id)
+        if not session or not self._owned(session):
+            raise Error("unsupported_send", "Queued delivery reaches only Claude Code sessions session-dns created; "
+                        "other sessions get stored mail and a notice.")
+        return session
+
+    def _turn(self, session, record):
+        return [self._executable(), "-p", "--resume", session, *_options(record.get("model"), record.get("effort")),
+                "--output-format", "json", "--", ""]
+
+    def _environment(self):
+        return _child_environment(os.environ)
+
+    def _check(self, session):
+        self._executable()
+        # Our own running turn holds our lock first, so later sends queue.
+        if self._open_elsewhere(session):
+            raise Error("target_busy", "The Claude Code session is open in another Claude Code process.")
+
+    def _owned(self, session):
+        return (self.state / f"{session}.json").is_file()
+
+    def _open_elsewhere(self, session):
+        """Whether a Claude Code process other than a session-dns turn has session open now. Reads the
+        configuration directory's process files; a file whose process is gone does not count."""
+        if self.running(session):
+            return False
+        try:
+            directory = _config_home() / PROCESSES
+            with os.scandir(directory) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > MAX_PROCESSES:
+                        # Too many to read: assume it is open rather than risk a second writer.
+                        return True
+                    if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        with open(entry.path, "rb") as file:
+                            process = json.loads(file.read(1 << 16))
+                    except (OSError, ValueError):
+                        continue
+                    if (isinstance(process, dict) and process.get("sessionId") == session
+                            and _alive(process.get("pid"))):
+                        return True
+        except (OSError, Error):
+            return False
+        return False
+
+
+def _session_id(value):
+    return value.lower() if isinstance(value, str) and _UUID.fullmatch(value) else None
+
+
+def _alive(pid):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # It exists but belongs to someone else.
+        return True
+    return True
+
+
+def _exists(session):
+    """Whether Claude Code wrote a transcript for session."""
+    try:
+        return any((_config_home() / "projects").glob(f"*/{session}.jsonl"))
+    except (OSError, Error):
+        return False
 
 
 def _config_home():

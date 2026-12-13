@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import hosts, identity, reading, remote, scope
 from .adapters import SessionView, adapters_for
+from .adapters.base import HarnessAdapter
 from .config import Config, discovery_timeout
 from .models import Error, Native
 from .store import ACTIVE_MEMBER, NOW, SCHEMA_VERSION, RegistryChanged, Store
@@ -270,9 +271,18 @@ def _edits_queue(adapter):
     return getattr(adapter, "supports_queue_edit", False) is True
 
 
-def _late(adapter):
-    """Whether the adapter holds a notice itself and asks for its text when the turn can start."""
-    return getattr(adapter, "supports_late_notice", False) is True
+def _late(adapter, native_id):
+    """Whether the adapter holds a notice for this session itself and asks for its text when the turn can start."""
+    return _can(adapter, native_id, "late_notice") is True
+
+
+def _can(adapter, native_id, capability):
+    """Whether adapter can use capability ("send", "late_notice", "probe") for this one session now. A harness
+    adapter answers per session (HarnessAdapter.session_supports); any other object is judged by its class flag,
+    as before."""
+    if isinstance(adapter, HarnessAdapter):
+        return adapter.session_supports(native_id, capability)
+    return getattr(adapter, f"supports_{capability}", False)
 
 
 def _accepts_due(function):
@@ -1289,7 +1299,7 @@ class Service:
 
     def _route(self, adapter, native):
         """Routes that can show a notice: the native queue, else every host that locates the session."""
-        if adapter.supports_send:
+        if _can(adapter, native.native_id, "send"):
             return "adapter", None
         found = self._showing(native)
         return ("host", found) if found else (None, None)
@@ -1319,7 +1329,7 @@ class Service:
         kind, found = route
         if kind == "adapter":
             try:
-                if notice and _late(adapter):
+                if notice and _late(adapter, native.native_id):
                     receipt = {**adapter.send_notice(native.native_id, text=text, routing_fd=routing_fd), "late": True}
                 else:
                     receipt = adapter.send(native.native_id, text, routing_fd=routing_fd)
@@ -1685,7 +1695,7 @@ class Service:
             raise Error("invalid_target", "A session cannot ask itself.")
         expected = str(identity.native(expect_native)) if expect_native is not None else None
         adapter = self.adapters[member["harness"]]
-        form = "inline" if adapter.supports_send and len(text) <= _INLINE_LIMIT else "auto"
+        form = "inline" if _can(adapter, member["native_id"], "send") and len(text) <= _INLINE_LIMIT else "auto"
         try:
             saved = self._send(ref, text, idempotency_key, cross_group, None, mark=False, kind="question",
                                form=form, answer_in_turn=True, expect_native=expected)
@@ -2211,7 +2221,7 @@ class Service:
                 self._cross_guard(sender, member["group_id"], cross_group)
             unread = self._unread(target.harness, target.native_id)
             if form == "auto":
-                if adapter.supports_send and len(text) <= _INLINE_LIMIT and not unread:
+                if _can(adapter, target.native_id, "send") and len(text) <= _INLINE_LIMIT and not unread:
                     form = "inline"
                 else:
                     form = "wake"
@@ -2221,7 +2231,7 @@ class Service:
                                     "no front-end shows this one, so nothing can start it now. Use --form wake to "
                                     "leave the message: the session reads it at its next session-dns check (a "
                                     "Claude Code session is told when its current turn ends).")
-            if form == "inline" and not adapter.supports_send:
+            if form == "inline" and not _can(adapter, target.native_id, "send"):
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
             target_key = member["id"] if member["id"] is not None else _target(member)
             who = (f"{origin_host}:{caller}" if origin_host else str(caller)) if caller else origin_host
@@ -2595,7 +2605,7 @@ class Service:
             for m in members:
                 adapter = self.adapters.get(m["harness"])
                 probe = {"state": "unknown"}
-                if adapter is not None and adapter.supports_probe:
+                if adapter is not None and _can(adapter, m["native_id"], "probe"):
                     try:
                         probe = adapter.probe(m["native_id"])
                     except Error as exc:
@@ -2775,7 +2785,7 @@ class Service:
         """What the harness and, unless it reports a live state, the front-ends show of target now."""
         seen = {"adapter": None, "host": None, "host_state": None}
         adapter = self.adapters.get(target.harness)
-        if adapter is not None and getattr(adapter, "supports_probe", False):
+        if adapter is not None and _can(adapter, target.native_id, "probe"):
             try:
                 probe = adapter.probe(target.native_id)
             except Error as exc:
@@ -2892,7 +2902,7 @@ class Service:
         attempts = 0
         notified = None
         adapter_after = 0.0
-        if not adapter.supports_send and not self.hosts:
+        if not _can(adapter, target.native_id, "send") and not self.hosts:
             return {"target": str(target), "status": "unroutable", "attempts": attempts}
         while True:
             if not self.store.path.exists():

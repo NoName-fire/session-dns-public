@@ -353,13 +353,15 @@ class BridgeTests(unittest.TestCase):
         for harness in ("kimi", "claude"):
             adapter = adapters[harness]
             self.assertFalse(adapter.supports_send)
-            self.assertFalse(adapter.supports_spawn)
+            self.assertFalse(adapter.session_supports(THREAD_ID, "send"))
             with self.assertRaises(Error) as error:
                 adapter.send(THREAD_ID, "prompt")
             self.assertEqual(error.exception.code, "unsupported_send")
-            with self.assertRaises(Error) as error:
-                adapter.spawn("/repo")
-            self.assertEqual(error.exception.code, "unsupported_spawn")
+        # Claude Code creates sessions (tests/test_claude.py); Kimi does not.
+        self.assertFalse(adapters["kimi"].supports_spawn)
+        with self.assertRaises(Error) as error:
+            adapters["kimi"].spawn("/repo")
+        self.assertEqual(error.exception.code, "unsupported_spawn")
         self.assertEqual(adapters["kimi"].probe(THREAD_ID)["state"], "unknown")
 
 

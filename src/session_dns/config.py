@@ -50,6 +50,8 @@ class Config:
     # Whether a turn session-dns started is marked read in its harness once it ends (SESSION_DNS_MARK_READ=0
     # turns it off).
     mark_read: bool = True
+    # The claude CLI that runs turns of the Claude Code sessions session-dns creates (SESSION_DNS_CLAUDE).
+    claude: Optional[str] = None
 
     @classmethod
     def from_env(cls, db=None, host=None):
@@ -75,4 +77,5 @@ class Config:
             env.get("SESSION_DNS_ORCA") or shutil.which("orca"),
             env.get("SESSION_DNS_SSH") or shutil.which("ssh"),
             (env.get("SESSION_DNS_MARK_READ") or "").strip() != "0",
+            claude=env.get("SESSION_DNS_CLAUDE") or shutil.which("claude"),
         )

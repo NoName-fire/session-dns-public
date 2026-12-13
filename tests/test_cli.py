@@ -195,6 +195,8 @@ class CliTests(unittest.TestCase):
             "SESSION_DNS_DB": str(self.registry),
             "SESSION_DNS_CODEX_SOCKET": str(self.root / "absent.sock"),
             "SESSION_DNS_DSH_SOCKET": str(self.root / "absent-dsh.sock"),
+            # Never the real claude: a spawn here would start a session.
+            "SESSION_DNS_CLAUDE": str(self.root / "absent-claude"),
             "SESSION_DNS_SESSION_VIEW": self.executable("fake-view", FAKE_VIEW),
             "SESSION_DNS_CODEX_BRIDGE": self.executable("fake-bridge", FAKE_BRIDGE),
             "SESSION_DNS_TEST_ROOT": str(self.root),
@@ -871,7 +873,8 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
 
         for code, args in (("unsupported_send", ("send", "claude", "--task", "fixture")),
                            ("unsupported_wait", ("wait", "claude")),
-                           ("unsupported_spawn", ("spawn", "room/new", "--harness", "claude", "--cwd", self.scope))):
+                           # Claude Code sessions can be created; this fixture has no claude to run.
+                           ("bridge_unavailable", ("spawn", "room/new", "--harness", "claude", "--cwd", self.scope))):
             self.assertEqual(self.result(*args, expected=1)["error"]["code"], code)
         self.assertIn("room/claude | retired", self.cli("leave").stdout)
 

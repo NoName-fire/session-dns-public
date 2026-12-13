@@ -45,7 +45,7 @@
   - `--expect-native`：目标别名此刻绑定的不是这个会话就不发（`binding_mismatch`）。
   - 退出码：`0` answered，`3` settled-no-reply，`4` stalled，`5` failed，`6` unknown，`1` 没有发出，`2` 用法错误。JSON 带 `schema_version`、`dispatch_id`、`target`、`delivery_status`、`turn_id`、`turn_state`、`turn_status`、`observed`。
 - `nudge <地址>`：给有未读信件的会话再送一次提示。
-- `spawn <room>/<alias> [--harness codex|dsh|agy] [--cwd <目录>] [--role <角色>] [--name <标题>] [--model <型号>] [--effort <档位>] [--scope <目录>] [--prompt <文本>|--task-file <文件>] [--no-preamble] [--parent <上级>] [--if-absent|--replace] [--cross-group] [--wait] [--notify|--no-notify]`：新建、登记并派首条任务。`--if-absent`：别名上已有成员且宿主、角色、范围、上级与所要的一致时直接沿用（JSON 的 `spawn` 为 `reused`，不发任何消息），不一致报 `spawn_conflict` 并列出 `differs`；没有成员时照常新建（`created`）。`--cwd` 须在房间范围内。Codex 默认标题是 `<room>/<alias> · <角色>`；旧版 `codex-bridge` 拒绝 `--name` 时用它的默认标题。
+- `spawn <room>/<alias> [--harness codex|dsh|agy|claude] [--cwd <目录>] [--role <角色>] [--name <标题>] [--model <型号>] [--effort <档位>] [--scope <目录>] [--prompt <文本>|--task-file <文件>] [--no-preamble] [--parent <上级>] [--if-absent|--replace] [--cross-group] [--wait] [--notify|--no-notify]`：新建、登记并派首条任务。`--if-absent`：别名上已有成员且宿主、角色、范围、上级与所要的一致时直接沿用（JSON 的 `spawn` 为 `reused`，不发任何消息），不一致报 `spawn_conflict` 并列出 `differs`；没有成员时照常新建（`created`）。`--cwd` 须在房间范围内。Codex 默认标题是 `<room>/<alias> · <角色>`；旧版 `codex-bridge` 拒绝 `--name` 时用它的默认标题。
 - `spawn-cancel <room>/<alias> --token <令牌>`：释放中断的 spawn 留下的预留，令牌见 `group show`。
 - `wait <地址> [...] | @<room> [--all|--any] [--timeout <秒>] [--interval <秒>]`：等一个或多个会话这一轮结束。卡片的 `"observed": false` 表示从未看到它运行，`blocked` 表示停在审批或问题上。
 - `mark-read <地址> [...] | @<room>`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读。每个目标一行：`marked`、`read`、`unsupported` 或 `kept` 加原因；`kept` 也以 0 退出。

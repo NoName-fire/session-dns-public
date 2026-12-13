@@ -7,7 +7,8 @@
 - Codex：经 App Server 只读调用 `thread/loaded/list` 和 `thread/read`，不恢复线程。状态为 `live:running`、`live:blocked`（活动回合带 `activeFlags`，如等待审批或回答）、`live:idle`、`live:loaded`（已加载、状态未知）或 `offline`（`notLoaded`）。未加载的线程再读它的队列和最新一个回合：队列里有消息在等，或最新回合还没有结束时间（由占着线程的另一个进程在运行，例如 Codex 桌面应用），状态为 `live:running`，所以 `wait` 和回合后的已读标记对这类线程同样有效。
 - AGY：session-dns 投递的回合在运行时为 `live:running`。否则有 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN` 时问本机语言服务器，没有时本机有会话记录为 `live:idle`，否则为 `offline`，此时看不到用户在 agy 里手动开启的回合。
 - DSH：经 `dsh-bridge status` 读运行中的宿主，得到 `live:running`、`live:idle` 或 `offline`。
-- Kimi、Claude Code：没有 live 状态。
+- Claude Code：session-dns 新建的会话有 session-dns 回合在运行（或排队）时为 `live:running`，否则为 `live:idle`（正被另一个 Claude Code 进程打开时原因里写明）。其他 Claude Code 会话没有 live 状态。
+- Kimi：没有 live 状态。
 - `checkin` 写下的近况和交接与探测无关，不需要后台模型。
 
 ## 2. 身份、别名与作用域
@@ -25,7 +26,7 @@
 
 ### 投递
 
-- session-dns 只在回合边界排队，从不打断正在运行的回合。Codex 走 `thread/queue/add`，DSH 走宿主的排队提示，AGY 在后台依次运行 `agy --conversation`。
+- session-dns 只在回合边界排队，从不打断正在运行的回合。Codex 走 `thread/queue/add`，DSH 走宿主的排队提示，AGY 在后台依次运行 `agy --conversation`，session-dns 新建的 Claude Code 会话在后台依次运行 `claude -p --resume`。
 - 已入组的调用者发往其他房间需要 `--cross-group`。原生 ID 若已登记，按登记关系校验。
 - 每条消息连同正文、类型和发件人写入账本，归属发送时解析出的原生身份。改别名、换房间不影响信箱，`--replace` 之后新会话读不到旧会话的信。
 - `inline` 把全文排进队列，`check` 不返回它。`wake` 存下正文，只送一行提示，正文由 `check` 读取。
@@ -37,7 +38,7 @@
 - 队列项的编辑（目前只有 Codex，`thread/queue/list`、`update`、`delete`）是尽力而为：任何一步失败都退回普通投递，不会让命令失败，也不丢信。session-dns 只读写、删除自己在 `dispatches` 里登记过 `queue_id` 的队列项；用户在界面里键入的和其他发件人的队列项从不被读取、改写或删除。
 - 提示行同一目标最多排一条：新提示发出前，若这个目标已有自己的提示还排在队列里，就改写其中最新的一条（回执 `queue_id`、`client_user_message_id` 沿用，`notice.merged` 为 `true`，`nudge` 结果里是 `merged`），其余仍在排队的旧提示删除。被合并的信件不再多一行。合并信件的提示也一样：`notice.rewritten` 说明排着的提示是否已改成最新的条数和发件人，提示已开始运行时为 `false`。
 - 对方 `check` 之后没有未读信件时，自己排着的提示行被撤回（已经开始的不动）；这次 `check` 没有读到新信也会撤，之前读过信而留下的提示不会再单独跑一个回合。被撤回的提示对应记录里的 `queue_id` 和 `client_user_message_id` 清空，投递状态不变：这样 `mark-read`、`ask` 和 `tree --live` 不会去等一个永远不会开始的回合，也不会把它报成 `queued-not-started`。
-- 提示在回合开始前读完信，就不该再开一个回合；同一目标也最多只有一条提示在等。三个层级，由适配器能力决定：可编辑队列（`supports_queue_edit`，Codex 和 DSH）是上面的改写和撤回；延迟提示（`supports_late_notice`，agy）由适配器自己持有提示，回合真正能开始时才向 session-dns 要提示文字，信已读完则不开回合，已有一条在等时新的并入它（回执 `notice.late`、`merged`），`wake_count` 在文字生成时才计一次，向 session-dns 询问失败时照常发出原来的文字；两者都没有的适配器照常发送。DSH 的队列项以请求 ID 作为 `queue_id`，只有已加载的桥接插件带有 `queue`、`queue-update`、`queue-delete` 三个动作（`health` 的 `actions` 列出）且会话有在线 agent 时才可编辑；插件较旧（宿主已加载旧版本，需要重新加载插件）、宿主离线或宿主报告队列为空值（未知，不等于空）时读不到队列，行为同改动之前，信被读完后可能留下一条过期提示。经前端键入的提示在每个前端键入之前再看一次信是否已读，宿主在自己的空闲等待之后也会再看（接受 `due` 回调的宿主），已读则什么也不键入，回执为 `stored` 并带 `notice.withdrawn`。原生队列拒绝后改走前端时，先改写或删除队列里自己排的提示，保证只剩一条。
+- 提示在回合开始前读完信，就不该再开一个回合；同一目标也最多只有一条提示在等。三个层级，由适配器能力决定：可编辑队列（`supports_queue_edit`，Codex 和 DSH）是上面的改写和撤回；延迟提示（`supports_late_notice`，agy 和 session-dns 新建的 Claude Code 会话）由适配器自己持有提示，回合真正能开始时才向 session-dns 要提示文字，信已读完则不开回合，已有一条在等时新的并入它（回执 `notice.late`、`merged`），`wake_count` 在文字生成时才计一次，向 session-dns 询问失败时照常发出原来的文字；两者都没有的适配器照常发送。DSH 的队列项以请求 ID 作为 `queue_id`，只有已加载的桥接插件带有 `queue`、`queue-update`、`queue-delete` 三个动作（`health` 的 `actions` 列出）且会话有在线 agent 时才可编辑；插件较旧（宿主已加载旧版本，需要重新加载插件）、宿主离线或宿主报告队列为空值（未知，不等于空）时读不到队列，行为同改动之前，信被读完后可能留下一条过期提示。经前端键入的提示在每个前端键入之前再看一次信是否已读，宿主在自己的空闲等待之后也会再看（接受 `due` 回调的宿主），已读则什么也不键入，回执为 `stored` 并带 `notice.withdrawn`。原生队列拒绝后改走前端时，先改写或删除队列里自己排的提示，保证只剩一条。
 - 同一发件人（同一 `from_harness`、`from_native_id` 和来源机器；没有身份的发件人从不合并）给同一目标连发 `inline` 全文时（`send`、`reply` 和 `report` 都算），若前一条还排在队列里，后一条（带自己的 `[session-dns]` 头）追加到那一队列项的文本后，中间隔一行 `[session-dns] Another message from the same sender follows. Handle each message, not only the last.`，免得对方只处理最后一条。新记录为 `queued`，`queue_id` 和 `client_user_message_id` 与前一条相同，回执带 `merged_into`（最先建立该队列项的那条消息的 ID）。因此按 `client_user_message_id` 找回合、`mark-read` 和 `dispatches` 对两条都有效。不合并的情形：任何一方是问题（`--kind question`，包括 `ask`）、`--wait`、`--notify`、合并后超过 4000 字符、队列项已开始或已不在、改写失败、其他机器代发的消息；这些都照常单独排队。
 - `note` 不提示、不开启回合，以 `wake`、`stored` 入库，计入 `unread`。
 - 结果为 `unknown` 的提示可能已送达，不会自动重发。
