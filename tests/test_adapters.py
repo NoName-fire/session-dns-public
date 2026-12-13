@@ -495,6 +495,14 @@ class DshBridgeTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "bridge_failed")
         self.assertEqual(error.exception.details["receipt"]["threadId"], self.sid)
 
+        # No bridge socket: the error says the host or its plugin is not running.
+        runner.return_value = output({"status": "error", "error": "connect ENOENT /state/dsh-bridge.sock"}, 1)
+        with self.assertRaises(Error) as error:
+            self.adapter.spawn("/repo")
+        self.assertEqual(error.exception.code, "bridge_unavailable")
+        self.assertIn("not running", error.exception.message)
+        self.assertIs(error.exception.details["unconfirmed"], False)
+
 
 class CodexProbeTests(unittest.TestCase):
     def test_paginated_probe_with_fragmented_response_and_interleaved_ping(self):

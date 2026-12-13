@@ -34,6 +34,8 @@ _SEND_KINDS = ("task", "note", "question")
 _KINDS = _SEND_KINDS + ("reply", "done", "failed", "settled")
 _FORMS = ("auto", "inline", "wake")
 _INLINE_LIMIT = 4000
+# Put between two messages of one sender that share a queue entry, so that each is handled, not only the last.
+_ANOTHER = "[session-dns] Another message from the same sender follows. Handle each message, not only the last."
 # ask: its result format, and how much of the target's recent history it reads to find the question.
 _ASK_SCHEMA = 1
 _AGY_REQUEST = "<USER_REQUEST>"
@@ -1475,7 +1477,7 @@ class Service:
                 # An ask reads its answer from the turn that starts with its own header.
                 return None
             entry = waiting[newest]
-            combined = f"{entry['text']}\n\n{payload}"
+            combined = f"{entry['text']}\n\n{_ANOTHER}\n\n{payload}"
             if not entry["text"].strip() or len(combined) > _INLINE_LIMIT:
                 return None
             if not adapter.queue_update(target.native_id, newest, combined):
@@ -2215,8 +2217,10 @@ class Service:
                     form = "wake"
                     # A task needs a session that can be woken now. Other kinds may wait for check.
                     if route[0] is None and kind == "task":
-                        raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for "
-                                    "routing. Use --form wake to leave the message for session-dns check.")
+                        raise Error("unsupported_send", f"{member['harness']} sessions cannot be handed a task and "
+                                    "no front-end shows this one, so nothing can start it now. Use --form wake to "
+                                    "leave the message: the session reads it at its next session-dns check (a "
+                                    "Claude Code session is told when its current turn ends).")
             if form == "inline" and not adapter.supports_send:
                 raise Error("unsupported_send", f"{member['harness']} supports transcript reads only for routing.")
             target_key = member["id"] if member["id"] is not None else _target(member)
@@ -3470,7 +3474,8 @@ class Service:
             raise Error("invalid_argument", "--if-absent keeps an existing member; --replace retires it. Pick one.")
         adapter = self.adapters.get(harness)
         if not adapter or not adapter.supports_spawn:
-            raise Error("unsupported_spawn", f"Session creation is unavailable for {harness}.")
+            raise Error("unsupported_spawn", f"Session creation is unavailable for {harness}. Start the session in "
+                        f"{harness} itself and register it with session-dns join <room>/<alias> {harness}:<ID>.")
         if name is not None:
             _require_text(name, "Session name")
         elif harness == "codex":

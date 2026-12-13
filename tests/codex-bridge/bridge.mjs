@@ -127,6 +127,28 @@ test('Desktop resumes an unloaded bridge-originated thread on the managed daemon
   assert.deepEqual(server.methods, ['thread/loaded/list', 'thread/read', 'thread/resume', 'thread/queue/add']);
 });
 
+test('Desktop resumes its own unloaded thread whatever originator the App Server recorded', async () => {
+  // The App Server stamps threads with the first client that initialized it, so a thread this bridge created
+  // can carry the Python client's name or any other; the threadSource the bridge wrote identifies it.
+  for (const [mark, delivery] of [
+    [{originator: 'session-dns'}, 'app-server'],
+    [{originator: 'some other client', threadSource: 'session-dns'}, 'app-server'],
+    [{originator: null, threadSource: 'session-dns'}, 'app-server'],
+    [{originator: 'some other client', threadSource: 'elsewhere'}, 'desktop-queue'],
+    [{originator: 'Codex Desktop', threadSource: null}, 'desktop-queue'],
+  ]) {
+    const server = peer({
+      'thread/loaded/list': () => ({data: []}),
+      'thread/read': () => ({thread: {id: threadId, ephemeral: false, path: '/sessions/rollout.jsonl', ...mark}}),
+      'thread/resume': resume,
+      'thread/queue/add': ack,
+    });
+    const result = await runBridge({...send, wait: false, desktopQueue: true}, server.connect);
+    assert.equal(result.delivery, delivery, JSON.stringify(mark));
+    assert.equal(server.methods.includes('thread/resume'), delivery === 'app-server');
+  }
+});
+
 test('Desktop queues a bridge-originated thread whose writer another process holds', async () => {
   const server = peer({
     'thread/loaded/list': () => ({data: []}),
@@ -201,7 +223,7 @@ test('refuses ambiguous Desktop ownership or an unavailable loaded list', async 
 test('new materializes an empty thread; a prompt uses the existing subscription', async () => {
   const server = peer({
     'thread/start'(params) {
-      assert.deepEqual(params, {cwd: '/project', ephemeral: false});
+      assert.deepEqual(params, {cwd: '/project', ephemeral: false, threadSource: 'session-dns'});
       return {thread: {id: threadId, ephemeral: false}};
     },
     'thread/name/set': params => {
@@ -294,7 +316,8 @@ test('new passes model and reasoning effort overrides and validates misuse', asy
   const server = peer({
     'thread/start'(params) {
       assert.deepEqual(params, {
-        cwd: '/project', ephemeral: false, model: 'gpt-6.2-astra', config: {model_reasoning_effort: 'xhigh'},
+        cwd: '/project', ephemeral: false, threadSource: 'session-dns', model: 'gpt-6.2-astra',
+        config: {model_reasoning_effort: 'xhigh'},
       });
       return {thread: {id: threadId, ephemeral: false}, model: 'gpt-6.2-astra', reasoningEffort: 'xhigh'};
     },

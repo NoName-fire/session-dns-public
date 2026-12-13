@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from session_dns import hosts
 from session_dns.config import Config
 from session_dns.models import Error, Native
-from session_dns.service import Service, _helper
+from session_dns.service import Service, _ANOTHER, _helper
 
 CLAUDE = "claude:02345678-1234-1234-1234-123456789abc"
 LOCATION_VARIABLES = ("HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
@@ -1570,7 +1570,8 @@ class QueueMergeTests(unittest.TestCase):
         entry, = self.queue.entries
         self.assertEqual(entry["text"].count("[session-dns] task "), 2)
         self.assertIn(f"task {one['dispatch_id']} from a/lead", entry["text"])
-        self.assertTrue(entry["text"].endswith(f"\n\n[session-dns] task {two['dispatch_id']} from a/lead. "
+        self.assertTrue(entry["text"].endswith(f"\n\n{_ANOTHER}\n\n"
+                                              f"[session-dns] task {two['dispatch_id']} from a/lead. "
                                               f"Answer: session-dns reply {two['dispatch_id']} '<text>'. "
                                               "When finished: session-dns report --done '<summary>'.\n\ntwo"))
         self.assertEqual(two["merged_into"], one["dispatch_id"])

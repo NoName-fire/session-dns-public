@@ -250,8 +250,16 @@ class DshAdapter(HarnessAdapter):
                     and not _has_id(normalized_err.get("remoteCode"))
                 )
             )
+            message = str(normalized_err["error"])
+            if not unconfirmed and any(code in message for code in ("ENOENT", "ECONNREFUSED")):
+                # No bridge socket: the plugin is not loaded. Say what to do, not only what the socket said.
+                raise Error(
+                    "bridge_unavailable",
+                    "The DSH host or its session-dns bridge plugin is not running. Start DSH Desktop or Web with "
+                    f"the plugin enabled, then retry. ({message})", receipt=normalized_err, unconfirmed=False,
+                )
             raise Error(
-                "bridge_failed", normalized_err["error"], receipt=normalized_err,
+                "bridge_failed", message, receipt=normalized_err,
                 unconfirmed=unconfirmed,
             )
         receipt = _receipt_from(result.stdout)

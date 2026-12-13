@@ -2,6 +2,13 @@ import {randomUUID} from 'node:crypto';
 import {isAbsolute} from 'node:path';
 import {clientName, connect, RpcError} from './rpc.mjs';
 
+// What this bridge writes into a thread it creates (thread/start threadSource), so that it recognises the
+// thread later whatever originator the App Server recorded.
+const threadSource = 'session-dns';
+// Originators of threads created through the managed daemon by this toolchain. The App Server stamps new
+// threads with the name of the client that initialized it first, which is this bridge or the Python client.
+const ownOriginators = new Set([clientName, 'session-dns']);
+
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const defaultTimeoutMs = 30 * 60 * 1000;
 
@@ -35,7 +42,9 @@ async function resumeOrSelectQueue(rpc, threadId, desktopQueue) {
         typeof thread.path !== 'string' || !isAbsolute(thread.path)) {
       throw new Error('Desktop queue requires a matching persistent thread with an absolute rollout path');
     }
-    if (thread.originator !== clientName) {
+    // A thread of ours is resumed here. Any other unloaded thread belongs to the app that created it, which
+    // takes messages from the thread's queue once it loads the thread.
+    if (thread.threadSource !== threadSource && !ownOriginators.has(thread.originator)) {
       return 'desktop-queue';
     }
   }
@@ -178,7 +187,7 @@ export async function runBridge({
     if (action === 'new') {
       receipt.delivery = 'app-server';
       pendingWrite = 'thread/start';
-      const startParams = {ephemeral: false, cwd: cwd ?? process.cwd()};
+      const startParams = {ephemeral: false, cwd: cwd ?? process.cwd(), threadSource};
       if (model !== undefined) startParams.model = model.trim();
       if (effort !== undefined) startParams.config = {model_reasoning_effort: effort.trim()};
       const started = await rpc.request('thread/start', startParams);

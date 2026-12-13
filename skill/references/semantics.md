@@ -38,7 +38,7 @@
 - 提示行同一目标最多排一条：新提示发出前，若这个目标已有自己的提示还排在队列里，就改写其中最新的一条（回执 `queue_id`、`client_user_message_id` 沿用，`notice.merged` 为 `true`，`nudge` 结果里是 `merged`），其余仍在排队的旧提示删除。被合并的信件不再多一行。合并信件的提示也一样：`notice.rewritten` 说明排着的提示是否已改成最新的条数和发件人，提示已开始运行时为 `false`。
 - 对方 `check` 之后没有未读信件时，自己排着的提示行被撤回（已经开始的不动）；这次 `check` 没有读到新信也会撤，之前读过信而留下的提示不会再单独跑一个回合。被撤回的提示对应记录里的 `queue_id` 和 `client_user_message_id` 清空，投递状态不变：这样 `mark-read`、`ask` 和 `tree --live` 不会去等一个永远不会开始的回合，也不会把它报成 `queued-not-started`。
 - 提示在回合开始前读完信，就不该再开一个回合；同一目标也最多只有一条提示在等。三个层级，由适配器能力决定：可编辑队列（`supports_queue_edit`，Codex 和 DSH）是上面的改写和撤回；延迟提示（`supports_late_notice`，agy）由适配器自己持有提示，回合真正能开始时才向 session-dns 要提示文字，信已读完则不开回合，已有一条在等时新的并入它（回执 `notice.late`、`merged`），`wake_count` 在文字生成时才计一次，向 session-dns 询问失败时照常发出原来的文字；两者都没有的适配器照常发送。DSH 的队列项以请求 ID 作为 `queue_id`，只有已加载的桥接插件带有 `queue`、`queue-update`、`queue-delete` 三个动作（`health` 的 `actions` 列出）且会话有在线 agent 时才可编辑；插件较旧（宿主已加载旧版本，需要重新加载插件）、宿主离线或宿主报告队列为空值（未知，不等于空）时读不到队列，行为同改动之前，信被读完后可能留下一条过期提示。经前端键入的提示在每个前端键入之前再看一次信是否已读，宿主在自己的空闲等待之后也会再看（接受 `due` 回调的宿主），已读则什么也不键入，回执为 `stored` 并带 `notice.withdrawn`。原生队列拒绝后改走前端时，先改写或删除队列里自己排的提示，保证只剩一条。
-- 同一发件人（同一 `from_harness`、`from_native_id` 和来源机器；没有身份的发件人从不合并）给同一目标连发 `inline` 全文时（`send`、`reply` 和 `report` 都算），若前一条还排在队列里，后一条（带自己的 `[session-dns]` 头）追加到那一队列项的文本后，用空行隔开。新记录为 `queued`，`queue_id` 和 `client_user_message_id` 与前一条相同，回执带 `merged_into`（最先建立该队列项的那条消息的 ID）。因此按 `client_user_message_id` 找回合、`mark-read` 和 `dispatches` 对两条都有效。不合并的情形：任何一方是问题（`--kind question`，包括 `ask`）、`--wait`、`--notify`、合并后超过 4000 字符、队列项已开始或已不在、改写失败、其他机器代发的消息；这些都照常单独排队。
+- 同一发件人（同一 `from_harness`、`from_native_id` 和来源机器；没有身份的发件人从不合并）给同一目标连发 `inline` 全文时（`send`、`reply` 和 `report` 都算），若前一条还排在队列里，后一条（带自己的 `[session-dns]` 头）追加到那一队列项的文本后，中间隔一行 `[session-dns] Another message from the same sender follows. Handle each message, not only the last.`，免得对方只处理最后一条。新记录为 `queued`，`queue_id` 和 `client_user_message_id` 与前一条相同，回执带 `merged_into`（最先建立该队列项的那条消息的 ID）。因此按 `client_user_message_id` 找回合、`mark-read` 和 `dispatches` 对两条都有效。不合并的情形：任何一方是问题（`--kind question`，包括 `ask`）、`--wait`、`--notify`、合并后超过 4000 字符、队列项已开始或已不在、改写失败、其他机器代发的消息；这些都照常单独排队。
 - `note` 不提示、不开启回合，以 `wake`、`stored` 入库，计入 `unread`。
 - 结果为 `unknown` 的提示可能已送达，不会自动重发。
 - 有身份的会话发出的 `inline` 任务开头有一行 `[session-dns] task <ID> from <发件人>`，写明回复和汇报的命令。`spawn` 的首条任务用自己的前言，`--no-preamble` 时原样发送。
@@ -76,6 +76,7 @@
   - 消息以存信方式送达（过长，或对方不支持排队）时只认 `reply`；对方读到这条信之前结束的回合与它无关，结果是 `stalled` 加 `no-reply-yet`。
   - 宿主没有确认是否收下消息时结果是 `unknown` 加 `delivery-unconfirmed`，用同一个键再看；只有明确拒收才是 `failed`。
   - 别的进程（Desktop 或终端）持有 Codex 会话时，正在跑的回合在记录里显示为被打断且没有结束时间；一天之内的这种回合按进行中处理。
+  - 启用 Desktop 队列时，没加载的 Codex 会话分两种：session-dns 自己建的会话由受管 daemon 重新加载并立刻开始回合，其余的只排进队列，等创建它的应用（Desktop）加载后消费。自己建的会话靠建会话时写入的 `threadSource: session-dns` 识别，早先建的按 originator（`waystone-codex-bridge` 或 `session-dns`）识别；daemon 给新会话记的 originator 是它启动后第一个连接的客户端名，所以不能只靠它。
   - `ask` 得出不会再变的结论后，这条消息不再出现在 `tree` 的 `in_flight` 里。
 - 监督进程（其他机器上的目标由跟进进程）最长观察 24 小时。结束后若目标没有能到达发件人的汇报或回复，发件人收到一封 `settled` 信件，写明状态、观察位置、消息是否仍未读和末条可见消息。
 - 无法观察时只发一封信，说明不会再有停下通知。每条消息最多一封 `settled`（幂等键 `settled-<dispatch>`），停在审批时一封提醒（`blocked-<dispatch>`）。
