@@ -589,6 +589,106 @@ class ClaudeTurnTests(ClaudeTurnCase):
             self.assertIsNone(Config.from_env().claude)
 
 
+class ClaudeProcessStateTests(ClaudeTurnCase):
+    """The state of a session session-dns did not create, from the process file of the Claude Code process that
+    has it open: shown by tree --live and live cards, never used to judge a turn's end."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = Config(str(self.registry), "test", "/missing/view", "/missing/bridge", "/missing/sock",
+                             claude=str(self.executable), hosts="")
+        self.adapter = adapters_for(self.config)["claude"]
+        self.processes = self.home / claude.PROCESSES
+        self.processes.mkdir()
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        self.dead = dead.pid
+        self.sessions = {name: str(uuid4()) for name in ("busy", "idle", "waiting", "dead", "odd", "closed")}
+
+    def write(self, name, pid, status, **extra):
+        process = {"pid": pid, "sessionId": self.sessions[name], "kind": "interactive", "entrypoint": "cli",
+                   "status": status, "statusUpdatedAt": 1000, "messagingSocketPath": "/canary/socket",
+                   "name": "canary-name", "cwd": "/canary/cwd", **extra}
+        (self.processes / f"{name}.json").write_text(json.dumps(process), encoding="utf-8")
+
+    def fixtures(self):
+        self.write("busy", os.getpid(), "busy", entrypoint="claude-desktop")
+        self.write("idle", os.getpid(), "idle")
+        self.write("waiting", os.getpid(), "waiting", waitingFor="input needed")
+        self.write("dead", self.dead, "busy")
+        self.write("odd", os.getpid(), "thinking")
+        (self.processes / "malformed.json").write_text('{"pid": ', encoding="utf-8")
+        (self.processes / "list.json").write_text("[1, 2]", encoding="utf-8")
+
+    def test_process_files_map_to_live_states(self):
+        self.fixtures()
+        scan = {}
+        with patch.object(claude, "_process_files", wraps=claude._process_files) as read:
+            seen = {name: self.adapter.observe(session, scan) for name, session in self.sessions.items()}
+        # One read of the directory for every session of the run.
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual({name: item and item["state"] for name, item in seen.items()},
+                         {"busy": "live:running", "idle": "live:idle", "waiting": "live:blocked", "dead": None,
+                          "odd": None, "closed": None})
+        self.assertEqual(seen["busy"]["source"], claude.PROCESS_SOURCE)
+        self.assertIn("claude-desktop", seen["busy"]["reason"])
+        self.assertIn("input needed", seen["waiting"]["reason"])
+        self.assertNotIn("canary", json.dumps(seen))
+        # Still not a probe: wait, the supervisor and delivery do not judge by it.
+        self.assertFalse(self.adapter.session_supports(self.sessions["busy"], "probe"))
+        self.assertEqual(self.adapter.probe(self.sessions["busy"])["state"], "unknown")
+        # Two live processes with one session open: the newest status wins.
+        self.write("idle", os.getpid(), "idle", statusUpdatedAt=1000, sessionId=self.sessions["busy"])
+        self.assertEqual(self.adapter.observe(self.sessions["busy"], {})["state"], "live:running")
+        self.write("idle", os.getpid(), "idle", statusUpdatedAt=2000, sessionId=self.sessions["busy"])
+        self.assertEqual(self.adapter.observe(self.sessions["busy"], {})["state"], "live:idle")
+
+    def test_too_many_files_or_none_say_nothing(self):
+        self.assertIsNone(self.adapter.observe(self.sessions["busy"], {}))
+        self.fixtures()
+        with patch.object(claude, "MAX_PROCESSES", 3):
+            self.assertIsNone(self.adapter.observe(self.sessions["busy"], {}))
+        self.assertIsNone(self.adapter.observe("not-a-uuid", {}))
+        # A session session-dns created keeps its own probe.
+        session = self.adapter.spawn(str(self.cwd))["threadId"]
+        self.processes.joinpath("busy.json").write_text(json.dumps(
+            {"pid": os.getpid(), "sessionId": session, "status": "busy"}), encoding="utf-8")
+        self.assertIsNone(self.adapter.observe(session, {}))
+
+    def test_tree_and_cards_show_the_state_and_front_ends_fill_in(self):
+        from session_dns.service import Service
+
+        self.fixtures()
+        service = Service(self.config, self_ref=f"claude:{self.sessions['idle']}")
+        self.addCleanup(service.close)
+        service.group_create("room", [str(self.cwd)])
+        for name in ("idle", "busy", "waiting", "dead", "closed"):
+            service.join(f"room/{name}", f"claude:{self.sessions[name]}")
+        shown = type("Pane", (), {"name": "herdr", "WINDOW": "pane", "located_state": lambda self, where: "working",
+                                  "locate": lambda self, native, recorded=None: {"pane_id": "p_1"}
+                                  if native.native_id == closed else None})()
+        closed = self.sessions["closed"]
+        service.hosts = [shown]
+        with patch.object(claude, "_process_files", wraps=claude._process_files) as read:
+            rows = {node["ref"]: node for node in service.tree(live=True)["roots"]}
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual({ref: (row["state"], row["source"]) for ref, row in rows.items()}, {
+            "room/idle": ("live:idle", claude.PROCESS_SOURCE), "room/busy": ("live:running", claude.PROCESS_SOURCE),
+            "room/waiting": ("live:blocked", claude.PROCESS_SOURCE), "room/dead": ("unknown", "claude"),
+            "room/closed": ("live:running", "herdr")})
+        self.assertEqual(rows["room/waiting"]["blocked"]["reason_code"], "needs-input")
+        self.assertIn("input needed", rows["room/waiting"]["blocked"]["evidence"])
+        self.assertEqual(rows["room/closed"]["shown"], "herdr p_1")
+        # Live cards: status --live and whoami --live, with one read for all of them.
+        with patch.object(claude, "_process_files", wraps=claude._process_files) as read:
+            cards = {card["alias"]: card for card in service.status("@room", live=True)["members"]}
+            mates = {card["alias"]: card for card in service.whoami(live=True)["teammates"]}
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual((cards["busy"]["state"], cards["busy"]["source"]), ("live:running", claude.PROCESS_SOURCE))
+        self.assertEqual(mates["waiting"]["state"], "live:blocked")
+        self.assertNotEqual(cards["dead"]["state"], "live:running")
+
+
 class ClaudeCliTests(ClaudeTurnCase):
     def cli(self, *args, expected=0, caller=None):
         env = {**os.environ, "SESSION_DNS_DB": str(self.registry), "SESSION_DNS_HOST": "fixture-host",

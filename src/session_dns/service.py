@@ -314,6 +314,34 @@ def _can(adapter, native_id, capability):
     return getattr(adapter, f"supports_{capability}", False)
 
 
+def _observed(adapter, native_id, scan):
+    """What adapter observes of a session it cannot probe (HarnessAdapter.observe), or None. Never raises."""
+    if not isinstance(adapter, HarnessAdapter):
+        return None
+    try:
+        seen = adapter.observe(native_id, scan)
+    except Exception:  # noqa: BLE001 - an observation is best effort.
+        return None
+    return seen if isinstance(seen, dict) and seen.get("state") in _LIVE else None
+
+
+# What a front-end shows, in the words of tree --live states.
+_SHOWN_STATES = {"working": "live:running", "idle": "live:idle", "blocked": "live:blocked"}
+
+
+def _host_state(located):
+    """The state the first front-end that located a session shows in that answer, or None."""
+    for host, where in located:
+        try:
+            state = _SHOWN_STATES.get(host.located_state(where))
+        except Exception:  # noqa: BLE001 - a host is best effort.
+            state = None
+        if state:
+            return {"state": state, "source": host.name, "reason": f"Shown as {state.removeprefix('live:')} "
+                                                                   f"in {host.name}."}
+    return None
+
+
 def _mailbox(adapter):
     """Whether the adapter stands for an application mailbox: mail to it is stored for its application to
     read, and nothing about it is a session (no turn, notice, front-end or transcript)."""
@@ -941,7 +969,10 @@ class Service:
                 pass
         return data
 
-    def _enrich(self, member, live, reader, probe=None):
+    def _enrich(self, member, live, reader, probe=None, scan=None):
+        """A member's card. live adds the harness's state: probe when given (wait passes what it saw), else
+        the adapter's probe, or for a session it cannot probe what it observes (scan is shared by the cards of
+        one command)."""
         state = {"state": "unknown", "source": "session-view", "reason": "No recent transcript timestamp."}
         try:
             meta = self._metadata(member, reader)
@@ -953,8 +984,12 @@ class Service:
             state.update(state="recent", reason="Transcript activity within the last 24 hours.")
         if live:
             if probe is None:
+                adapter = self.adapters[member["harness"]]
+                if not _can(adapter, member["native_id"], "probe"):
+                    probe = _observed(adapter, member["native_id"], {} if scan is None else scan)
+            if probe is None:
                 try:
-                    probe = self.adapters[member["harness"]].probe(member["native_id"])
+                    probe = adapter.probe(member["native_id"])
                 except Error as exc:
                     probe = {"state": "unknown", "reason": exc.message, "source": member["harness"]}
             if probe["state"] != "unknown":
@@ -1196,7 +1231,9 @@ class Service:
         with self.store.snapshot():
             members = self._status_members(ref)
             unread = [self._unread(m["harness"], m["native_id"]) for m in members]
-        return {"members": [{**self._enrich(m, live, reader), "unread": count} for m, count in zip(members, unread)]}
+        scan = {}
+        return {"members": [{**self._enrich(m, live, reader, scan=scan), "unread": count}
+                            for m, count in zip(members, unread)]}
 
     def _status_members(self, ref):
         if ref is None:
@@ -1218,8 +1255,10 @@ class Service:
             peers = [m for m in self.store.members(group["id"]) if m["id"] != member["id"]]
             unread = self._unread(member["harness"], member["native_id"])
             peer_unread = [self._unread(m["harness"], m["native_id"]) for m in peers]
+        scan = {}
         return {"self": {**member, "scopes": member["scopes"] or group["scopes"], "unread": unread},
-                "teammates": [{**self._enrich(m, live, reader), "unread": count} for m, count in zip(peers, peer_unread)],
+                "teammates": [{**self._enrich(m, live, reader, scan=scan), "unread": count}
+                              for m, count in zip(peers, peer_unread)],
                 "other_groups": others}
 
     def _unread(self, harness, native_id):
@@ -2700,30 +2739,9 @@ class Service:
             roots = [nodes[root["id"]]]
         if live:
             reader = self._reader()
+            scan = {}
             for m in members:
                 adapter = self.adapters.get(m["harness"])
-                probe = {"state": "unknown"}
-                if adapter is not None and _can(adapter, m["native_id"], "probe"):
-                    try:
-                        probe = adapter.probe(m["native_id"])
-                    except Error as exc:
-                        probe = {"state": "unknown", "reason": exc.message}
-                nodes[m["id"]]["state"] = probe.get("state", "unknown")
-                # What reported the state; a harness that could not say leaves it to the transcript's time.
-                nodes[m["id"]]["source"] = probe.get("source") or m["harness"]
-                try:
-                    meta = self._metadata(m, reader)
-                except (Error, OSError, sqlite3.Error):
-                    meta = {}
-                nodes[m["id"]]["last_active"] = meta.get("last_active")
-                turns = {}
-                ended = self._ended_turns(m, probe.get("state") in ("live:idle", "live:loaded"),
-                                          nodes[m["id"]]["in_flight"], turns)
-                if ended:
-                    nodes[m["id"]]["in_flight"] = [item for item in nodes[m["id"]]["in_flight"]
-                                                   if item["dispatch_id"] not in ended]
-                    self._close(Native(m["harness"], m["native_id"]), ended)
-                nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"], turns)
                 native = Native(m["harness"], m["native_id"])
                 found, located = [], []
                 for host in self._hosts_for(native):
@@ -2733,10 +2751,36 @@ class Service:
                         where = None
                     if where:
                         found.append(_shown(host.name, where))
-                        located.append((host.name, where))
+                        located.append((host, where))
+                probe = {"state": "unknown"}
+                if adapter is not None and _can(adapter, m["native_id"], "probe"):
+                    try:
+                        probe = adapter.probe(m["native_id"])
+                    except Error as exc:
+                        probe = {"state": "unknown", "reason": exc.message}
+                # Only a probe ends turns below; a state that is only shown does not.
+                at_rest = probe.get("state") in ("live:idle", "live:loaded")
+                if probe.get("state", "unknown") == "unknown":
+                    probe = _observed(adapter, m["native_id"], scan) or _host_state(located) or probe
+                nodes[m["id"]]["state"] = probe.get("state", "unknown")
+                # What reported the state; a harness that could not say leaves it to the transcript's time.
+                nodes[m["id"]]["source"] = probe.get("source") or m["harness"]
+                try:
+                    meta = self._metadata(m, reader)
+                except (Error, OSError, sqlite3.Error):
+                    meta = {}
+                nodes[m["id"]]["last_active"] = meta.get("last_active")
+                turns = {}
+                ended = self._ended_turns(m, at_rest, nodes[m["id"]]["in_flight"], turns)
+                if ended:
+                    nodes[m["id"]]["in_flight"] = [item for item in nodes[m["id"]]["in_flight"]
+                                                   if item["dispatch_id"] not in ended]
+                    self._close(native, ended)
+                nodes[m["id"]]["blocked"] = self._blocked_at(m, probe, nodes[m["id"]]["in_flight"], turns)
                 if found:
                     nodes[m["id"]]["shown"] = ", ".join(found)
-                nodes[m["id"]]["project"], nodes[m["id"]]["open"] = self._opened(m, meta, located)
+                nodes[m["id"]]["project"], nodes[m["id"]]["open"] = self._opened(
+                    m, meta, [(host.name, where) for host, where in located])
         if subagents:
             _attach_subagents(roots, members, nodes)
         return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots}

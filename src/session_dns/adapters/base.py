@@ -54,6 +54,12 @@ class HarnessAdapter:
             "reason": f"{self.harness} exposes transcript metadata only.",
         }
 
+    def observe(self, native_id: str, scan: dict):
+        """A probe-shaped state for a session this adapter cannot probe, read from what the harness leaves on
+        disk, or None when it cannot say. Shown by tree --live and live status cards only: wait, the supervisor
+        and delivery never judge by it. scan is shared by one command's members, so a directory is read once."""
+        return None
+
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
     ) -> dict:

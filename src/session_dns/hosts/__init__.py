@@ -55,6 +55,11 @@ class Host:
         host records them, so a later process (a remote probe) can tell a closed window from one never shown."""
         return None
 
+    def located_state(self, where):
+        """The state ("working", "idle" or "blocked") that the answer of locate already shows, or None. No
+        new call to the front-end."""
+        return None
+
     def state(self, native, recorded=None):
         """Read-only: "working", "idle", "blocked" (waiting at a dialog) or "gone" (it showed the session
         earlier, in this process or by a recorded location, and no longer does), or None when this host does

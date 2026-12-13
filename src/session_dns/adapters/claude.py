@@ -45,9 +45,13 @@ _PRIVATE_BLOCK = re.compile(
 CLI_SOURCE = "session-dns.claude-cli"
 SPAWN_TIMEOUT = 180
 # Relative to the Claude configuration directory: each running Claude Code process (interactive, desktop app or
-# claude -p) keeps <pid>.json there with its sessionId, and removes it when it exits.
+# claude -p) keeps <pid>.json there with its sessionId. A file can outlive its process, so only a live pid counts.
 PROCESSES = "sessions"
 MAX_PROCESSES = 4096
+# The state an open session's process file reports, for tree --live and status cards. The file and its status
+# values are Claude Code's own, unpublished: anything else, and a session no live process has open, says nothing.
+PROCESS_SOURCE = "claude-code.process"
+_PROCESS_STATES = {"busy": "live:running", "idle": "live:idle", "waiting": "live:blocked"}
 # Variables that tell a process which session runs it. A turn session-dns starts is a session of its own: it
 # must not inherit the caller's identity, or the identity, entry point and host connection (messaging socket and
 # its token, the desktop app's host session) of a Claude Code session that runs session-dns. CLAUDE_CODE_*
@@ -98,6 +102,28 @@ class ClaudeAdapter(DetachedTurns):
         if self._open_elsewhere(session):
             reason += " It is open in another Claude Code process."
         return {"state": "live:idle", "source": CLI_SOURCE, "reason": reason}
+
+    def observe(self, native_id: str, scan: dict):
+        """The state of a session session-dns did not create, as the live Claude Code process that has it open
+        reports it in its process file, or None when no such process says (see HarnessAdapter.observe). Not a
+        probe: wait and the supervisor do not judge a turn's end by it."""
+        session = _session_id(native_id)
+        if not session or self._owned(session):
+            return None
+        if "claude.processes" not in scan:
+            scan["claude.processes"] = _processes()
+        found = [process for process in scan["claude.processes"] or () if process["sessionId"] == session]
+        if not found:
+            return None
+        # Two processes with one session open: the one that changed its status last.
+        process = max(found, key=lambda item: item["updated"])
+        state = _PROCESS_STATES.get(process["status"])
+        if state is None:
+            return None
+        reason = f"Its Claude Code process ({process['entrypoint'] or 'unknown entry point'}) reports {process['status']}"
+        if state == "live:blocked" and process["waitingFor"]:
+            reason += f": {process['waitingFor']}"
+        return {"state": state, "source": PROCESS_SOURCE, "reason": reason + "."}
 
     def spawn(
         self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
@@ -169,26 +195,58 @@ class ClaudeAdapter(DetachedTurns):
         configuration directory's process files; a file whose process is gone does not count."""
         if self.running(session):
             return False
-        try:
-            directory = _config_home() / PROCESSES
-            with os.scandir(directory) as entries:
-                for count, entry in enumerate(entries, 1):
-                    if count > MAX_PROCESSES:
-                        # Too many to read: assume it is open rather than risk a second writer.
-                        return True
-                    if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                        continue
-                    try:
-                        with open(entry.path, "rb") as file:
-                            process = json.loads(file.read(1 << 16))
-                    except (OSError, ValueError):
-                        continue
-                    if (isinstance(process, dict) and process.get("sessionId") == session
-                            and _alive(process.get("pid"))):
-                        return True
-        except (OSError, Error):
-            return False
-        return False
+        processes = _process_files()
+        if processes is None:
+            # Too many to read: assume it is open rather than risk a second writer.
+            return True
+        return any(process.get("sessionId") == session and _alive(process.get("pid")) for process in processes)
+
+
+def _process_files():
+    """The parsed process files of the configuration directory, or None when it holds more than MAX_PROCESSES
+    entries. A file that cannot be read or parsed is left out, and so is a directory that cannot be read."""
+    found = []
+    try:
+        with os.scandir(_config_home() / PROCESSES) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > MAX_PROCESSES:
+                    return None
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    with open(entry.path, "rb") as file:
+                        process = json.loads(file.read(1 << 16))
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if isinstance(process, dict):
+                    found.append(process)
+    except (OSError, Error):
+        return []
+    return found
+
+
+_LABEL = re.compile(r"[A-Za-z0-9][\w .:-]{0,63}")
+
+
+def _processes():
+    """What each live Claude Code process reports about the session it has open: a list of {"sessionId",
+    "status", "updated", "entrypoint", "waitingFor"}, or None when the files are too many to read. Only short
+    plain words are kept from the file; its paths, names and sockets are never read out."""
+    files = _process_files()
+    if files is None:
+        return None
+    found = []
+    for process in files:
+        session, status = _session_id(process.get("sessionId")), process.get("status")
+        if not session or status not in _PROCESS_STATES or not _alive(process.get("pid")):
+            continue
+        updated = process.get("statusUpdatedAt")
+        labels = [value if isinstance(value, str) and _LABEL.fullmatch(value) else None
+                  for value in (process.get("entrypoint"), process.get("waitingFor"))]
+        found.append({"sessionId": session, "status": status, "entrypoint": labels[0], "waitingFor": labels[1],
+                      "updated": updated if isinstance(updated, (int, float)) and not isinstance(updated, bool)
+                      else 0})
+    return found
 
 
 def _session_id(value):

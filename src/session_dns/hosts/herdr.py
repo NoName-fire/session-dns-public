@@ -92,6 +92,9 @@ class HerdrHost(Host):
     def location(self, where):
         return {key: where[key] for key in ("pane_id", "session") if where.get(key)} or None
 
+    def located_state(self, where):
+        return self._STATES.get((where or {}).get("agent_status"))
+
     def state(self, native, recorded=None):
         where, complete = self._scan(native, recorded)
         if where:
