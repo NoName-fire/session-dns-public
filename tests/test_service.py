@@ -53,6 +53,47 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, code)
         return ctx.exception.details
 
+    def test_status_reads_transcripts_side_by_side(self):
+        """Each member's transcript facts cost two session-view runs. A command that shows several members
+        fetches them at once, uses each result once, and keeps one member's failure to that member."""
+        for alias in ("w2", "w3", "w4"):
+            self.service.join(f"a/{alias}", f"codex:{alias}")
+        both_running, calls = Event(), []
+        records = {}
+
+        def info(target, scope=None):
+            calls.append(("info", target))
+            if len({t for kind, t in calls if kind == "info"}) > 1:
+                both_running.set()
+            if target == "codex:w3":
+                raise Error("session_not_found", "No such session.")
+            # Fails unless another member's fetch started while this one was still waiting.
+            self.assertTrue(both_running.wait(10), "fetches ran one after another")
+            record = self.path / (target.replace(":", "-") + ".jsonl")
+            record.write_text("x", encoding="utf-8")
+            records[target] = record
+            return {"path": str(record), "last_time": "2026-12-14T00:00:00Z", "cwd": str(self.a)}
+
+        def read(target, last=None, scope=None):
+            calls.append(("read", target))
+            return {"path": str(records[target]), "messages": [{"text": f"last words of {target}"}]}
+
+        self.service.view.info.side_effect = info
+        self.service.view.read.side_effect = read
+        cards = {card["alias"]: card for card in self.service.status("@a")["members"]}
+        self.assertEqual(cards["worker"]["snippet"], "last words of codex:worker")
+        self.assertEqual(cards["w4"]["snippet"], "last words of codex:w4")
+        self.assertEqual(cards["w3"]["reason"], "No such session.")
+        self.assertIsNone(cards["w3"]["snippet"])
+        fetched = sorted(target for kind, target in calls if kind == "info")
+        self.assertEqual(fetched, ["agy:lead", "codex:w2", "codex:w3", "codex:w4", "codex:worker"])
+        self.assertEqual(self.service._fetched, {})
+        # What was fetched is cached like a fetch made in turn: a second look within the minute reads nothing,
+        # except for the member whose fetch failed.
+        calls.clear()
+        self.service.status("@a")
+        self.assertEqual(calls, [("info", "codex:w3")])
+
     def test_routing_alias_and_history(self):
         self.assertEqual(self.service.resolve("worker")["id"], self.worker["id"])
         other = self.open("agy:unknown")

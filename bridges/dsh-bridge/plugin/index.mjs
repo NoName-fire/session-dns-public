@@ -1,8 +1,10 @@
 /** Local-only DSH bridge Cordis Host plugin: reuses the active host, never opens a second session writer. */
+import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import {dirname, isAbsolute, resolve} from 'node:path';
+import os from 'node:os';
+import {delimiter, dirname, isAbsolute, join, resolve} from 'node:path';
 import {
   defaultSocketPath, extractAssistantText, parseSessionId,
   turnEndKind, turnEndMessage, turnOfRequest, validateRequestId, validateSocketPath,
@@ -17,6 +19,16 @@ const QUEUE_ITEM_GONE = 'session/queue-item-not-found';
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const PRE_REQUEST_TIMEOUT_MS = 10_000;
+// The session-dns tools this plugin registers in DSH are named with this prefix.
+export const TOOL_PREFIX = 'session_dns_';
+// One call's limit inside session-dns, and DSH's own deadline for the tool a little above it.
+const TOOL_CALL_SECONDS = 240;
+const TOOL_TIMEOUT_MS = (TOOL_CALL_SECONDS + 30) * 1000;
+const TOOL_LIST_TIMEOUT_MS = 20_000;
+const MAX_TOOL_OUTPUT_BYTES = 4 * 1024 * 1024;
+// After the request to end, how long a session-dns process has before it is killed. It needs a few seconds to
+// end the command it started.
+const TOOL_STOP_GRACE_MS = 8_000;
 
 function readConfiguredSocket() {
   if (process.env.DSH_BRIDGE_SOCKET?.trim()) return process.env.DSH_BRIDGE_SOCKET.trim();
@@ -723,8 +735,154 @@ export async function bindSocket(server, socketPath) {
   });
 }
 
-export async function apply(ctx) {
+/** The session-dns command as [program, ...arguments]: the plugin's `sessionDns` setting, SESSION_DNS_COMMAND,
+ * the generated config/paths.json, then `session-dns` on PATH or in ~/.local/bin. Undefined when none is found. */
+export function sessionDnsCommand(config, env = process.env) {
+  const given = config?.sessionDns ?? env.SESSION_DNS_COMMAND;
+  if (Array.isArray(given) && given.length && given.every(word => typeof word === 'string' && word)) return [...given];
+  if (typeof given === 'string' && given.trim()) return [given.trim()];
+  try {
+    const paths = JSON.parse(fs.readFileSync(new URL('../config/paths.json', import.meta.url), 'utf8'));
+    if (typeof paths?.sessionDns === 'string' && paths.sessionDns.trim()) return [paths.sessionDns.trim()];
+  } catch { /* no generated config */ }
+  const places = [...(env.PATH ?? '').split(delimiter).filter(Boolean), join(os.homedir(), '.local', 'bin')];
+  for (const place of places) {
+    const candidate = join(place, 'session-dns');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return [candidate];
+    } catch { /* next */ }
+  }
+  return undefined;
+}
+
+/** Run session-dns once: resolves {code, stdout, stderr}. Ends the child when `signal` aborts or `timeoutMs` passes. */
+function runSessionDns(command, args, {input = '', signal, timeoutMs} = {}) {
+  return new Promise((resolveRun, rejectRun) => {
+    // A session-dns that inherits another harness's session variables would name the wrong caller.
+    const env = {...process.env};
+    for (const name of ['CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'ANTIGRAVITY_CONVERSATION_ID', 'DSH_SESSION_ID']) {
+      delete env[name];
+    }
+    if (signal?.aborted) {
+      rejectRun(new Error('session-dns: the call was cancelled before it started.'));
+      return;
+    }
+    const child = spawn(command[0], [...command.slice(1), ...args], {env, stdio: ['pipe', 'pipe', 'pipe']});
+    const chunks = {stdout: [], stderr: []};
+    let size = 0;
+    let settled = false;
+    let killer;
+    // SIGTERM lets `mcp call` end the command it started; a process that ignores it is killed.
+    const stop = () => {
+      try { child.kill('SIGTERM'); } catch { /* gone */ }
+      killer ??= setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, TOOL_STOP_GRACE_MS);
+    };
+    const timer = timeoutMs ? setTimeout(stop, timeoutMs) : undefined;
+    signal?.addEventListener?.('abort', stop, {once: true});
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killer);
+      signal?.removeEventListener?.('abort', stop);
+      fn(value);
+    };
+    for (const name of ['stdout', 'stderr']) {
+      child[name].on('data', chunk => {
+        size += chunk.length;
+        if (size > MAX_TOOL_OUTPUT_BYTES) stop();
+        else chunks[name].push(chunk);
+      });
+    }
+    child.on('error', error => finish(rejectRun, error));
+    child.on('close', code => finish(resolveRun, {
+      code, stdout: Buffer.concat(chunks.stdout).toString('utf8'), stderr: Buffer.concat(chunks.stderr).toString('utf8'),
+    }));
+    child.stdin.on('error', () => { /* the child ended before reading */ });
+    child.stdin.end(input);
+  });
+}
+
+/** One DSH tool for one session-dns tool. The caller is the session whose agent runs the call, as DSH names it. */
+export function sessionDnsTool(command, tool, run = runSessionDns) {
+  // No `self`: the host names the caller, and `mcp call --self` refuses a call that names another.
+  const {self: _self, ...properties} = tool.inputSchema?.properties ?? {};
+  const parameters = {...tool.inputSchema, properties};
+  if (Array.isArray(parameters.required)) parameters.required = parameters.required.filter(name => name !== 'self');
+  return {
+    name: `${TOOL_PREFIX}${tool.name}`,
+    description: tool.description ?? '',
+    parameters,
+    output: {
+      schema: {type: 'object', properties: {text: {type: 'string'}}, required: ['text'], additionalProperties: false},
+      render: (_args, value) => [{type: 'text', text: value.text}],
+    },
+    timeoutMs: TOOL_TIMEOUT_MS,
+    async execute(args, exec) {
+      const sessionId = exec?.agent?.session?.header?.id;
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('session-dns: this call has no DSH session.');
+      const done = await run(command, ['mcp', 'call', tool.name, '--self', `dsh:${sessionId}`,
+        '--call-timeout', String(TOOL_CALL_SECONDS)], {
+        input: JSON.stringify(args ?? {}), signal: exec.signal, timeoutMs: TOOL_TIMEOUT_MS,
+      });
+      let answer;
+      try {
+        answer = JSON.parse(done.stdout);
+      } catch {
+        throw new Error((done.stderr || done.stdout).trim() || `session-dns ended with status ${done.code}.`);
+      }
+      if (typeof answer?.text !== 'string') throw new Error('session-dns returned no text.');
+      // DSH records a thrown error as the tool's failed result, with this text.
+      if (answer.isError) throw new Error(answer.text);
+      return {text: answer.text};
+    },
+  };
+}
+
+/** Ask session-dns for its tools and register each in DSH. Resolves a function that removes them; registers
+ * nothing (and says why in the log) when session-dns is missing or too old to list tools. */
+export async function registerSessionDnsTools(ctx, config, run = runSessionDns, signal = undefined) {
+  const command = sessionDnsCommand(config);
+  if (!command) {
+    ctx.logger?.info?.('dsh-bridge: no session-dns command found; its tools are not registered');
+    return () => {};
+  }
+  let listed;
+  try {
+    const done = await run(command, ['mcp', 'tools'], {timeoutMs: TOOL_LIST_TIMEOUT_MS, signal});
+    listed = JSON.parse(done.stdout).tools;
+    if (!Array.isArray(listed)) throw new Error('no tool list');
+  } catch (error) {
+    ctx.logger?.warn?.(`dsh-bridge: ${command[0]} listed no tools (${error?.message ?? error}); none registered`);
+    return () => {};
+  }
+  const disposers = [];
+  const dispose = () => { while (disposers.length) { try { disposers.pop()(); } catch { /* ignore */ } } };
+  try {
+    for (const tool of listed) {
+      if (typeof tool?.name !== 'string' || typeof tool.inputSchema !== 'object') continue;
+      const registered = ctx.tools.register(sessionDnsTool(command, tool, run));
+      if (typeof registered === 'function') disposers.push(registered);
+    }
+  } catch (error) {
+    dispose();
+    ctx.logger?.warn?.(`dsh-bridge: session-dns tools were not registered: ${error?.message ?? error}`);
+  }
+  return dispose;
+}
+
+export async function apply(ctx, config) {
   const socketPath = readConfiguredSocket();
+  // The tools need DSH's tool registry; the bridge itself does not, so a host without one still gets the socket.
+  if (config?.tools !== false && typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], async inner => {
+      // Unloading the plugin while session-dns is still listing ends that listing.
+      const listing = new AbortController();
+      inner.effect(() => () => listing.abort());
+      await inner.effect(async () => registerSessionDnsTools(inner, config, undefined, listing.signal));
+    });
+  }
   await ctx.effect(async () => {
     const server = createBridgeServer(ctx);
     await bindSocket(server, socketPath);

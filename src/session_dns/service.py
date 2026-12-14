@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -226,6 +227,8 @@ _WAKE_TIMEOUT = 6 * 3600.0
 _WAKE_INTERVAL = 5.0
 _WAKE_ADAPTER_PAUSE = 60.0
 _UNREAD = "host=? AND target_harness=? AND target_native_id=? AND form='wake' AND read_at IS NULL"
+# How many members' transcripts one command reads at a time.
+_WARM_WORKERS = 10
 # How long join, parent, leave, group archive and spawn's registration wait for deliveries in progress.
 _ROUTING_WAIT = 30.0
 # How many characters of a message's first line check --brief shows.
@@ -285,7 +288,7 @@ _MARKER = ("import sys; sys.path.insert(0, sys.argv[1]); "
            "from session_dns.service import _mark_main; sys.exit(_mark_main())")
 # What this build understands, as `version` reports it. Another machine needs the remote features.
 # teams: staff, audit, digest, charter, spawn --worktree/--base/--charter, send @room, check --brief/--id.
-FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox", "remote-spawn", "teams")
+FEATURES = ("mailbox", "front-end-hosts", "remote-send", "outbox", "remote-spawn", "teams", "mcp")
 _REMOTE_FEATURES = ("remote-send", "outbox", "remote-spawn")
 # Commands `on MACHINE --` may run there.
 _REMOTE_READABLE = ("status", "tree", "read", "search", "resolve", "whoami", "dispatches", "inbox", "digest",
@@ -579,6 +582,8 @@ class Service:
         self.helper = False
         # The clock of the supervisor's and the follower's polls, and the follower's back-off; tests replace them.
         self.clock, self.sleep, self.backoff = time.monotonic, time.sleep, _backoff
+        # Transcript facts _warm fetched ahead of the _metadata calls that use them, by (harness, native ID).
+        self._fetched = {}
 
     @property
     def store(self):
@@ -1044,8 +1049,30 @@ class Service:
             return {"last_active": page["last_time"],
                     "snippet": _clean_snippet(messages[0]["text"]) if messages else None,
                     "cwd": page.get("cwd"), "path": page.get("path")}
-        db = self.store.db
-        cached = db.execute("SELECT * FROM metadata_cache WHERE member_id=?", (member["id"],)).fetchone()
+        cached = self._cached_metadata(member)
+        if cached is not None:
+            return cached
+        fetched = self._fetched.pop((member["harness"], member["native_id"]), None)
+        if fetched is None:
+            fetched = self._fetch_metadata(member, reader)
+        elif isinstance(fetched, BaseException):
+            raise fetched
+        data, stamp = fetched
+        if stamp and not self.readonly and member.get("id") is not None:
+            path, mtime_ns, size = stamp
+            try:
+                with self.store.write() as db:
+                    db.execute("DELETE FROM metadata_cache WHERE member_id=?", (member["id"],))
+                    db.execute("INSERT INTO metadata_cache(path,mtime_ns,size,member_id,data) VALUES(?,?,?,?,?)",
+                               (path, mtime_ns, size, member["id"], json.dumps(data)))
+            except sqlite3.OperationalError:
+                pass
+        return data
+
+    def _cached_metadata(self, member):
+        """A member's transcript facts from the registry's cache, while its transcript is unchanged and the
+        facts are under a minute old."""
+        cached = self.store.db.execute("SELECT * FROM metadata_cache WHERE member_id=?", (member["id"],)).fetchone()
         if cached:
             try:
                 stat = os.stat(cached["path"])
@@ -1055,6 +1082,11 @@ class Service:
                     return data
             except OSError:
                 pass
+        return None
+
+    def _fetch_metadata(self, member, reader):
+        """(facts, cache stamp) of a member's transcript from session-view. It does not touch the registry, so
+        _warm can run it on another thread. The stamp is None when the facts must not be cached."""
         target = _target(member)
         info = self.view.info(target, scope=reader)
         path = info.get("path")
@@ -1063,11 +1095,11 @@ class Service:
         # Where the session works and its record, for tree --live's project and open (see opening).
         data.update(cwd=info.get("cwd"), path=path)
         if not path:
-            return data
+            return data, None
         try:
             before = os.stat(path)
         except OSError:
-            return data
+            return data, None
         try:
             page = self.view.read(target, last=1, scope=reader)
             messages = page.get("messages", [])
@@ -1080,16 +1112,28 @@ class Service:
         try:
             after = os.stat(path)
         except OSError:
-            return data
-        if not self.readonly and member.get("id") is not None and (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size):
+            return data, None
+        unchanged = (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)
+        return data, ((path, after.st_mtime_ns, after.st_size) if unchanged else None)
+
+    def _warm(self, members, reader):
+        """Fetch the transcript facts of several members side by side. Each one costs two session-view runs, so
+        a command that shows many members waits for the slowest instead of for all of them in turn. The next
+        _metadata call for each member uses what was fetched here, once."""
+        todo = [m for m in members if m["harness"] != "claude" and m.get("id") is not None
+                and self._cached_metadata(m) is None]
+        if len(todo) < 2:
+            return
+
+        def fetch(member):
             try:
-                with self.store.write():
-                    db.execute("DELETE FROM metadata_cache WHERE member_id=?", (member["id"],))
-                    db.execute("INSERT INTO metadata_cache(path,mtime_ns,size,member_id,data) VALUES(?,?,?,?,?)",
-                               (path, after.st_mtime_ns, after.st_size, member["id"], json.dumps(data)))
-            except sqlite3.OperationalError:
-                pass
-        return data
+                return self._fetch_metadata(member, reader)
+            except BaseException as exc:  # noqa: B902 - raised again by the _metadata call that uses it.
+                return exc
+
+        with ThreadPoolExecutor(max_workers=min(_WARM_WORKERS, len(todo))) as pool:
+            for member, fetched in zip(todo, pool.map(fetch, todo)):
+                self._fetched[(member["harness"], member["native_id"])] = fetched
 
     def _enrich(self, member, live, reader, probe=None, scan=None):
         """A member's card. live adds the harness's state: probe when given (wait passes what it saw), else
@@ -1354,6 +1398,7 @@ class Service:
             members = self._status_members(ref)
             unread = [self._unread(m["harness"], m["native_id"]) for m in members]
         scan = {}
+        self._warm(members, reader)
         return {"members": [{**self._enrich(m, live, reader, scan=scan), "unread": count}
                             for m, count in zip(members, unread)]}
 
@@ -1371,7 +1416,13 @@ class Service:
     def whoami(self, live=False):
         reader = self._reader()
         with self.store.snapshot():
-            member = self._self(required=True)
+            member = self._self()
+            if member is None:
+                # A session in no room still has an address and a mailbox: that is an answer, not an error.
+                caller = self._require_caller("whoami")
+                return {"self": None, "caller": str(caller), "unread": self._unread(caller.harness, caller.native_id),
+                        "teammates": [],
+                        "other_groups": [{"name": g["name"], "scopes": g["scopes"]} for g in self.store.groups()]}
             group = self.store.group(member["group_name"])
             others = [{"name": g["name"], "scopes": g["scopes"]} for g in self.store.groups() if g["id"] != group["id"]]
             peers = [m for m in self.store.members(group["id"]) if m["id"] != member["id"]]
@@ -3149,6 +3200,7 @@ class Service:
         if live:
             reader = self._reader()
             scan = {}
+            self._warm(members, reader)
             for m in members:
                 adapter = self.adapters.get(m["harness"])
                 native = Native(m["harness"], m["native_id"])

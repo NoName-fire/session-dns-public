@@ -8,7 +8,9 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {BridgeError, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
 import {parseSessionId, turnOfRequest, validateRequestId} from '../../bridges/dsh-bridge/lib/protocol.mjs';
-import {bindSocket, createBridgeServer} from '../../bridges/dsh-bridge/plugin/index.mjs';
+import {
+  apply, bindSocket, createBridgeServer, registerSessionDnsTools, sessionDnsCommand, sessionDnsTool,
+} from '../../bridges/dsh-bridge/plugin/index.mjs';
 
 const SID_A = 'session-10000000-0000-4000-8000-00000000000a';
 const SID_B = 'session-20000000-0000-4000-8000-00000000000b';
@@ -772,4 +774,148 @@ test('the CLI takes the queue actions and reads replacement text from stdin', as
     assert.equal(JSON.parse((await run(['queue-delete', SID_A, 'req-1'])).out).deleted, true);
     assert.notEqual((await run(['queue-delete', SID_A])).code, 0);
   });
+});
+
+const SEND_TOOL = {
+  name: 'send', description: 'Send a message.',
+  inputSchema: {type: 'object', properties: {to: {type: 'string'}, text: {type: 'string'}}, required: ['to', 'text']},
+};
+
+test('a session-dns tool runs as the DSH session that called it', async () => {
+  const runs = [];
+  const run = async (command, args, options) => {
+    runs.push({command, args, input: options.input, signal: options.signal});
+    return {code: 0, stdout: JSON.stringify({text: 'sent d1', isError: false}), stderr: ''};
+  };
+  const tool = sessionDnsTool(['/bin/session-dns'], SEND_TOOL, run);
+  assert.equal(tool.name, 'session_dns_send');
+  assert.deepEqual(tool.parameters, SEND_TOOL.inputSchema);
+  // DSH names the caller, so the tool offers no `self`.
+  const withSelf = {...SEND_TOOL, inputSchema: {type: 'object', required: ['to', 'self'],
+    properties: {to: {type: 'string'}, self: {type: 'string'}}}};
+  assert.deepEqual(sessionDnsTool(['x'], withSelf, run).parameters,
+    {type: 'object', required: ['to'], properties: {to: {type: 'string'}}});
+  const signal = new AbortController().signal;
+  const exec = {agent: {session: {header: {id: SID_A}}}, signal};
+  const value = await tool.execute({to: 'room/a', text: "it's -- quoted"}, exec);
+  assert.deepEqual(value, {text: 'sent d1'});
+  assert.deepEqual(tool.output.render({}, value), [{type: 'text', text: 'sent d1'}]);
+  assert.deepEqual(runs[0].command, ['/bin/session-dns']);
+  assert.deepEqual(runs[0].args.slice(0, 5), ['mcp', 'call', 'send', '--self', `dsh:${SID_A}`]);
+  assert.deepEqual(JSON.parse(runs[0].input), {to: 'room/a', text: "it's -- quoted"});
+  assert.equal(runs[0].signal, signal);
+  // A refused command is the tool's failure, with the command's words.
+  const refused = sessionDnsTool(['x'], SEND_TOOL, async () => (
+    {code: 0, stdout: JSON.stringify({text: 'session-dns: alias_not_found: no room/a', isError: true}), stderr: ''}));
+  await assert.rejects(refused.execute({}, exec), /alias_not_found/);
+  // Output that is not an answer (an old session-dns, a crash) fails with what was printed.
+  const broken = sessionDnsTool(['x'], SEND_TOOL, async () => ({code: 2, stdout: '', stderr: 'usage: session-dns'}));
+  await assert.rejects(broken.execute({}, exec), /usage: session-dns/);
+  // No session, no caller: nothing runs.
+  const idle = [];
+  const orphan = sessionDnsTool(['x'], SEND_TOOL, async (...call) => { idle.push(call); });
+  await assert.rejects(orphan.execute({}, {signal}), /no DSH session/);
+  assert.equal(idle.length, 0);
+});
+
+test('tools are registered from what session-dns lists, and removed with the plugin', async () => {
+  const registered = new Map();
+  const warnings = [];
+  const ctx = {
+    logger: {warn: text => warnings.push(text), info: text => warnings.push(text)},
+    tools: {register(definition) {
+      registered.set(definition.name, definition);
+      return () => registered.delete(definition.name);
+    }},
+  };
+  const listing = {tools: [SEND_TOOL, {name: 'whoami', description: '', inputSchema: {type: 'object'}}, {name: 7}]};
+  const run = async (_command, args) => ({code: 0, stdout: args[1] === 'tools' ? JSON.stringify(listing) : '', stderr: ''});
+  const dispose = await registerSessionDnsTools(ctx, {sessionDns: '/bin/session-dns'}, run);
+  assert.deepEqual([...registered.keys()], ['session_dns_send', 'session_dns_whoami']);
+  dispose();
+  assert.equal(registered.size, 0);
+  // A session-dns without the listing registers nothing and the bridge goes on.
+  const old = async () => ({code: 2, stdout: '', stderr: "invalid choice: 'mcp'"});
+  (await registerSessionDnsTools(ctx, {sessionDns: '/bin/session-dns'}, old))();
+  assert.equal(registered.size, 0);
+  assert.match(warnings.at(-1), /listed no tools/);
+});
+
+test('the session-dns command comes from the setting, the environment, then the usual places', () => {
+  assert.deepEqual(sessionDnsCommand({sessionDns: ' /opt/sd '}, {}), ['/opt/sd']);
+  assert.deepEqual(sessionDnsCommand({sessionDns: ['python3', '/x/session-dns']}, {}), ['python3', '/x/session-dns']);
+  assert.deepEqual(sessionDnsCommand({}, {SESSION_DNS_COMMAND: '/env/sd'}), ['/env/sd']);
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dsh-bridge-path-'));
+  try {
+    fs.writeFileSync(join(dir, 'session-dns'), '#!/bin/sh\n', {mode: 0o755});
+    assert.deepEqual(sessionDnsCommand({}, {PATH: `/nonexistent:${dir}`}), [join(dir, 'session-dns')]);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('the real session-dns answers a tool call from a DSH session', async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dsh-bridge-tools-'));
+  const saved = {...process.env};
+  const python = process.env.SESSION_DNS_TEST_PYTHON ?? 'python3';
+  const command = [python, fileURLToPath(new URL('../../bin/session-dns', import.meta.url))];
+  Object.assign(process.env, {
+    SESSION_DNS_DB: join(dir, 'registry.sqlite3'), SESSION_DNS_HOST: 'here', SESSION_DNS_HOSTS: '',
+    PYTHONDONTWRITEBYTECODE: '1', CODEX_THREAD_ID: 'someone-else',
+  });
+  try {
+    const registered = new Map();
+    const ctx = {logger: {}, tools: {register(definition) { registered.set(definition.name, definition); return () => {}; }}};
+    await registerSessionDnsTools(ctx, {sessionDns: command});
+    assert.ok(registered.has('session_dns_run') && registered.has('session_dns_send'), [...registered.keys()].join(' '));
+    const exec = {agent: {session: {header: {id: SID_A}}}, signal: new AbortController().signal};
+    // The caller is the DSH session, not the Codex thread the host process happens to carry.
+    const who = await registered.get('session_dns_whoami').execute({}, exec);
+    assert.match(who.text, new RegExp(`^Self: dsh:${SID_A} \\| in no room`));
+    const version = await registered.get('session_dns_run').execute({argv: ['version']}, exec);
+    assert.match(version.text, /mcp/);
+    await assert.rejects(registered.get('session_dns_run').execute({argv: ['mcp']}, exec), /not_served/);
+    // The caller is the host's word: a call cannot name another session.
+    assert.ok(!('self' in registered.get('session_dns_whoami').parameters.properties));
+    const other = 'codex:10000000-0000-4000-8000-00000000000b';
+    await assert.rejects(registered.get('session_dns_whoami').execute({self: other}, exec), /named by the host/);
+    await assert.rejects(registered.get('session_dns_run').execute({argv: ['whoami', '--self', other]}, exec),
+      /named by the host/);
+    // A call cancelled before it starts runs nothing.
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(registered.get('session_dns_whoami').execute({}, {...exec, signal: cancelled.signal}),
+      /cancelled before it started/);
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('apply registers the tools only where DSH has a tool registry', async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dsh-bridge-apply-'));
+  const saved = process.env.DSH_BRIDGE_SOCKET;
+  process.env.DSH_BRIDGE_SOCKET = join(dir, 'bridge.sock');
+  try {
+    const host = createFakeHost();
+    const closers = [];
+    const asked = [];
+    const ctx = {
+      ...host.ctx,
+      effect: async fn => { closers.push(await fn()); },
+      inject: (services, body) => { asked.push({services, body}); },
+    };
+    await apply(ctx, {});
+    assert.deepEqual(asked.map(item => item.services), [['tools']]);
+    // Turned off by the plugin's own setting.
+    asked.length = 0;
+    for (const close of closers.splice(0)) await close();
+    await apply(ctx, {tools: false});
+    assert.equal(asked.length, 0);
+    for (const close of closers.splice(0)) await close();
+  } finally {
+    if (saved === undefined) delete process.env.DSH_BRIDGE_SOCKET; else process.env.DSH_BRIDGE_SOCKET = saved;
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 });

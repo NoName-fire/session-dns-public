@@ -262,6 +262,24 @@ class CliTests(unittest.TestCase):
         self.result("group", "create", "room", "--scope", self.scope)
         return self.result("join", "room/lead", "--role", "Coordinator")
 
+    def test_whoami_answers_a_session_in_no_room(self):
+        self.result("group", "create", "room", "--scope", self.scope)
+        # No room yet: the address, the unread count and the rooms here, with exit status 0.
+        answer = self.result("whoami")
+        self.assertEqual((answer["self"], answer["caller"], answer["unread"], answer["teammates"]),
+                         (None, CALLER, 0, []))
+        self.assertEqual([group["name"] for group in answer["other_groups"]], ["room"])
+        self.result("join", "room/lead", OTHER, "--self", OTHER)
+        self.cli("send", CALLER, "A note for a session in no room.", "--kind", "note", "--self", OTHER)
+        card = self.cli("whoami").stdout.splitlines()
+        self.assertEqual(card[0], f"Self: {CALLER} | in no room")
+        self.assertEqual(card[1], "  Unread: 1 (run session-dns check)")
+        self.assertIn("session-dns join ROOM/ALIAS self", card[2])
+        self.assertEqual(card[3:5], ["Other groups", f"room -> {Path(self.scope).resolve()}"])
+        # Without any identity there is nobody to describe.
+        del self.env["CODEX_THREAD_ID"]
+        self.assertEqual(self.result("whoami", expected=1)["error"]["code"], "missing_self")
+
     def stop_background(self, log):
         """End a detached worker that a failed test left running."""
         for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:

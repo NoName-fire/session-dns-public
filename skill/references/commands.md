@@ -30,7 +30,7 @@
 
 ## 状态、阅读与搜索
 
-- `whoami [--live]`：自己的身份、队友卡片（带 `unread`）和本机其他房间。调用者那一行带 `| charter <名称>`，JSON 的 `self.charter` 是章程名、路径或 `null`（来源同 `charter`）。
+- `whoami [--live]`：自己的身份、队友卡片（带 `unread`）和本机其他房间。不在任何房间的会话得到自己的地址、未读数和本机的房间（JSON 的 `self` 为 `null`，地址在 `caller`），退出码 0；完全没有身份时才是 `missing_self`。调用者那一行带 `| charter <名称>`，JSON 的 `self.charter` 是章程名、路径或 `null`（来源同 `charter`）。
 - `status [<地址>|@<room>] [--live]`：状态卡，含交接和末轮摘要。
 - `resolve <地址>`：解析别名或原生 ID。
 - `read <地址> [--outline|--compactions|--first N|--from INDEX [--count N]|--last N] [--pages K] [--budget-chars N]`：读主对话，默认最后 5 条。
@@ -136,3 +136,15 @@
 - `SESSION_DNS_HELPER_INTERVAL`：后台进程的轮询间隔（秒），只能调小，供测试用。
 - `SESSION_DNS_WORKTREE_ROOT`：`spawn --worktree` 默认路径的上一级目录。
 - `SESSION_DNS_ROUTING_WAIT`：改成员关系的命令等正在进行的投递的秒数（默认 30，`0` 不等）。
+
+## MCP 工具
+
+宿主登记了 `session-dns mcp` 时，会话里有九个工具，名字通常带宿主加的前缀（例如 `mcp__session_dns__send`）。每次调用运行一条 `session-dns` 命令并返回它的输出，与命令行共用注册库，结果相同。
+
+- `whoami`、`check`、`send`、`ask`、`reply`、`report`、`read`、`tree` 对应同名命令，参数名与命令行选项相同（`kind`、`wait`、`timeout`、`brief`、`id`、`last`、`live` 等）。消息正文放在 `text`，不需要引号或任务文件。
+- `run` 运行其余任何命令：`argv` 是 `session-dns` 之后的词，命令在最前、选项在后，例如 `["spawn", "room/be", "--cwd", "/work/app", "--task-file", "-"]`，`stdin` 是 `-` 读到的内容。
+- 调用者由宿主报告。结果里的地址不对时，在参数里加 `self`（`HARNESS:ID`）。
+- DSH 里这组工具由 dsh-bridge 插件注册，名字是 `session_dns_whoami`、`session_dns_send`、`session_dns_run` 等，用法相同。
+- 每次调用有时限（默认 55 秒）。`ask`、`wait` 和带 `wait` 的 `send` 到时返回“还没有回答”和一个 dispatch ID，之后用 `ask` 的 `dispatch` 参数或 `check` 再看，不要重发。
+- 命令失败时结果标为错误，文本末尾有 `(exit N)`。
+

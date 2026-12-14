@@ -27,7 +27,7 @@ _TOPICS = (
     ("rooms and members", ("group", "join", "parent", "leave", "suggest", "checkin", "charter")),
     ("status and reading", ("status", "resolve", "search", "tree", "digest", "open", "inbox", "dispatches")),
     ("scope", ("check-scope",)),
-    ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook")),
+    ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook", "mcp")),
     ("other machines", ("machine", "sync", "on", "outbox", "version")),
     ("teams", ("staff", "audit")),
 )
@@ -472,6 +472,9 @@ def _build_parser():
     hook = command(commands, "hook", "Claude Code hook: tell the session about new mail (reads the hook JSON "
                                      "on stdin, never fails a turn)", "hook")
     hook.add_argument("event", choices=("claude-stop",))
+    # Listed for --help only: main() hands `mcp` to session_dns.mcp before this parser runs.
+    command(commands, "mcp", "Serve these commands as MCP tools, on standard input/output or a local HTTP port "
+                             "(session-dns mcp --help)", "mcp")
 
     machine = command(commands, "machine", "Manage other machines reached through ssh")
     machine_commands = machine.add_subparsers(title="commands", dest="machine_command", required=True)
@@ -730,7 +733,11 @@ def _list_groups(result):
 
 def _whoami(result):
     member = result.get("self")
-    lines = [f"Self: {_binding_line(member)}" if member else "Self: unregistered"]
+    lines = [f"Self: {_binding_line(member)}" if member else f"Self: {result['caller']} | in no room"]
+    if not member:
+        if result.get("unread"):
+            lines.append(f"  Unread: {result['unread']} (run session-dns check)")
+        lines.append("  Mail reaches this address as it is. To join a room: session-dns join ROOM/ALIAS self")
     if member and member.get("state"):
         lines[0] += f" | {_state_text(member)}"
     if member and member.get("charter"):
@@ -1481,6 +1488,10 @@ def main(argv=None):
     if argv[:1] == ["hook"]:
         # Before any option parsing: a hook runs with whatever arguments and environment the session has.
         return _hook(argv[1:])
+    if argv[:1] == ["mcp"]:
+        # A server with its own options; it runs every other command as a child process.
+        from .mcp import main as serve
+        return serve(argv[1:])
     option_args = argv[:argv.index("--")] if "--" in argv else argv
     json_output = "--json" in option_args
     parser = _build_parser()
@@ -1506,6 +1517,11 @@ def main(argv=None):
 
     arguments = vars(args)
     operation = arguments.pop("operation")
+    if operation == "mcp":
+        # The server has its own options, so its word comes first (see the top of this function).
+        _print_error("usage_error", "Put mcp first: session-dns mcp [--db FILE] [--host HOST] ... "
+                     "(session-dns mcp --help).", None, json_output)
+        return 2
     db = arguments.pop("db", None)
     host = arguments.pop("host", None)
     self_ref = arguments.pop("self_ref", None)

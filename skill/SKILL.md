@@ -23,6 +23,7 @@ session-dns 给每个会话一个地址，把消息送到对方的回合边界�
 | 等对方这一轮结束 | `session-dns wait <地址>`，或发送时加 `--wait` |
 | 看对方做了什么 | `session-dns read <地址> --last 3` |
 | 不清楚自己的地址和队友 | `session-dns whoami` |
+| 宿主里有 `session_dns` 的工具（`whoami`、`check`、`send`、`ask`、`reply`、`report`、`read`、`tree`、`run`；DSH 里名字是 `session_dns_send` 这样） | 与命令行等价，任选其一；正文不经过 shell 引号。[说明](references/commands.md#mcp-工具) |
 | 记录谁向谁汇报，查看整个团队 | `session-dns parent <地址> <上级>`（登记时用 `join --parent`），`session-dns tree [--live]` |
 | 一次编制一个团队（principal、worker、秘书），或给运行中的项目加一个 principal | `session-dns staff <清单> --dry-run`，确认后去掉 `--dry-run`；先读[多级团队](references/teams.md) |
 

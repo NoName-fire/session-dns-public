@@ -133,6 +133,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 已读 | `mark-read REF [REF ...]`、`mark-read @GROUP`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读 |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |
+| MCP | `mcp` 在标准输入输出上提供这些命令作为 MCP 工具，`mcp --listen 127.0.0.1:PORT` 是带令牌的本机 HTTP 服务。[说明](docs/mcp.md) |
 | 其他机器 | `machine add NAME --ssh DEST [--command CMD]`、`machine list`、`machine remove NAME`、`machine check NAME`、`send MACHINE:REF ... [--no-notify]`、`sync [MACHINE ...]`、`on MACHINE -- COMMAND ...`、`version` |
 
 `session-dns --help` 先列出日常的八条命令（`send`、`check`、`reply`、`spawn`、`report`、`wait`、`read`、`whoami`），它们各自的 `--help` 附有例子；`send`、`spawn`、`wait` 的文本输出末行 `Next:` 给出下一步命令。`--json`、`--self`、`--db`、`--host` 可放在命令前后。范围判定成功时四种 verdict 的退出码都是 0，自动化应检查 JSON 的 `verdict`，仅在 `match` 时继续。操作失败返回 1，参数错误返回 2。
