@@ -159,7 +159,7 @@ JSON：`{"member": …, "dispatch": {…, "form": "record", "delivery_status": "
 未结束（`open: true`）= `queued`、`delivered`、`read`，以及任务的 `settled`，而且有人能收到回答：有发信人，或者是 spawn 的首条任务且收信人有上级（上级代替发起 spawn 的人收汇报）。没有发信人、也没有上级的工作，汇报不会绑定到它上面，所以不算谁在等，也不会因为之后的某份汇报而结束。
 
 证据（`reports[].evidence`）只从汇报正文里抽，不看交接（交接写的是下一步要做的事）：
-- 文件路径：绝对路径、`~/` 开头的路径，和带扩展名的相对路径（如 `src/x.py`，行号后缀 `:12` 去掉）。相对路径先在发信人的工作目录、再在其仓库根目录下找。没有扩展名的相对写法（如 `room/alias`）和不带目录的文件名（如 `README.md`）只有在那里确实存在时才算。每份汇报至多看 100 个路径和 100 个提交 ID。链接（`https://…`）和消息 ID 不算。每条：`kind: path`、`value`、`resolved`、`exists`（`value`、`resolved` 各至多 300 字符，截断时 `value_truncated`）。
+- 文件路径：绝对路径、`~/` 开头的路径，和带扩展名的相对路径（如 `src/x.py`，行号后缀 `:12` 去掉）。相对路径依次在这几处找，用第一个找到的：会话最近所在的文件夹（`project.cwd`）和它的仓库根目录、会话开始的文件夹（`project.home`）和它的仓库根目录、成员工作的文件夹（`members[].cwd`，`git` 也从它算）和它的仓库根目录；重复的只找一次，每个文件夹的仓库根目录每次运行只问一次 git（`--no-git` 时不问，只找这几个文件夹本身）；哪里都没有时 `resolved` 按第一处写。没有扩展名的相对写法（如 `room/alias`）和不带目录的文件名（如 `README.md`）只有在那里确实存在时才算。每份汇报至多看 100 个路径和 100 个提交 ID。链接（`https://…`）和消息 ID 不算。每条：`kind: path`、`value`、`resolved`、`exists`（`value`、`resolved` 各至多 300 字符，截断时 `value_truncated`）。
 - 提交 ID：7–40 位十六进制、同时含数字和字母的词；在发信人的仓库里用 `git cat-file` 查（不问是否在当前分支上）。每条：`kind: commit`、`value`、`exists`。
 - `exists` 为 `true`/`false`；为 `null` 表示无法核对（发信人的仓库或工作目录不明，附 `reason`），不等于证实。
 - `no_evidence: true`：汇报里没有任何可核对的路径或提交 ID，只是声称。`unverified: true`：提到了，但一个都没在本机找到（不存在或无法核对）。两者都为 `false` 才是 `counts.reports.with_evidence`。本机找到的证据排在前面，所以截到 20 条时找到的不会被截掉；`evidence_found` 是列出的证据里找到的条数，`evidence_truncated` 是没列出的条数，文本里写成 `evidence 1/20 (+1 not listed)`，计数和 JSON 一致。有证据只说明东西存在，不说明它做对了；审计者要自己看提交和文件。

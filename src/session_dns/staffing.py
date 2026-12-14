@@ -13,6 +13,7 @@ import copy
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -142,9 +143,10 @@ def team_files(first_scope, contract=None, reports=None, team=None):
 
 
 def _round(folder):
-    """The order of an audit folder: its time, then its number within that second (TIME, TIME-2, ...)."""
+    """The order of an audit folder: its time, then its number within that second (TIME, TIME-2, ...). A suffix
+    that is not plain ASCII digits (isdigit() also accepts such as "²", which int() refuses) counts as 1."""
     name, _, number = folder.name.partition("-")
-    return name, int(number) if number.isdigit() else 1
+    return name, int(number) if re.fullmatch(r"[0-9]+", number) else 1
 
 
 def latest_report(reports):

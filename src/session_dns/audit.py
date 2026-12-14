@@ -63,14 +63,6 @@ def task(folder, contract, previous, lang):
     ])
 
 
-def verdict(path):
-    """The verdict of the report at path (see verdict_text), or None when it cannot be read."""
-    try:
-        return verdict_text(Path(path).read_text(encoding="utf-8", errors="replace"))
-    except OSError:
-        return None
-
-
 def verdict_text(text):
     """The verdict of a report's text. A heading that names it (Verdict, 结论) with text after a colon gives that
     text; otherwise the first line of text in that heading's section; a line of text that starts with the word
@@ -270,7 +262,13 @@ def _audit(service, room, options, wait, timeout, interval, dry_run):
                               start_grace=_WAIT_DISPATCH_START_GRACE)
         planned["wait"] = waited
         states = [m.get("state") for m in waited.get("members") or ()]
-        planned["report_exists"] = os.path.isfile(planned["report"])
+        # Read as digest --file reads it: a report that resolves outside the team's folders counts as missing.
+        # Read whole, for the verdict: one cut where digest --file cuts can lose it or half a line of it.
+        report = digest.read_team_file(planned["report"],
+                                       digest.team_roots(service, planned["room"], planned["reports"]), limit=None)
+        planned["report_exists"] = report["exists"]
+        if "refused" in report:
+            planned["refused"] = report["refused"]
         if waited.get("timed_out"):
             planned["errors"] = [f"secretary_timeout: the secretary was still working after {timeout:g} s; "
                                  f"{'a draft is at' if planned['report_exists'] else 'no report yet at'} "
@@ -281,10 +279,16 @@ def _audit(service, room, options, wait, timeout, interval, dry_run):
         elif any(m.get("observed") is False for m in waited.get("members") or ()):
             planned["errors"] = [f"secretary_unobserved: the secretary could not be watched to its end; read "
                                  f"{planned['report']} once session-dns status {native} says it stopped"]
+        elif report.get("refused") == "too_large":
+            planned["errors"] = [f"report_unreadable: {planned['report']} is larger than {digest.WHOLE_BYTES} "
+                                 "bytes, too large to be a report (too_large), so it was not read"]
+        elif "refused" in report:
+            planned["errors"] = [f"report_missing: {planned['report']} is not a file inside the team's folders "
+                                 "(outside_team), so it was not read"]
         elif not planned["report_exists"]:
             planned["errors"] = [f"report_missing: the secretary ended without writing {planned['report']}"]
         else:
-            planned["verdict"] = verdict(planned["report"])
+            planned["verdict"] = verdict_text(report["text"])
     return planned
 
 

@@ -30,7 +30,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import identity, opening
+from . import charter as charters, identity, opening
 from . import subagents as subagent_records
 from .models import Error, Native
 from .service import _activity, _can, _host_state, _observed, _spawn_task, _target, arrived
@@ -231,6 +231,11 @@ def _status_counts(folder):
     return dirty, untracked
 
 
+def _number(text):
+    """A count git printed, or None: plain ASCII digits only (isdigit() accepts more than int() does)."""
+    return int(text) if text and re.fullmatch(r"[0-9]+", text) else None
+
+
 def _ahead_behind(folder, base):
     """(ahead, behind) of HEAD against base, or (None, None)."""
     line = _git_line(folder, "rev-list", "--left-right", "--count", f"{base}...HEAD", "--")
@@ -288,7 +293,7 @@ def _base(folder, branch):
             return None
         source = "default_branch"
     count = _git_line(folder, "rev-list", "--count", f"{fork}..HEAD", "--")
-    own = int(count) if count and count.isdigit() else None
+    own = _number(count)
     ahead, behind = _ahead_behind(folder, ref) if ref else (own, None)
     # Merged only means something for a branch with commits of its own since its fork point.
     merged = None if not own or ahead is None or not ref else ahead == 0
@@ -334,7 +339,8 @@ def git_facts(folder, since=None):
     count = _git_line(folder, "rev-list", "--count", *selection, "--")
     facts["commits_basis"] = basis
     facts["commits"] = _commit_rows(out) if status == 0 else []
-    facts["commits_total"] = int(count) if count and count.isdigit() else len(facts["commits"])
+    total = _number(count)
+    facts["commits_total"] = total if total is not None else len(facts["commits"])
     return facts
 
 
@@ -414,7 +420,49 @@ def _evidence(text, folders, root):
     return items
 
 
+def _evidence_folders(entry, root, top):
+    """Where a relative path in a member's report is looked for, in this order: the session's latest folder
+    (project cwd: a member writes paths relative to where it is) and its repository's root, the session's start
+    folder (project home) and its root, then the folder its git state is read from (cwd) and its root (root,
+    already known). top(folder) is a folder's repository root or None. Each once; the first is where a path
+    found nowhere is said to be."""
+    project = entry.get("project") or {}
+    folders = []
+    for folder, known in ((project.get("cwd"), None), (project.get("home"), None), (entry.get("cwd"), root)):
+        if not isinstance(folder, str) or not folder:
+            continue
+        for candidate in (folder, known or top(folder)):
+            if isinstance(candidate, str) and candidate and candidate not in folders:
+                folders.append(candidate)
+    return folders
+
+
 # Live look
+
+def _workplace(service, member, project):
+    """(folder, source) a member's git state is read from: the worktree spawn made for it, as its charter copy
+    records it ("worktree"); else the folder its session works in as its harness records it, where it started and
+    otherwise the latest folder its record shows ("session"); else the first scope of its registry card that is still a
+    folder here ("card");
+    (None, None) when none is a folder here. A folder a report names is never one of them."""
+    record = charters.kept(service.config.db, member)
+    tree = record.get("worktree") if isinstance(record, dict) else None
+    candidates = [(tree.get("path") if isinstance(tree, dict) else None, "worktree")]
+    candidates += [((project or {}).get(key), "session") for key in ("home", "cwd")]
+    scopes = member.get("scopes")
+    if isinstance(scopes, str):
+        # A registry row keeps its scopes as JSON text.
+        try:
+            scopes = json.loads(scopes)
+        except ValueError:
+            scopes = None
+    # The first scope on the card that is still a folder here, not only the first scope.
+    candidates += [(scope, "card") for scope in (scopes if isinstance(scopes, list) else [])]
+    for folder, source in candidates:
+        if isinstance(folder, str) and os.path.isabs(folder) and os.path.isdir(folder):
+            return folder, source
+    return None, None
+
 
 def _look(service, member, in_flight, reader, scan, live, opener):
     """One look at a member, as tree --live takes it, but read-only: a turn found over is reported, not closed.
@@ -744,7 +792,7 @@ def build(service, target, *, since=None, git=True, live=True, stale_after=None,
             if live:
                 gaps["time"].append(_ref(member))
         project = look["project"]
-        cwd = (project or {}).get("cwd")
+        cwd, cwd_source = _workplace(service, member, project)
         facts = None
         if git:
             if cwd:
@@ -776,7 +824,8 @@ def build(service, target, *, since=None, git=True, live=True, stale_after=None,
                  "last_activity": {"at": _iso(last_at), "source": last_source, "seconds": _age(last_at, now)},
                  "last_transcript_activity": _iso(look["last_active"]),
                  "unread": card["unread"], "open_work": len(opened), "shown": card["shown"],
-                 "cwd": cwd, "project": project, "subagents": sub, "checkin": card["checkin"], "git": facts}
+                 "cwd": cwd, "cwd_source": cwd_source, "project": project, "subagents": sub,
+                 "checkin": card["checkin"], "git": facts}
         if card["parent_left"]:
             entry["parent_left"] = True
         if look["problem"]:
@@ -799,12 +848,26 @@ def build(service, target, *, since=None, git=True, live=True, stale_after=None,
 
     # Reports.
     reports = []
+    tops = {}
+
+    def top(folder):
+        """The repository root of a folder, once per folder; what the git state found when it read the folder."""
+        if not git:
+            return None
+        if folder not in tops:
+            facts = git_cache.get(folder)
+            if facts is not None:
+                tops[folder] = facts.get("root") if not facts.get("error") else None
+            else:
+                tops[folder] = _git_line(folder, "rev-parse", "--show-toplevel") if os.path.isdir(folder) else None
+        return tops[folder]
+
     for row in reversed(report_rows):
         entry = member_out.get(row["_sender"]) or {}
         summary, handoff = _split_handoff(row["body"])
         facts = entry.get("git") or {}
         root = facts.get("root") if not facts.get("error") else None
-        evidence = _evidence(summary, [entry.get("cwd"), root], root)
+        evidence = _evidence(summary, _evidence_folders(entry, root, top), root)
         # Evidence found here comes first, so the rows kept under the cap hold it and every count below, which
         # is over the rows kept, agrees with the whole report.
         evidence.sort(key=lambda item: not item["exists"])
@@ -937,14 +1000,17 @@ def _team(service, label, kind, members):
 
 AUDITS_CAP = 10
 FILE_CHARS = 40000
+# A team file read whole (an audit report, for its verdict) larger than this is not a report: it is not read.
+WHOLE_BYTES = 4 * 1024 * 1024
 # A digest.json larger than this is not an audit's pack.
 PACK_BYTES = 16 * 1024 * 1024
 # The team files --file prints: what staff tells the principal (contract, board, decision log) and the newest
 # audit report. The handoffs folder staff also names is a folder, shown in the team object but not printed.
 FILE_KINDS = ("contract", "board", "log", "report")
+# A secretary's count, in any decimal digits (\d is Unicode Nd, which int() reads; "²" is neither).
 _VERIFIED = re.compile(r"(?i)verified\s+(\d+)\s+of\s+(\d+)")
 # The name audit gives a round's folder: its time (UTC), numbered from 2 when rounds share a second.
-_AUDIT_NAME = re.compile(r"\d{8}T\d{6}Z(?:-[2-9]|-[1-9]\d+)?")
+_AUDIT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z(?:-[2-9]|-[1-9][0-9]+)?")
 
 
 def _room_id(service, room):
@@ -988,7 +1054,7 @@ def team_view(service, room, audits=True):
     summary["handoffs"] = where(files.get("handoffs"), folder=True)
     summary["files"] = list(FILE_KINDS)
     rounds = owned_audits(service, room, summary["reports"])
-    summary["previous_report"] = next((path for _, path in rounds if _checked(path, allowed)), None)
+    summary["previous_report"] = latest_report(service, room, summary["reports"], rounds)
     if audits:
         summary["audits"] = _audits(service, room, rounds[:AUDITS_CAP], allowed)
     return summary
@@ -1018,16 +1084,24 @@ def _checked(path, allowed):
 
 def _read_checked(real, limit):
     """(text up to limit characters, truncated, modified) of a checked file, opened without following a link
-    that replaced it since the check; None when that is no longer a regular file."""
+    that replaced it since the check; None when that is no longer a regular file. limit None reads the whole
+    file, and one over WHOLE_BYTES not at all: (None, True, modified), never a part of it."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         handle = os.open(real, flags)
     except OSError:
         return None
-    with os.fdopen(handle, encoding="utf-8", errors="replace") as stream:
+    # newline="": the file's own line endings, untranslated.
+    with os.fdopen(handle, encoding="utf-8", errors="replace", newline="") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             return None
+        if limit is None:
+            if info.st_size > WHOLE_BYTES:
+                return None, True, info.st_mtime
+            # Characters are never more than bytes: more than WHOLE_BYTES of them is a file that grew past it.
+            text = stream.read(WHOLE_BYTES + 1)
+            return (None, True, info.st_mtime) if len(text) > WHOLE_BYTES else (text, False, info.st_mtime)
         text = stream.read(limit + 1)
     return text[:limit], len(text) > limit, info.st_mtime
 
@@ -1070,30 +1144,57 @@ def owned_audits(service, room, reports):
     return [(name, os.path.join(recorded, name, REPORT)) for name in rounds]
 
 
-def latest_report(service, room, reports):
-    """The newest report of this room's own audits (owned_audits) that is a regular file, or None."""
-    allowed = _allowed_roots([], reports)
-    return next((path for _, path in owned_audits(service, room, reports) if _checked(path, allowed)), None)
+def team_roots(service, room, reports):
+    """The real folders a room's team files may be read from: the room's scopes and the reports folder."""
+    return _allowed_roots(_scopes(service, room), reports)
 
 
-def _verdict(real):
-    """audit's verdict of a report, read within FILE_CHARS."""
-    from . import audit
-    rule = getattr(audit, "verdict_text", None)
-    if rule is None:
-        return audit.verdict(real)
-    read = _read_checked(real, FILE_CHARS)
-    return rule(read[0]) if read else None
+def latest_report(service, room, reports, rounds=None):
+    """The previous report, for digest's team view and for audit alike: the newest of this room's own audits
+    (owned_audits, or rounds when already listed) whose report is a regular file inside team_roots."""
+    allowed = team_roots(service, room, reports)
+    rounds = owned_audits(service, room, reports) if rounds is None else rounds
+    return next((path for _, path in rounds if _checked(path, allowed)), None)
+
+
+def read_team_file(path, allowed, limit=FILE_CHARS):
+    """One team file, read as digest --file and audit --wait read it: {exists, text, truncated, modified}, plus
+    refused "outside_team" when the path exists but, links resolved, is not a regular file inside allowed. The
+    text keeps the file's own line endings and is cut at limit characters, the most digest --file prints.
+    limit None reads the whole file, for a caller that needs all of it (audit's verdict); a file over
+    WHOLE_BYTES is then refused "too_large" and not read."""
+    result = {"exists": False, "text": "", "truncated": False, "modified": None}
+    real = _checked(path, allowed) if path else None
+    if real is None:
+        if path and os.path.lexists(os.path.expanduser(path)):
+            result["refused"] = "outside_team"
+        return result
+    read = _read_checked(real, limit)
+    if read is None:
+        result["refused"] = "outside_team"
+        return result
+    text, cut, modified = read
+    result.update(exists=True, text=text or "", truncated=cut,
+                  modified=_iso(datetime.fromtimestamp(modified, timezone.utc)))
+    if text is None:
+        result["refused"] = "too_large"
+    return result
 
 
 def _audits(service, room, rounds, allowed):
+    """The audits of the team view. Each verdict is taken from the whole report, as audit --wait takes it."""
+    from .audit import verdict_text
     lines = _verified_lines(service, room)
     audits = []
     for name, path in rounds:
         real = _checked(path, allowed)
-        audits.append({"at": name, "path": path, "exists": real is not None,
-                       "verdict": _verdict(real) if real else None,
-                       "verified": lines.get(os.path.normpath(path))})
+        read = _read_checked(real, None) if real else None
+        audit = {"at": name, "path": path, "exists": real is not None,
+                 "verdict": verdict_text(read[0]) if read and read[0] is not None else None,
+                 "verified": lines.get(os.path.normpath(path))}
+        if read and read[0] is None:
+            audit["unreadable"] = "too_large"
+        audits.append(audit)
     return audits
 
 
@@ -1155,23 +1256,10 @@ def team_file(service, target, kind, at=None):
                     raise Error("invalid_argument", f"Room {room} has no audit {at!r}.", room=room)
         else:
             path = (team.get(kind) or {}).get("path")
-    result = {"kind": kind, "path": path, "exists": False, "at": stamp, "modified": None, "text": "",
-              "truncated": False}
-    if not path:
-        return result
-    real = _checked(path, _allowed_roots(_scopes(service, room), team["reports"]))
-    if real is None:
-        if os.path.lexists(path):
-            result["refused"] = "outside_team"
-        return result
-    read = _read_checked(real, FILE_CHARS)
-    if read is None:
-        result["refused"] = "outside_team"
-        return result
-    text, cut, modified = read
-    result.update(exists=True, modified=_iso(datetime.fromtimestamp(modified, timezone.utc)), text=text,
-                  truncated=cut)
-    return result
+    read = read_team_file(path, team_roots(service, room, team["reports"]))
+    return {"kind": kind, "path": path, "exists": read["exists"], "at": stamp, "modified": read["modified"],
+            "text": read["text"], "truncated": read["truncated"],
+            **({"refused": read["refused"]} if "refused" in read else {})}
 
 
 # Text

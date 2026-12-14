@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from session_dns import audit, charter as charters, staffing
+from session_dns import audit, charter as charters, digest, staffing
 from session_dns.config import Config
 from session_dns.models import Error
 from session_dns.service import Service
@@ -136,6 +136,20 @@ class AuditTests(unittest.TestCase):
         second = self.run_audit(dry_run=True, now=datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc))
         self.assertEqual(second["previous_report"], str(ours))
 
+    def test_folders_that_are_not_audits_are_ignored_not_fatal(self):
+        first = self.run_audit(now=datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc))
+        ours = Path(first["folder"]) / "report.md"
+        ours.write_text("## Verdict: on track\n", encoding="utf-8")
+        # isdigit() is true for "²" and int() refuses it.
+        for name in ("archive-\u00b2", "20261214T100000Z-\u00b2", "20261214T100000Z-\u0663"):
+            (self.reports / name).mkdir()
+        self.assertEqual(staffing.latest_report(self.reports), str(ours))
+        planned = self.run_audit(dry_run=True, now=datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(planned["previous_report"], str(ours))
+        team = self.service.digest("@shop", git=False, live=False)["team"]
+        self.assertEqual((team["previous_report"], [a["at"] for a in team["audits"]]),
+                         (str(ours), [Path(first["folder"]).name]))
+
     def test_wait_gives_a_verdict_only_when_the_secretary_finished(self):
         def secretary_writes(target, text):
             path = next(line.split(": ", 1)[1] for line in text.splitlines()
@@ -166,6 +180,67 @@ class AuditTests(unittest.TestCase):
         result = self.run_audit(wait=True, timeout=5, interval=0.05)
         self.assertFalse(result["report_exists"])
         self.assertEqual(result["errors"], [f"report_missing: the secretary ended without writing {result['report']}"])
+
+    def test_wait_reads_the_report_inside_the_team_only(self):
+        outside = self.root / "outside.md"
+        outside.write_text("## Verdict: from outside the team\n", encoding="utf-8")
+        inside = self.project / "notes" / "audit.md"
+        inside.parent.mkdir()
+        inside.write_text("## Verdict: inside the room's scope\r\n", encoding="utf-8")
+        target = {}
+
+        def secretary_links(to, text):
+            path = next(line.split(": ", 1)[1] for line in text.splitlines()
+                        if line.startswith("Write your report to: "))
+            Path(path).symlink_to(target["file"])
+        self.on_send = secretary_links
+        # A report that resolves outside the room's scopes and reports folder is missing, and is not read.
+        target["file"] = outside
+        result = self.run_audit(wait=True, timeout=5, interval=0.05)
+        self.assertEqual((result["report_exists"], result["refused"]), (False, "outside_team"))
+        self.assertNotIn("verdict", result)
+        self.assertTrue(result["errors"][0].startswith("report_missing: "), result["errors"])
+        self.assertIn("outside_team", result["errors"][0])
+        # One inside the room's scope is read, as digest --file reads it.
+        target["file"] = inside
+        result = self.run_audit(wait=True, timeout=5, interval=0.05)
+        self.assertEqual((result["report_exists"], result["verdict"]), (True, "inside the room's scope"))
+        self.assertNotIn("refused", result)
+
+    def test_wait_takes_the_verdict_from_the_whole_report(self):
+        written = {}
+
+        def secretary_writes(to, text):
+            path = next(line.split(": ", 1)[1] for line in text.splitlines()
+                        if line.startswith("Write your report to: "))
+            with open(path, "w", encoding="utf-8", newline="") as file:  # write_text has no newline before 3.10
+                file.write(written["text"])
+        self.on_send = secretary_writes
+        # A verdict line across the 40,000 characters digest --file prints, and one after them.
+        for offset in (39984, 40010):
+            written["text"] = "x" * (offset - 1) + "\n## Verdict: pass only after fixes\nDetails.\n"
+            result = self.run_audit(wait=True, timeout=5, interval=0.05)
+            self.assertEqual(result["verdict"], "pass only after fixes", offset)
+        # A file too large to be a report is not read at all, and says so.
+        written["text"] = "## Verdict: pass\n" + "x" * 200
+        with patch.object(digest, "WHOLE_BYTES", 100):
+            result = self.run_audit(wait=True, timeout=5, interval=0.05)
+        self.assertEqual((result["report_exists"], result["refused"]), (True, "too_large"))
+        self.assertNotIn("verdict", result)
+        self.assertTrue(result["errors"][0].startswith("report_unreadable: "), result["errors"])
+
+    def test_digest_and_audit_pick_the_same_previous_report(self):
+        first = self.run_audit(now=datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc))
+        # The round's report is a link to a file inside the room's scope but outside the reports folder.
+        kept = self.project / "notes" / "first-audit.md"
+        kept.parent.mkdir()
+        kept.write_text("## Verdict: on track\n", encoding="utf-8")
+        report = Path(first["folder"]) / "report.md"
+        report.symlink_to(kept)
+        planned = self.run_audit(dry_run=True, now=datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc))
+        team = self.service.digest("@shop", git=False, live=False)["team"]
+        self.assertEqual((planned["previous_report"], team["previous_report"]), (str(report), str(report)))
+        self.assertEqual(self.service.digest("@shop", file="report")["text"], "## Verdict: on track\n")
 
     def test_wait_follows_this_runs_session_not_the_alias(self):
         later = {}
@@ -416,7 +491,6 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(staffing.staff(self.service, manifest)["members"][0]["status"], "existing")
 
     def test_verdict_line(self):
-        path = self.root / "r.md"
         for text, expected in (("# Title\n\n1. Verdict: behind.\n", "Verdict: behind."),
                                ("## 结论\n进度落后\n", "进度落后"),
                                ("# Audit\n## 1. 一句话结论\n\n- 进度正常\n## 2. 决定\n", "进度正常"),
@@ -425,9 +499,8 @@ class AuditTests(unittest.TestCase):
                                ("## Verdict\n## Next steps\nDeploy\n", None),
                                ("# Title\nPlain first line\nmore\n", None),
                                ("\n\n", None)):
-            path.write_text(text, encoding="utf-8")
-            self.assertEqual(audit.verdict(path), expected)
-        self.assertIsNone(audit.verdict(self.root / "missing.md"))
+            self.assertEqual(audit.verdict_text(text), expected)
+        self.assertEqual(audit.verdict_text("## Verdict\r\nbehind\r\n"), "behind")
 
     def test_cli_dry_run_is_read_only(self):
         env = {k: v for k, v in os.environ.items()

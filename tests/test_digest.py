@@ -40,6 +40,11 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(paths, [("src/parser.py", False), ("/home/user/out.log", False), ("a/lead", True)])
         self.assertEqual(shas, ["3f2a9c1"])
 
+    def test_counts_and_audit_names_take_ascii_digits_only(self):
+        self.assertEqual((digest._number("12"), digest._number("\u00b2"), digest._number(""), digest._number(None)),
+                         (12, None, None, None))
+        self.assertIsNone(digest._AUDIT_NAME.fullmatch("20261214T100000Z-\u0663"))
+
     def test_durations_and_since(self):
         now = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
         self.assertEqual(digest.parse_duration("1h30m"), 5400)
@@ -564,12 +569,53 @@ class DigestTests(unittest.TestCase):
         team = self.build("@team", {"ended_text": ""}, git=False, live=False)["team"]
         self.assertEqual(team["audits"][0]["verified"], {"done": 2, "total": 3})
 
+    def test_team_audit_verdicts_come_from_the_whole_report(self):
+        cut = "x" * 39983 + "\n## Verdict: pass only after fixes\n"
+        self.staffed([("20261212T100000Z", cut), ("20261213T100000Z", "## Verdict: pass\n" + "x" * 200)])
+        with patch.object(digest, "WHOLE_BYTES", 50000):
+            team = self.build("@team", {"ended_text": ""}, git=False, live=False)["team"]
+        self.assertEqual([(a["at"], a["verdict"], a.get("unreadable")) for a in team["audits"]],
+                         [("20261213T100000Z", "pass", None),
+                          ("20261212T100000Z", "pass only after fixes", None)])
+        with patch.object(digest, "WHOLE_BYTES", 100):
+            team = self.build("@team", {"ended_text": ""}, git=False, live=False)["team"]
+        self.assertEqual([(a["verdict"], a.get("unreadable")) for a in team["audits"]],
+                         [(None, "too_large"), (None, "too_large")])
+        # digest --file still prints at most FILE_CHARS of it.
+        read = self.reader().digest("@team", file="report", at="20261212T100000Z")
+        self.assertEqual((len(read["text"]), read["truncated"]), (digest.FILE_CHARS, True))
+
+    def test_a_secretarys_count_in_any_decimal_digits(self):
+        reports, _ = self.staffed([("20261212T100000Z", "## Verdict\nours\n")])
+        path = reports / "20261212T100000Z" / "report.md"
+        self.lead.join("team/sec", "codex:sec", role="secretary")
+        self.open("codex:sec").report(f"two of three | verified \uff12 of \u0663 | {path}")
+        team = self.build("@team", {"ended_text": ""}, git=False, live=False)["team"]
+        self.assertEqual(team["audits"][0]["verified"], {"done": 2, "total": 3})
+
     def test_a_file_other_than_report_opens_no_audit_report(self):
         self.staffed([("20261212T100000Z", "## Verdict\nours\n")])
         refuse = AssertionError("an audit report was read")
-        with patch("session_dns.audit.verdict", side_effect=refuse):
+        with patch("session_dns.audit.verdict_text", side_effect=refuse), \
+                patch.object(digest, "_read_checked", wraps=digest._read_checked) as read:
             for kind in ("contract", "board", "log"):
                 self.assertEqual(self.reader().digest("@team", file=kind)["kind"], kind)
+        self.assertFalse(any(str(call.args[0]).endswith("report.md") for call in read.call_args_list))
+
+    def test_team_files_keep_their_own_line_endings(self):
+        _, folder = self.staffed()
+        (folder / "BOARD.md").write_bytes(b"AB\r\nCD\r\nlone\rend\n")
+        self.assertEqual(self.reader().digest("@team", file="board")["text"], "AB\r\nCD\r\nlone\rend\n")
+        os.environ.update({"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test", "SESSION_DNS_HOSTS": "",
+                           "SESSION_DNS_SESSION_VIEW": str(self.path / "absent"), "HOME": str(self.path)})
+        for extra in ((), ("--json",)):
+            stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="")
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["digest", "@team", "--file", "board", *extra]), 0)
+            stdout.flush()
+            printed = stdout.buffer.getvalue().decode("utf-8")
+            text = json.loads(printed)["text"] if extra else printed
+            self.assertEqual(text, "AB\r\nCD\r\nlone\rend\n", extra)
 
     def routed(self, pack):
         return {item["id"]: item for item in pack["work"]}, [(w["waiter"], w["on"], w["id"]) for w in pack["waiting"]]
@@ -815,6 +861,98 @@ class DigestTests(unittest.TestCase):
         facts = digest.git_facts(str(repo))
         self.assertIs(facts["merged"], True)
         self.assertIn(" merged ", digest._git_text(facts))
+
+    def test_a_worktree_member_shows_its_worktree_not_the_folder_of_its_report(self):
+        from session_dns import charter
+        worktree = self.path / "team" / "wt-w2"
+        git(self.repo, "worktree", "add", "-q", "-b", "member", str(worktree))
+        git(worktree, "commit", "-q", "--allow-empty", "-m", "Work in the worktree")
+        # The report names a file in the shared checkout, and the session's latest folder is that file's folder.
+        handoffs = self.repo / ".team" / "handoffs"
+        handoffs.mkdir(parents=True)
+        (handoffs / "w2.md").write_text("handoff\n", encoding="utf-8")
+        self.folders["codex:w2"] = handoffs
+        # As spawn --worktree records it for the session.
+        charter.keep(self.config.db, {"harness": "codex", "native_id": "w2"}, None, None,
+                     worktree={"path": str(worktree), "branch": "member"})
+        self.open("codex:w2").report(f"Handoff written to {handoffs / 'w2.md'}")
+        pack = self.build("@team", {"ended_text": ""})
+        members = {entry["ref"]: entry for entry in pack["members"]}
+        w2 = members["team/w2"]
+        self.assertEqual((w2["cwd"], w2["git"]["branch"]), (str(worktree), "member"))
+        self.assertEqual(w2["cwd_source"], "worktree")
+        self.assertEqual((members["team/w1"]["cwd"], members["team/w1"]["cwd_source"]), (str(self.repo), "session"))
+        report, = [item for item in pack["reports"] if item["from"] == "team/w2"]
+        self.assertTrue(report["evidence"][0]["exists"], report["evidence"])
+        # A recorded worktree that is gone falls back to the session's folder.
+        git(self.repo, "worktree", "remove", "--force", str(worktree))
+        w2 = {entry["ref"]: entry for entry in self.build("@team", {"ended_text": ""})["members"]}["team/w2"]
+        self.assertEqual((w2["cwd"], w2["cwd_source"]), (str(handoffs), "session"))
+
+    def test_relative_evidence_is_looked_for_where_the_member_is_and_where_it_works(self):
+        from session_dns import charter
+        worktree = self.path / "team" / "wt-w2"
+        git(self.repo, "worktree", "add", "-q", "-b", "member", str(worktree))
+        (worktree / "tool").mkdir()
+        (worktree / "tool" / "made.py").write_text("x\n", encoding="utf-8")
+        handoffs = self.repo / ".team" / "handoffs"
+        (handoffs / "notes").mkdir(parents=True)
+        (handoffs / "notes" / "done.md").write_text("done\n", encoding="utf-8")
+        self.folders["codex:w2"] = handoffs
+        charter.keep(self.config.db, {"harness": "codex", "native_id": "w2"}, None, None,
+                     worktree={"path": str(worktree), "branch": "member"})
+        # One path relative to the session's latest folder, one relative to its worktree, one nowhere.
+        self.open("codex:w2").report("See notes/done.md, tool/made.py and gone/lost.md")
+        pack = self.build("@team", {"ended_text": ""})
+        report, = [item for item in pack["reports"] if item["from"] == "team/w2"]
+        found = {item["value"]: (item["exists"], item["resolved"]) for item in report["evidence"]}
+        self.assertEqual(found, {"notes/done.md": (True, str(handoffs / "notes" / "done.md")),
+                                 "tool/made.py": (True, str(worktree / "tool" / "made.py")),
+                                 "gone/lost.md": (False, str(handoffs / "gone" / "lost.md"))})
+        self.assertFalse(report["unverified"])
+
+    def test_relative_evidence_from_the_root_of_the_checkout_the_member_sits_in(self):
+        from session_dns import charter
+        worktree = self.path / "team" / "wt-w2"
+        git(self.repo, "worktree", "add", "-q", "-b", "member", str(worktree))
+        # Only in the shared checkout, which the worktree member sits in a subfolder of.
+        (self.repo / "src" / "x.py").write_text("x = 1\n", encoding="utf-8")
+        handoffs = self.repo / ".team" / "handoffs"
+        handoffs.mkdir(parents=True)
+        self.folders["codex:w2"] = handoffs
+        charter.keep(self.config.db, {"harness": "codex", "native_id": "w2"}, None, None,
+                     worktree={"path": str(worktree), "branch": "member"})
+        self.open("codex:w2").report("Changed src/x.py")
+        pack = self.build("@team", {"ended_text": ""})
+        report, = [item for item in pack["reports"] if item["from"] == "team/w2"]
+        self.assertEqual([(item["value"], item["exists"], item["resolved"]) for item in report["evidence"]],
+                         [("src/x.py", True, str(self.repo / "src" / "x.py"))])
+        self.assertFalse(report["unverified"])
+
+    def test_a_member_with_no_session_folder_works_in_its_cards_scope(self):
+        # No worktree recorded and no folder in the session's record: the first scope it registered.
+        self.lead.join("team/w3", "codex:w3", role="worker", scopes=[self.clean])
+        for target in ("@team", "team/w3"):
+            members = {entry["ref"]: entry for entry in self.build(target, {"ended_text": ""})["members"]}
+            w3 = members["team/w3"]
+            self.assertEqual((w3["cwd"], w3["cwd_source"], (w3["git"] or {}).get("branch")),
+                             (str(self.clean), "card", "main"), target)
+
+    def test_a_card_whose_first_scope_is_gone_falls_back_to_the_next_scope_that_is_a_folder(self):
+        # No worktree and no session folder; three scopes on the card, the second a git repository.
+        first = self.path / "team" / "first"
+        last = self.path / "team" / "last"
+        first.mkdir()
+        last.mkdir()
+        self.lead.join("team/w4", "codex:w4", role="worker", scopes=[first, self.clean, last])
+        w4 = {entry["ref"]: entry for entry in self.build("@team", {"ended_text": ""})["members"]}["team/w4"]
+        self.assertEqual((w4["cwd"], w4["cwd_source"]), (str(first), "card"))
+        first.rmdir()
+        for target in ("@team", "team/w4"):
+            members = {entry["ref"]: entry for entry in self.build(target, {"ended_text": ""})["members"]}
+            w4 = members["team/w4"]
+            self.assertEqual((w4["cwd"], w4["cwd_source"], (w4["git"] or {}).get("branch")),
+                             (str(self.clean), "card", "main"), target)
 
     def test_commit_since_window(self):
         facts = digest.git_facts(str(self.repo), since=datetime.now(timezone.utc) - timedelta(days=1))
