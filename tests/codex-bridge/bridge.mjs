@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import test from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {runBridge} from '../../bridges/codex-bridge/lib/bridge.mjs';
+import {helpText} from '../../bridges/codex-bridge/lib/help.mjs';
 import {RpcError} from '../../bridges/codex-bridge/lib/rpc.mjs';
 
 const threadId = '10000000-0000-4000-8000-00000000000a';
@@ -461,4 +465,61 @@ test('auto-start handles nested cause.code, ignores non-recoverable errors, and 
   }, async () => {
     throw Object.assign(new Error('missing'), {code: 'ENOENT'});
   }), error => error.receipt.status === 'timed_out' && error.receipt.unconfirmed === undefined);
+});
+
+test('the transport and codex program reach connect only when given', async () => {
+  const seen = [];
+  const server = peer({'thread/resume': resume, 'thread/queue/add': ack});
+  const recording = async (socketPath, options) => {
+    seen.push(options);
+    return server.connect(socketPath, options);
+  };
+  await runBridge({...send, wait: false}, recording);
+  await runBridge({...send, wait: false, transport: 'proxy', codex: 'C:\\Codex\\codex.exe'}, recording);
+  assert.deepEqual(seen.map(({transport, codex}) => [transport, codex]),
+    [[undefined, undefined], ['proxy', 'C:\\Codex\\codex.exe']]);
+  assert.ok(!('transport' in seen[0]) && !('codex' in seen[0]));
+});
+
+// What `codex-bridge --help` printed in the last release. Outside Windows it is printed unchanged.
+const POSIX_HELP = `codex-bridge send THREAD TEXT [--wait | --no-wait]
+codex-bridge new [--cwd DIR] [--model MODEL] [--effort EFFORT] [--name TITLE] [TEXT] [--wait | --no-wait]
+codex-bridge rename THREAD --name TITLE
+
+Use - for TEXT to read stdin. THREAD is a UUID, codex:UUID, or codex://threads/UUID.
+--name TITLE        Set the thread title with new or rename
+--model MODEL       Model for new thread (default: Codex config.toml)
+--effort EFFORT     Reasoning effort for new thread (e.g. medium, high, xhigh)
+--timeout SECONDS   Total deadline including queue time (default 1800)
+--socket PATH       Unix socket (default: $CODEX_HOME/app-server-control/app-server-control.sock)
+--json              Print a machine-readable receipt; errors go to stderr
+
+Default socket connections automatically start the managed daemon if needed.
+Managed threads wait for their own turn by default. Desktop queue delivery returns at enqueue.`;
+
+test('--help prints the last release\'s text outside Windows, and on Windows says how the socket is reached', async () => {
+  // The output of `codex-bridge --help` at the last release, by hash, so this copy cannot drift from it.
+  assert.equal(createHash('sha256').update(POSIX_HELP + '\n').digest('hex'),
+    'af638e67c35d23ac5208b6d3f8967f8475747f84b28b820d3e9f59a49a2be1f8');
+  for (const platform of ['darwin', 'linux']) assert.equal(helpText(platform), POSIX_HELP);
+  const windows = helpText('win32');
+  const note = '\nOn Windows the socket is reached through `codex app-server proxy` with the native codex.exe\n' +
+    '(config/paths.json codex, else codex.exe on PATH).';
+  assert.ok(windows.includes(note));
+  assert.equal(windows.replace(note, ''), POSIX_HELP);
+  assert.equal(helpText(), helpText(process.platform));
+  // The command line prints the text of the platform it runs on.
+  const entry = fileURLToPath(new URL('../../bridges/codex-bridge/lib/entry.mjs', import.meta.url));
+  const printed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [entry, '--help'], {stdio: ['ignore', 'pipe', 'pipe']});
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', status => resolve({status, stdout, stderr}));
+  });
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.equal(printed.stderr, '');
+  assert.equal(printed.stdout, (process.platform === 'win32' ? windows : POSIX_HELP) + '\n');
 });

@@ -7,14 +7,13 @@ changes, a folder it did not make or a branch it did not make.
 """
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import os
 from pathlib import Path
 import subprocess
 import time
 
-from . import scope
+from . import portable, scope
 from .models import Error
 
 
@@ -115,7 +114,7 @@ def _repository_locked(locks, common):
         deadline = time.monotonic() + LOCK_WAIT
         while True:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                portable.flock(descriptor, portable.LOCK_EX | portable.LOCK_NB)
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -147,7 +146,7 @@ def _claimed(locks, target):
     descriptor = os.open(folder / f"{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            portable.flock(descriptor, portable.LOCK_EX | portable.LOCK_NB)
         except OSError as exc:
             raise Error("worktree_conflict", f"Another spawn is making a worktree at {target} now.",
                         path=target) from exc

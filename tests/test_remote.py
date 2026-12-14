@@ -1,5 +1,4 @@
 import dataclasses
-import fcntl
 import json
 import os
 import shlex
@@ -14,6 +13,8 @@ from unittest.mock import ANY, MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns import portable  # noqa: E402
 
 from session_dns import remote
 from session_dns.config import Config
@@ -76,6 +77,8 @@ else:
 '''
 
 
+@unittest.skipIf(os.name == "nt", "the fake ssh runs the remote command line with /bin/sh, the shell a remote "
+                 "machine would use; Windows has none to run it with")
 class RemoteCase(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(os.environ)
@@ -676,10 +679,10 @@ class FollowTests(RemoteCase):
         old = self.send("forever")
         lock = os.open(self.lead._follow_lock_path("beta"), os.O_CREAT | os.O_RDWR)
         self.addCleanup(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         self.assertEqual(self.lead.follow("beta")["status"], "duplicate")
         self.assertEqual(self.lead._start_follower("beta")["status"], "running")
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        portable.flock(lock, portable.LOCK_UN)
         result = self.lead.follow("beta", timeout=0, interval=0.01)
         self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]], [(old["dispatch_id"], "timeout")])
         self.assertIn("is still running (timeout)", self.lead.check()["messages"][0]["body"])

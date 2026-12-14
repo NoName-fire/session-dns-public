@@ -20,8 +20,24 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from session_dns import portable
 from session_dns.adapters import SessionView, adapters_for
 from session_dns.models import Error
+
+
+def _run_text_as_on_posix(arguments, text, *, timeout, env=None, hold=None):
+    """portable.run_text by subprocess.run, as on POSIX. The bridge tests fake subprocess.run to test how
+    receipts are read; Windows starts the bridge in a job through Popen instead (tested in test_windows)."""
+    stdin_options = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
+    return subprocess.run(arguments, **stdin_options, capture_output=True, encoding="utf-8", timeout=timeout,
+                          check=False, env=env)
+
+
+def run_bridges_by_subprocess_run(test):
+    if portable.WINDOWS:
+        patcher = patch.object(portable, "run_text", _run_text_as_on_posix)
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 THREAD_ID = "01234567-89ab-cdef-0123-456789abcdef"
@@ -77,6 +93,11 @@ def frame(opcode, data, final=True):
 
 def response(request, result):
     return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode("utf-8")
+
+
+UNIX_SERVER = unittest.skipUnless(hasattr(socket, "AF_UNIX"), "the stand-in server listens on an AF_UNIX socket, "
+                                  "which Python's socket module does not offer on Windows; test_windows connects the "
+                                  "client to a real one there")
 
 
 @contextmanager
@@ -246,6 +267,7 @@ class SessionViewTests(unittest.TestCase):
 
 class BridgeTests(unittest.TestCase):
     def setUp(self):
+        run_bridges_by_subprocess_run(self)
         self.adapter = adapters_for(config())["codex"]
         self.receipt = {
             "status": "queued", "threadId": THREAD_ID, "queue_id": "queue-42",
@@ -367,6 +389,7 @@ class BridgeTests(unittest.TestCase):
 
 class DshBridgeTests(unittest.TestCase):
     def setUp(self):
+        run_bridges_by_subprocess_run(self)
         self.sid = f"session-{THREAD_ID}"
         self.adapter = adapters_for(config())["dsh"]
 
@@ -506,6 +529,7 @@ class DshBridgeTests(unittest.TestCase):
         self.assertIs(error.exception.details["unconfirmed"], False)
 
 
+@UNIX_SERVER
 class CodexProbeTests(unittest.TestCase):
     def test_paginated_probe_with_fragmented_response_and_interleaved_ping(self):
         def handle(client, stream):
@@ -679,6 +703,7 @@ class FakeReadState:
         return any(method == "thread/readState/update" for method, _ in self.calls)
 
 
+@UNIX_SERVER
 class CodexMarkReadTests(unittest.TestCase):
     def mark(self, rpc, ours=()):
         from session_dns.adapters.codex import _mark_read

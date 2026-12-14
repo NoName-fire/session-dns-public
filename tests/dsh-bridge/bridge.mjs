@@ -1,23 +1,34 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {EventEmitter, once} from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import {join} from 'node:path';
+import {join, win32} from 'node:path';
 import {spawn} from 'node:child_process';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {BridgeError, chooseSocket, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
+import {helpText} from '../../bridges/dsh-bridge/lib/help.mjs';
 import {
-  parseSessionId, secondarySocketPath, siblingSocketPaths, turnOfRequest, validateRequestId,
+  defaultSocketPath, parseSessionId, pipeUser, secondarySocketPath, siblingSocketPaths, turnOfRequest,
+  validateRequestId, validateSocketPath,
 } from '../../bridges/dsh-bridge/lib/protocol.mjs';
 import {
-  apply, bindBridgeSocket, bindSocket, createBridgeServer, registerSessionDnsTools, sessionDnsCommand,
-  sessionDnsTool,
+  apply, bindBridgeSocket, bindSocket, createBridgeServer, registerSessionDnsTools, releaseSocket,
+  sessionDnsCommand, sessionDnsTool,
 } from '../../bridges/dsh-bridge/plugin/index.mjs';
 
 const SID_A = 'session-10000000-0000-4000-8000-00000000000a';
 const SID_B = 'session-20000000-0000-4000-8000-00000000000b';
 const ENTRY = fileURLToPath(new URL('../../bridges/dsh-bridge/lib/entry.mjs', import.meta.url));
+const WINDOWS = process.platform === 'win32';
+let pipeCount = 0;
+
+/** Where a test server listens: a socket in `dir`, or on Windows a named pipe of this test run. */
+function testSocket(dir, name) {
+  return WINDOWS ? `\\\\.\\pipe\\dshb-test-${process.pid}-${++pipeCount}` : join(dir, name);
+}
 
 function createFakeHost(options = {}) {
   const agents = new Map();
@@ -135,7 +146,7 @@ function createFakeHost(options = {}) {
 
 async function withServer(ctx, fn) {
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-'));
-  const sock = join(dir, 'bridge.sock');
+  const sock = testSocket(dir, 'bridge.sock');
   const server = createBridgeServer(ctx);
   await bindSocket(server, sock);
   try {
@@ -377,7 +388,7 @@ test('subagent session is rejected and disconnect before accepted marks unconfir
 
   // Disconnect before accepted must flag unconfirmed: 'prompt'
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-drop-'));
-  const sock = join(dir, 'drop.sock');
+  const sock = testSocket(dir, 'drop.sock');
   const dropServer = net.createServer(socket => {
     socket.once('data', () => socket.destroy());
   });
@@ -441,16 +452,18 @@ test('CLI entry supports stdin, --json, and --help cleanly', async () => {
 });
 
 test('multi-chunk UTF-8, post-create error metadata, pre-create validation, and regular-file socket safety', async () => {
-  // 1. bindSocket must refuse to unlink a regular file
-  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-reg-'));
-  const regFile = join(dir, 'not-a-socket');
-  fs.writeFileSync(regFile, 'keep-me');
-  const dummyServer = createBridgeServer(createFakeHost().ctx);
-  try {
-    await assert.rejects(bindSocket(dummyServer, regFile), /non-socket/);
-    assert.equal(fs.readFileSync(regFile, 'utf8'), 'keep-me');
-  } finally {
-    fs.rmSync(dir, {recursive: true, force: true});
+  // 1. bindSocket must refuse to unlink a regular file (a named pipe has no file to protect)
+  if (!WINDOWS) {
+    const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-reg-'));
+    const regFile = join(dir, 'not-a-socket');
+    fs.writeFileSync(regFile, 'keep-me');
+    const dummyServer = createBridgeServer(createFakeHost().ctx);
+    try {
+      await assert.rejects(bindSocket(dummyServer, regFile), /non-socket/);
+      assert.equal(fs.readFileSync(regFile, 'utf8'), 'keep-me');
+    } finally {
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
   }
 
   // 2. Pre-create validation rejects malformed model without creating an orphan session
@@ -848,6 +861,7 @@ test('the session-dns command comes from the setting, the environment, then the 
   assert.deepEqual(sessionDnsCommand({sessionDns: ' /opt/sd '}, {}), ['/opt/sd']);
   assert.deepEqual(sessionDnsCommand({sessionDns: ['python3', '/x/session-dns']}, {}), ['python3', '/x/session-dns']);
   assert.deepEqual(sessionDnsCommand({}, {SESSION_DNS_COMMAND: '/env/sd'}), ['/env/sd']);
+  if (WINDOWS) return; // The Windows lookup has its own test below.
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'dsh-bridge-path-'));
   try {
     fs.writeFileSync(join(dir, 'session-dns'), '#!/bin/sh\n', {mode: 0o755});
@@ -899,7 +913,7 @@ test('the real session-dns answers a tool call from a DSH session', async () => 
 test('apply registers the tools only where DSH has a tool registry', async () => {
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'dsh-bridge-apply-'));
   const saved = process.env.DSH_BRIDGE_SOCKET;
-  process.env.DSH_BRIDGE_SOCKET = join(dir, 'bridge.sock');
+  process.env.DSH_BRIDGE_SOCKET = testSocket(dir, 'bridge.sock');
   try {
     const host = createFakeHost();
     const closers = [];
@@ -927,7 +941,9 @@ function profiled(host, profile) {
   return {...host.ctx, get: name => (name === 'profileContext' ? {name: profile} : undefined)};
 }
 
-test('a second DSH host binds a socket of its own, and requests prefer the session\'s host, then the desktop app', async () => {
+test('a second DSH host binds a socket of its own, and requests prefer the session\'s host, then the desktop app', {
+  skip: WINDOWS && 'Unix sockets; the named-pipe version follows',
+}, async () => {
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-two-'));
   const main = join(dir, 'dsh-bridge.sock');
   const web = createFakeHost();
@@ -987,4 +1003,352 @@ test('a second DSH host binds a socket of its own, and requests prefer the sessi
     }
     fs.rmSync(dir, {recursive: true, force: true});
   }
+});
+
+// Windows: named pipes. These run anywhere: the platform, the pipe listing and the file lookups are passed in.
+const PIPE = '\\\\.\\pipe\\dsh-bridge-alice';
+
+test('on Windows the default socket is a pipe named for the user, and a second host gets a pipe of its own', () => {
+  assert.equal(defaultSocketPath({}, {platform: 'win32', username: 'Alice'}), PIPE);
+  assert.equal(defaultSocketPath({}, {platform: 'win32', username: 'A Li$ce.2'}), '\\\\.\\pipe\\dsh-bridge-a_20li_24ce_2e2');
+  // DSH_HOME holds no pipe; a named socket still comes first.
+  assert.equal(defaultSocketPath({DSH_HOME: 'C:\\dsh'}, {platform: 'win32', username: 'alice'}), PIPE);
+  assert.equal(defaultSocketPath({DSH_BRIDGE_SOCKET: ' \\\\.\\pipe\\mine '}, {platform: 'win32'}), '\\\\.\\pipe\\mine');
+  assert.match(defaultSocketPath({}, {platform: 'win32'}), /^\\\\\.\\pipe\\dsh-bridge-[a-z0-9_]+$/);
+  assert.equal(defaultSocketPath({DSH_HOME: '/h'}, {platform: 'darwin', username: 'alice'}), '/h/dsh-bridge/dsh-bridge.sock');
+  assert.equal(secondarySocketPath(PIPE, 'web'), PIPE + '-web');
+  assert.equal(secondarySocketPath(PIPE, '../x y'), PIPE + '-xy');
+  assert.equal(secondarySocketPath(PIPE, undefined), `${PIPE}-${process.pid}`);
+});
+
+test('second hosts on Windows are the pipes listed beside the default one', () => {
+  const listed = ['dsh-bridge-alice', 'dsh-bridge-alice-web', 'DSH-BRIDGE-ALICE-desktop', 'dsh-bridge-alicex',
+    'dsh-bridge-bob-web', 'other'];
+  const list = () => listed;
+  assert.deepEqual(siblingSocketPaths(PIPE, {list}),
+    ['\\\\.\\pipe\\DSH-BRIDGE-ALICE-desktop', '\\\\.\\pipe\\dsh-bridge-alice-web']);
+  assert.deepEqual(siblingSocketPaths('\\\\?\\pipe\\dsh-bridge-alice', {list}),
+    ['\\\\?\\pipe\\DSH-BRIDGE-ALICE-desktop', '\\\\?\\pipe\\dsh-bridge-alice-web']);
+  assert.deepEqual(siblingSocketPaths(PIPE, {list: () => { throw new Error('no pipes here'); }}), []);
+  // A Unix socket never lists pipes.
+  assert.deepEqual(siblingSocketPaths('/nonexistent/dsh-bridge.sock', {list: () => assert.fail('listed pipes')}), []);
+});
+
+test('on Windows only a named pipe is a socket path, and a pipe is none elsewhere', () => {
+  for (const good of [PIPE, '\\\\?\\pipe\\dsh-bridge-alice-web', '\\\\.\\PIPE\\x', '\\\\.\\pipe\\' + 'a'.repeat(247)]) {
+    assert.equal(validateSocketPath(good, 'win32'), good);
+  }
+  for (const bad of ['C:\\Users\\alice\\.dsh\\dsh-bridge\\dsh-bridge.sock', '/tmp/dsh-bridge.sock', '\\\\.\\pipe\\',
+    '\\\\.\\pipe\\a\\b', '\\\\.\\pipe\\a\0', '\\\\server\\pipe\\x', '\\\\.\\pipe\\' + 'a'.repeat(248), undefined]) {
+    assert.throws(() => validateSocketPath(bad, 'win32'), /Expected a named pipe path/, String(bad));
+  }
+  for (const platform of ['darwin', 'linux']) {
+    assert.throws(() => validateSocketPath(PIPE, platform), /Expected an absolute Unix socket path/);
+  }
+});
+
+/** A server that listens on pipe names the way Node does on Windows: a name in use fails with EADDRINUSE. */
+function pipeServer(busy = []) {
+  const server = new EventEmitter();
+  server.bound = [];
+  server.listen = (path, callback) => {
+    setImmediate(() => {
+      if (busy.includes(path)) {
+        server.emit('error', Object.assign(new Error('listen EADDRINUSE: address already in use ' + path),
+          {code: 'EADDRINUSE'}));
+      } else {
+        server.bound.push(path);
+        callback();
+      }
+    });
+    return server;
+  };
+  return server;
+}
+
+test('on Windows the plugin listens on the pipe as it is, and a second host takes the pipe beside it', async () => {
+  // The Unix socket steps (directory, stale-socket probe, chmod) would fail on a pipe path here.
+  const first = pipeServer();
+  assert.equal(await bindBridgeSocket(first, {path: PIPE, named: false}, 'web', 'win32'), PIPE);
+  assert.deepEqual(first.bound, [PIPE]);
+  const second = pipeServer([PIPE]);
+  assert.equal(await bindBridgeSocket(second, {path: PIPE, named: false}, 'desktop', 'win32'), PIPE + '-desktop');
+  assert.deepEqual(second.bound, [PIPE + '-desktop']);
+  // A pipe that was named is not replaced by another.
+  await assert.rejects(bindBridgeSocket(pipeServer([PIPE]), {path: PIPE, named: true}, 'web', 'win32'),
+    /bridge_already_running/);
+  const denied = new EventEmitter();
+  denied.listen = () => {
+    setImmediate(() => denied.emit('error', Object.assign(new Error('listen EACCES'), {code: 'EACCES'})));
+    return denied;
+  };
+  await assert.rejects(bindSocket(denied, PIPE, 'win32'), {code: 'EACCES'});
+  await assert.rejects(bindSocket(pipeServer(), '/tmp/dsh-bridge.sock', 'win32'), /Expected a named pipe path/);
+
+  // The pipe goes with its server; elsewhere the socket file is removed.
+  if (WINDOWS) return;
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-rel-'));
+  try {
+    const stale = join(dir, 's.sock');
+    const binder = spawn(process.execPath, ['-e',
+      `require('node:net').createServer().listen(${JSON.stringify(stale)}, () => process.kill(process.pid, 'SIGKILL'))`]);
+    await once(binder, 'exit');
+    assert.ok(fs.lstatSync(stale).isSocket());
+    releaseSocket(stale, 'win32');
+    assert.ok(fs.lstatSync(stale).isSocket());
+    releaseSocket(stale, 'linux');
+    assert.equal(fs.existsSync(stale), false);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('on Windows the session-dns command is session-dns.exe on PATH, then in %USERPROFILE%\\.local\\bin', () => {
+  const files = new Set();
+  const exists = path => files.has(path);
+  const env = {PATH: 'C:\\Windows;"C:\\Program Files\\session-dns";relative;C:\\Tools;', USERPROFILE: 'C:\\Users\\alice',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD;.PY'};
+  const win = (environment, config = {}) => sessionDnsCommand(config, environment, {platform: 'win32', exists});
+  // The setting and the environment come first, as elsewhere.
+  assert.deepEqual(win({...env, SESSION_DNS_COMMAND: 'D:\\sd\\session-dns.exe'}), ['D:\\sd\\session-dns.exe']);
+  assert.deepEqual(win(env, {sessionDns: ['C:\\Python\\python.exe', 'C:\\sd\\session-dns']}),
+    ['C:\\Python\\python.exe', 'C:\\sd\\session-dns']);
+  assert.equal(win(env), undefined);
+  files.add('C:\\Users\\alice\\.local\\bin\\session-dns.exe');
+  assert.deepEqual(win(env), ['C:\\Users\\alice\\.local\\bin\\session-dns.exe']);
+  // A batch file or script on PATH is passed over.
+  for (const name of ['session-dns.cmd', 'session-dns.bat', 'session-dns.py', 'session-dns']) files.add('C:\\Windows\\' + name);
+  assert.deepEqual(win(env), ['C:\\Users\\alice\\.local\\bin\\session-dns.exe']);
+  // An exe on PATH comes before .local\bin, in PATH order (quoted entries too), and PATHEXT orders .com and .exe.
+  files.add('C:\\Tools\\session-dns.exe');
+  assert.deepEqual(win(env), ['C:\\Tools\\session-dns.exe']);
+  files.add('C:\\Program Files\\session-dns\\session-dns.exe');
+  files.add('C:\\Program Files\\session-dns\\session-dns.com');
+  assert.deepEqual(win(env), ['C:\\Program Files\\session-dns\\session-dns.com']);
+  assert.deepEqual(win({...env, PATHEXT: '.EXE;.COM'}), ['C:\\Program Files\\session-dns\\session-dns.exe']);
+  assert.deepEqual(win({...env, PATHEXT: '.BAT;.CMD'}), ['C:\\Program Files\\session-dns\\session-dns.exe']);
+  // Without USERPROFILE, the home directory.
+  const home = win32.join(os.homedir(), '.local', 'bin', 'session-dns.exe');
+  files.clear();
+  files.add(home);
+  assert.deepEqual(win({PATH: ''}), [home]);
+});
+
+test('on Windows the client takes a pipe and picks among hosts on pipes as among sockets', async () => {
+  const profiles = {[PIPE]: 'web', [PIPE + '-desktop']: 'desktop'};
+  const transport = async (socketPath, payload, {onFrame}) => {
+    if (!(socketPath in profiles)) throw Object.assign(new Error('connect ENOENT ' + socketPath), {code: 'ENOENT'});
+    if (payload.action === 'health') return onFrame({type: 'result', ok: true, version: 1, profile: profiles[socketPath]});
+    if (payload.action === 'status') {
+      return onFrame({type: 'result', ok: true, sessionId: payload.sessionId,
+        state: socketPath === PIPE ? 'live:idle' : 'offline'});
+    }
+    throw new Error('unexpected ' + payload.action);
+  };
+  assert.equal((await runBridge({action: 'health', socketPath: PIPE, platform: 'win32'}, transport)).profile, 'web');
+  await assert.rejects(runBridge({action: 'health', socketPath: '/tmp/dsh-bridge.sock', platform: 'win32'}, transport),
+    /Expected a named pipe path/);
+  const siblings = path => siblingSocketPaths(path,
+    {list: () => ['dsh-bridge-alice', 'dsh-bridge-alice-desktop', 'dsh-bridge-alice-gone']});
+  // New sessions go to the desktop app; a session goes to the host that has it loaded; a pipe nobody serves is
+  // passed over.
+  assert.equal(await chooseSocket(PIPE, {action: 'new', platform: 'win32'}, transport, siblings), PIPE + '-desktop');
+  assert.equal(await chooseSocket(PIPE, {action: 'send', sessionId: SID_A, platform: 'win32'}, transport, siblings), PIPE);
+  // Windows refuses a pipe that denies this user access with EPERM: nothing was sent.
+  await assert.rejects(runBridge({action: 'send', sessionId: SID_A, text: 'hi', socketPath: PIPE, platform: 'win32'},
+    async () => { throw Object.assign(new Error('connect EPERM ' + PIPE), {code: 'EPERM'}); }), error => {
+    assert.equal(error.receipt.status, 'error');
+    assert.equal(error.receipt.unconfirmed, undefined);
+    return true;
+  });
+});
+
+test('two DSH hosts on real named pipes: the second binds beside the first, and the bridge finds and picks it', {
+  skip: !WINDOWS && 'named pipes are Windows only',
+}, async () => {
+  const main = `\\\\.\\pipe\\dsh-bridge-test-${process.pid}`;
+  const web = createFakeHost();
+  const desktop = createFakeHost();
+  web.addAgent(SID_A);
+  const servers = [createBridgeServer(profiled(web, 'web')), createBridgeServer(profiled(desktop, 'desktop'))];
+  try {
+    assert.equal(await bindBridgeSocket(servers[0], {path: main, named: false}, 'web'), main);
+    assert.deepEqual(siblingSocketPaths(main), []);
+    assert.equal(await chooseSocket(main, {action: 'new'}), main);
+    assert.equal((await runBridge({action: 'health', socketPath: main})).profile, 'web');
+    const second = await bindBridgeSocket(servers[1], {path: main, named: false}, 'desktop');
+    assert.equal(second, main + '-desktop');
+    assert.deepEqual(siblingSocketPaths(main), [second]);
+    assert.equal(await chooseSocket(main, {action: 'new'}), second);
+    assert.equal(await chooseSocket(main, {action: 'send', sessionId: SID_A}), main);
+    assert.equal(await chooseSocket(main, {action: 'send', sessionId: SID_B}), second);
+    // A pipe that was named is not replaced by another.
+    const third = createBridgeServer(profiled(createFakeHost(), 'web'));
+    servers.push(third);
+    await assert.rejects(bindBridgeSocket(third, {path: main, named: true}, 'web'), /bridge_already_running/);
+    // The command line reaches a pipe.
+    const health = await runCli(['health', '--json', '--socket', second]);
+    assert.equal(health.status, 0, health.stderr);
+    assert.equal(JSON.parse(health.stdout).profile, 'desktop');
+    // No pipe of that name: ENOENT, and nothing was sent.
+    await assert.rejects(runBridge({action: 'send', sessionId: SID_A, text: 'hi', socketPath: main + '-gone'}), error => {
+      assert.equal(error.cause?.code, 'ENOENT');
+      assert.equal(error.receipt.unconfirmed, undefined);
+      return true;
+    });
+  } finally {
+    for (const server of servers) {
+      server.abortAll();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    }
+  }
+});
+
+/** What pipeUser wrote, read back: the account name with its ASCII letters in lowercase. */
+function readPipeUser(part) {
+  const bytes = [];
+  for (let i = 0; i < part.length;) {
+    if (part[i] === '_') {
+      bytes.push(Number.parseInt(part.slice(i + 1, i + 3), 16));
+      i += 3;
+    } else {
+      bytes.push(part.charCodeAt(i));
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+test('on Windows the user part of a pipe name holds no "-" and tells every account apart', () => {
+  // Under a rule that wrote other characters as `_`, `ann_may`, `ann may`, `ann$may` and `ann@may` shared one
+  // pipe, and the pipe of `ann-may` looked like a second host of `ann`.
+  const names = ['ann-may', 'ann_may', 'ann may', 'ann$may', 'ann@may', 'ann_2dmay', 'ann.', 'ann ', 'ann',
+    'ann.may', 'annmay', 'a', '\u00c4', 'e\u0301', '\u00e9', '\u5f20\u4e09', '\u5f20_\u4e09', 'x'.repeat(20), ''];
+  const parts = names.map(pipeUser);
+  assert.equal(new Set(parts).size, names.length);
+  for (const [i, part] of parts.entries()) {
+    // Lowercase (Windows compares pipe names without case), no `-` to end the user part early, and no `.` or
+    // space for Windows to drop from the end of the path.
+    assert.match(part, /^[a-z0-9_]*$/, names[i]);
+    assert.equal(readPipeUser(part), names[i].replace(/[A-Z]/g, letter => letter.toLowerCase()), names[i]);
+  }
+  // Windows compares account names without case: one account, one pipe.
+  assert.equal(pipeUser('Ann'), 'ann');
+  assert.equal(pipeUser('ANN-May'), 'ann_2dmay');
+  // An account name has at most 20 characters: the longest default pipe, and a second host's beside it, are
+  // still pipe paths.
+  const longest = defaultSocketPath({}, {platform: 'win32', username: '\u5f20'.repeat(20)});
+  const beside = secondarySocketPath(longest, 'x'.repeat(30));
+  assert.equal(validateSocketPath(beside, 'win32'), `${longest}-${'x'.repeat(24)}`);
+});
+
+test('on Windows a user never takes another user\'s pipes for hosts of their own', async () => {
+  const ann = defaultSocketPath({}, {platform: 'win32', username: 'ann'});
+  const annMay = defaultSocketPath({}, {platform: 'win32', username: 'Ann-May'});
+  assert.equal(ann, '\\\\.\\pipe\\dsh-bridge-ann');
+  assert.equal(annMay, '\\\\.\\pipe\\dsh-bridge-ann_2dmay');
+  // Each user's plugin binds the default pipe, and a second host of theirs the pipe beside it.
+  const bound = [];
+  const profiles = {};
+  for (const [path, profile] of [[ann, 'web'], [annMay, 'desktop'], [annMay, 'web'], [ann, 'cli']]) {
+    const socketPath = await bindBridgeSocket(pipeServer(bound), {path, named: false}, profile, 'win32');
+    bound.push(socketPath);
+    profiles[socketPath] = profile;
+  }
+  assert.deepEqual(bound, [ann, annMay, annMay + '-web', ann + '-cli']);
+  // The bridge finds them by listing \\.\pipe\: each user only their own, and only names a second host takes.
+  const listed = [...bound.map(path => path.slice('\\\\.\\pipe\\'.length)), 'dsh-bridge-ann-', 'dsh-bridge-ann-a.b',
+    'dsh-bridge-ann-' + 'x'.repeat(25)];
+  const siblings = path => siblingSocketPaths(path, {list: () => listed});
+  assert.deepEqual(siblings(ann), [ann + '-cli']);
+  assert.deepEqual(siblings(annMay), [annMay + '-web']);
+  // ann has no desktop app running, ann-may has: a new session of ann's goes to her own first host, and her
+  // bridge asks no pipe of ann-may's.
+  const asked = [];
+  const transport = async (socketPath, payload, {onFrame}) => {
+    asked.push(socketPath);
+    if (!(socketPath in profiles)) throw Object.assign(new Error('connect ENOENT ' + socketPath), {code: 'ENOENT'});
+    if (payload.action === 'health') return onFrame({type: 'result', ok: true, version: 1, profile: profiles[socketPath]});
+    throw new Error('unexpected ' + payload.action);
+  };
+  assert.equal(await chooseSocket(ann, {action: 'new', platform: 'win32'}, transport, siblings), ann);
+  assert.deepEqual(asked, [ann, ann + '-cli']);
+  asked.length = 0;
+  assert.equal(await chooseSocket(annMay, {action: 'new', platform: 'win32'}, transport, siblings), annMay);
+  assert.deepEqual(asked, [annMay, annMay + '-web']);
+});
+
+test('a send whose transport fails with EPERM stays unconfirmed outside Windows, as it always has', async () => {
+  const outcome = async (platform, code, request = {action: 'send', sessionId: SID_A, text: 'hi'}) => {
+    const socketPath = platform === 'win32' ? PIPE : '/nonexistent/dsh-bridge.sock';
+    const error = await runBridge({...request, requestId: 'req-1', socketPath, platform}, async () => {
+      throw Object.assign(new Error('connect ' + code), {code});
+    }).then(() => assert.fail('the request succeeded'), failure => failure);
+    assert.ok(error instanceof BridgeError);
+    return error.receipt;
+  };
+  for (const platform of ['darwin', 'linux']) {
+    // The receipt of the last release, field for field and in its order.
+    assert.equal(JSON.stringify(await outcome(platform, 'EPERM')), JSON.stringify({
+      delivery: 'dsh-host', sessionId: SID_A, sessionView: `session-view read dsh:${SID_A} --last 5`,
+      requestId: 'req-1', unconfirmed: 'prompt', status: 'error', error: 'connect EPERM',
+    }));
+    assert.equal((await outcome(platform, 'EPERM', {action: 'new', text: 'hi'})).unconfirmed, 'create');
+  }
+  // On Windows EPERM is a pipe that refused this user: nothing was sent.
+  assert.equal((await outcome('win32', 'EPERM')).unconfirmed, undefined);
+  assert.equal((await outcome('win32', 'EPERM', {action: 'new', text: 'hi'})).unconfirmed, undefined);
+  // The rest is the same everywhere: a refused connect sent nothing, another failure may have sent the prompt.
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    for (const code of ['ENOENT', 'ECONNREFUSED', 'EACCES']) {
+      assert.equal((await outcome(platform, code)).unconfirmed, undefined, `${platform} ${code}`);
+    }
+    assert.equal((await outcome(platform, 'EPIPE')).unconfirmed, 'prompt', platform);
+  }
+});
+
+// What `dsh-bridge --help` printed in the last release. Outside Windows it is printed unchanged.
+const POSIX_HELP = `dsh-bridge send SESSION TEXT [--wait | --no-wait] [--request-id ID]
+dsh-bridge new [--cwd DIR] [--preset PRESET] [--model MODEL] [--effort EFFORT] [--title TITLE] [TEXT] [--wait | --no-wait]
+dsh-bridge status SESSION
+dsh-bridge turn SESSION REQUEST_ID
+dsh-bridge queue SESSION
+dsh-bridge queue-update SESSION REQUEST_ID TEXT
+dsh-bridge queue-delete SESSION REQUEST_ID
+dsh-bridge health
+
+Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUID, or bare UUID.
+--cwd DIR           Working directory for new session (auto-attaches matching Workspace)
+--preset PRESET     Agent preset for new session (default: DSH host default)
+--model MODEL       Model for new session (model or provider/model)
+--effort EFFORT     Reasoning effort for new session (e.g. medium, high)
+--title TITLE       Title for new session (default for empty new: 'DSH bridge')
+--request-id ID     Explicit idempotency key for queued prompt delivery
+--timeout SECONDS   Total deadline including queue time (default 1800)
+--socket PATH       Unix socket (default: $DSH_BRIDGE_SOCKET or $DSH_HOME/dsh-bridge/dsh-bridge.sock; with
+                    several DSH hosts running, the one that has the session, else the desktop app)
+--json              Print a machine-readable receipt; errors go to stderr
+
+turn is read-only: reports how the turn that took in REQUEST_ID ended (completed, aborted, error, ..., running, absent, or unknown when the session is not loaded).
+queue lists the prompts this bridge queued that still wait (requestId, text, editable), or queue=null when the host cannot say. queue-update replaces the text of one and queue-delete removes one, by REQUEST_ID; each reports updated or deleted false when the entry is gone or not ours. They never touch a running turn.
+Prompts are always queued at turn boundaries (never steer). Waits for turn completion by default.`;
+
+test('--help prints the last release\'s text outside Windows, and on Windows names the pipe for --socket', async () => {
+  // The output of `dsh-bridge --help` at the last release, by hash, so this copy cannot drift from it.
+  assert.equal(createHash('sha256').update(POSIX_HELP + '\n').digest('hex'),
+    '8dd35f11c70e89c2ce493c7bb11c3d899aad19393c428b2432c36cd6fbdccad0');
+  for (const platform of ['darwin', 'linux']) assert.equal(helpText(platform), POSIX_HELP);
+  const windows = helpText('win32');
+  assert.ok(windows.includes('--socket PATH       Named pipe (default: $DSH_BRIDGE_SOCKET or \\\\.\\pipe\\dsh-bridge-<user>;'));
+  assert.doesNotMatch(windows, /Unix socket|\$DSH_HOME/);
+  // Only the two --socket lines differ.
+  const posixLines = POSIX_HELP.split('\n');
+  assert.deepEqual(windows.split('\n').map((line, i) => line === posixLines[i]).filter(same => !same).length, 2);
+  assert.equal(windows.split('\n').length, posixLines.length);
+  assert.equal(helpText(), helpText(process.platform));
+  // The command line prints the text of the platform it runs on.
+  const printed = await runCli(['--help']);
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.equal(printed.stderr, '');
+  assert.equal(printed.stdout, (WINDOWS ? windows : POSIX_HELP) + '\n');
 });

@@ -55,7 +55,7 @@ SUMMARY_CHARS = 200
 _AGENT = re.compile(r"agent-([A-Za-z0-9_-]{1,128})\.jsonl")
 _STATE_DB = re.compile(r"state_(\d{1,6})\.sqlite")
 _FRACTION = re.compile(r"(?<=:\d\d)\.(\d{1,9})(?=$|[+-])")
-_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_FILE = claude._FILE
 
 
 def subagents(harness, native_id, now=None):
@@ -180,6 +180,22 @@ def _summary(text):
     return text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1] + "…"
 
 
+def _seek_read(fd, size, offset):
+    """os.pread for Windows, which has none: these descriptors are not shared, so a seek and a read do."""
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks = []
+    while size > 0:
+        chunk = os.read(fd, size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+_pread = getattr(os, "pread", _seek_read)
+
+
 def _regular(fd):
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         raise Error("invalid_path", "Expected a regular file.")
@@ -188,13 +204,13 @@ def _regular(fd):
 def _ends(name, directory=None):
     """The first line (None when it does not fit HEAD_BYTES), the parsed records of the last TAIL_BYTES and
     the file's status. Lines cut by the window or not JSON objects are left out."""
-    fd = os.open(name, _FILE, dir_fd=directory)
+    fd = claude._open_at(name, _FILE, directory)
     try:
         _regular(fd)
         info = os.fstat(fd)
-        head = os.pread(fd, min(HEAD_BYTES, info.st_size), 0)
+        head = _pread(fd, min(HEAD_BYTES, info.st_size), 0)
         start = max(0, info.st_size - TAIL_BYTES)
-        tail = os.pread(fd, info.st_size - start, start)
+        tail = _pread(fd, info.st_size - start, start)
     finally:
         os.close(fd)
     first = None
@@ -275,7 +291,7 @@ def _claude(native_id, now):
             if not _AGENT.fullmatch(name):
                 return False
             try:
-                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                info = claude._stat_at(name, directory)
             except OSError:
                 return False
             return stat.S_ISREG(info.st_mode)
@@ -296,13 +312,13 @@ def _claude(native_id, now):
 
 def _claude_meta(directory, agent):
     try:
-        fd = os.open(f"agent-{agent}.meta.json", _FILE, dir_fd=directory)
+        fd = claude._open_at(f"agent-{agent}.meta.json", _FILE, directory)
     except FileNotFoundError:
         return {}, None
     try:
         _regular(fd)
         mtime = os.fstat(fd).st_mtime
-        meta = _record(os.pread(fd, META_BYTES, 0))
+        meta = _record(_pread(fd, META_BYTES, 0))
     finally:
         os.close(fd)
     return meta or {}, mtime

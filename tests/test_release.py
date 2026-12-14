@@ -43,7 +43,7 @@ class ReleaseTests(unittest.TestCase):
     def run_release(self, *args, script=SCRIPT):
         return subprocess.run(
             [sys.executable, "-B", str(script), *map(str, args)],
-            text=True, capture_output=True, cwd=self.root, env=self.env, check=False,
+            encoding="utf-8", capture_output=True, cwd=self.root, env=self.env, check=False,
         )
 
     def assert_success(self, result):
@@ -141,7 +141,8 @@ class ReleaseTests(unittest.TestCase):
         root = self.prefix / "releases" / f"{VERSION}-{self.digest()[:12]}"
         self.assertEqual({"path": str(root), "release": release}, installed)
         self.assertEqual({"release": release}, json.loads((root / "install.json").read_text()))
-        self.assertEqual(0o755, (root / "bin/session-dns").stat().st_mode & 0o777)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(0o755, (root / "bin/session-dns").stat().st_mode & 0o777)
         inode = root.stat().st_ino
         for command in ("verify", "install"):
             self.assertEqual(installed, self.assert_success(self.run_release(*self.args(command))))
@@ -162,7 +163,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_verify_without_installation_does_not_create_directories(self):
         self.write_archive()
-        self.assert_failure(self.run_release(*self.args("verify")), "No such file or directory")
+        # Windows words it in the user's language, with its error number.
+        self.assert_failure(self.run_release(*self.args("verify")),
+                            "WinError 3" if os.name == "nt" else "No such file or directory")
         self.assertFalse(self.prefix.exists())
 
     def test_wrong_archive_digest_or_identity_does_not_install(self):

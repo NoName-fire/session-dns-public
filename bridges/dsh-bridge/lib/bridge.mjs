@@ -99,23 +99,28 @@ function sendSocketRequest(socketPath, request, {timeoutMs, onFrame}) {
   });
 }
 
+// Transport errors that mean the request never reached a host, so nothing it asked for can have happened.
+const unsentCodes = ['ENOENT', 'ECONNREFUSED', 'EACCES'];
+const unsentCodesWin32 = [...unsentCodes, 'EPERM'];
+
 // The DSH host a request goes to when several run and none has the session loaded.
 export const PREFERRED_PROFILE = 'desktop';
 const HOST_PROBE_MS = 1500;
 
 /**
  * Pick the socket for a request that named none. One host: its socket, without a probe. Several (a second
- * host binds `dsh-bridge-<profile>.sock` beside the default): the host that has the session loaded; else the
- * desktop app's; else the default socket's host; else the first that answers.
+ * host binds `dsh-bridge-<profile>.sock` beside the default, on Windows the pipe `<default pipe>-<profile>`):
+ * the host that has the session loaded; else the desktop app's; else the default socket's host; else the
+ * first that answers.
  */
-export async function chooseSocket(defaultPath, {action, sessionId} = {}, transport = sendSocketRequest,
+export async function chooseSocket(defaultPath, {action, sessionId, platform} = {}, transport = sendSocketRequest,
   siblings = siblingSocketPaths) {
   const others = siblings(defaultPath);
   if (!others.length) return defaultPath;
   const hosts = [];
   for (const socketPath of [defaultPath, ...others]) {
     try {
-      const health = await runBridge({action: 'health', socketPath, timeoutMs: HOST_PROBE_MS}, transport);
+      const health = await runBridge({action: 'health', socketPath, timeoutMs: HOST_PROBE_MS, platform}, transport);
       if (health.ok) hosts.push({socketPath, profile: health.profile});
     } catch { /* no host behind this socket */ }
   }
@@ -125,7 +130,7 @@ export async function chooseSocket(defaultPath, {action, sessionId} = {}, transp
     for (const host of hosts) {
       try {
         const status = await runBridge(
-          {action: 'status', sessionId, socketPath: host.socketPath, timeoutMs: HOST_PROBE_MS * 2}, transport);
+          {action: 'status', sessionId, socketPath: host.socketPath, timeoutMs: HOST_PROBE_MS * 2, platform}, transport);
         if (typeof status.state === 'string' && status.state.startsWith('live')) return host.socketPath;
       } catch { /* this host cannot say */ }
     }
@@ -133,15 +138,15 @@ export async function chooseSocket(defaultPath, {action, sessionId} = {}, transp
   return hosts[0].socketPath;
 }
 
-/** Run one local DSH bridge operation. */
+/** Run one local DSH bridge operation. On Windows (`platform` win32) the socket is a named pipe. */
 export async function runBridge({
   action, sessionId, text, cwd, preset, model, effort, title, requestId,
-  socketPath, wait = true, timeoutMs = defaultTimeoutMs,
+  socketPath, wait = true, timeoutMs = defaultTimeoutMs, platform = process.platform,
 }, transport = sendSocketRequest) {
   if (!['health', 'status', 'turn', 'send', 'new', 'queue', 'queue-update', 'queue-delete'].includes(action)) {
     throw new Error('Expected health, status, turn, send, new, queue, queue-update, or queue-delete');
   }
-  validateSocketPath(socketPath);
+  validateSocketPath(socketPath, platform);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) {
     throw new Error('Timeout must be positive and fit a Node timer');
   }
@@ -298,9 +303,12 @@ export async function runBridge({
   } catch (error) {
     if (error instanceof BridgeError) throw error;
     const isTimeout = error?.code === 'ETIMEDOUT';
+    // A connect that failed sent nothing. On Windows EPERM too: it is how a pipe that denies this user access
+    // refuses. Elsewhere EPERM leaves the write unconfirmed, as it always has.
+    const unsent = platform === 'win32' ? unsentCodesWin32 : unsentCodes;
     if (error?.remoteCode) {
       receipt.remoteCode = error.remoteCode;
-    } else if (!accepted && pendingWrite && !['ENOENT', 'ECONNREFUSED', 'EACCES'].includes(error?.code)) {
+    } else if (!accepted && pendingWrite && !unsent.includes(error?.code)) {
       receipt.unconfirmed = pendingWrite;
     }
     throw new BridgeError({

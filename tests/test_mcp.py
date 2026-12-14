@@ -21,6 +21,8 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 
 def _alive(pid):
     """Whether a process is still running (a zombie is not)."""
+    if os.name == "nt":
+        return portable.alive(pid)
     try:
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     except OSError:
@@ -28,7 +30,7 @@ def _alive(pid):
     return bool(state) and not state.startswith("Z")
 sys.path.insert(0, str(WORKSPACE / "src"))
 
-from session_dns import mcp  # noqa: E402
+from session_dns import mcp, portable  # noqa: E402
 from session_dns.models import Error  # noqa: E402
 
 CALLER = "codex:10000000-0000-0000-0000-000000000000"
@@ -41,7 +43,7 @@ argv = sys.argv[1:]
 words = [w for w in argv if not w.startswith("-")]
 if "family" in words:
     import subprocess
-    child = subprocess.Popen(["sleep", "30"])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     with open("family.pid", "w") as record:
         record.write(str(child.pid))
 if "sleep" in words or "family" in words:
@@ -319,9 +321,7 @@ class Calls(Served):
         self.assertLess(time.monotonic() - started, 1 + 2 * mcp._STOP_PATIENCE)
         child = int((self.root / "family.pid").read_text())
         for _ in range(50):
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+            if not portable.alive(child):
                 break
             time.sleep(0.1)
         else:
@@ -391,6 +391,8 @@ class Stdio(Served):
         self.assertEqual(json.loads(by_id[2]["result"]["content"][0]["text"])["stdin"], "")
 
 
+@unittest.skipIf(os.name == "nt", "the HTTP server is not offered on Windows, which has no token file "
+                 "(test_windows.TokenTests)")
 class Http(Served):
     def setUp(self):
         super().setUp()
@@ -634,8 +636,9 @@ class RealCommands(unittest.TestCase):
                     time.sleep(0.05)
                 pids = [int(word) for word in started.read_text().split()]
                 caller.send_signal(signal.SIGTERM)
-                # The command ignores the interrupt, so it and its helper are killed after the grace period.
-                self.assertEqual(caller.wait(timeout=30), 128 + signal.SIGTERM)
+                # The command ignores the interrupt, so it and its helper are killed after the grace period. Windows
+                # ends the caller at once (TerminateProcess, exit 1), and the job that ends with it takes them.
+                self.assertEqual(caller.wait(timeout=30), 1 if os.name == "nt" else 128 + signal.SIGTERM)
             finally:
                 caller.kill()
                 caller.communicate()

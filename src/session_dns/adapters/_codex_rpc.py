@@ -9,6 +9,8 @@ import struct
 import sys
 import time
 
+from .. import portable
+
 
 _ACCEPT_SUFFIX = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_MESSAGE = 8 * 1024 * 1024
@@ -40,10 +42,15 @@ class AppServerRpc:
 
     def __enter__(self):
         self.deadline = time.monotonic() + self.timeout
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if portable.WINDOWS:
+            # Python on Windows has no AF_UNIX: the connection is made there, within the call's time.
+            self.socket = portable.connect_unix(self.path, timeout=self.timeout)
+        else:
+            self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self._set_timeout()
-            self.socket.connect(self.path)
+            if not portable.WINDOWS:
+                self.socket.connect(self.path)
             self._upgrade()
             self.request("initialize", {
                 "clientInfo": {"name": "session-dns", "version": "0.1.0"},

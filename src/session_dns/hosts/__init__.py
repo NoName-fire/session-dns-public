@@ -8,6 +8,7 @@ session's location and hands that record to the host.
 import json
 import subprocess
 
+from .. import portable
 from ..models import Error
 
 
@@ -70,7 +71,7 @@ class Host:
 def run_json(argv, timeout):
     """Run a front-end CLI. Returns (exit status or None on timeout, parsed stdout, parsed stderr)."""
     try:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        done = subprocess.run(portable.argv(argv), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                               timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return None, None, None

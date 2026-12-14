@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns import portable  # noqa: E402
 
 from session_dns.adapters import SessionView, adapters_for, claude
 from session_dns.config import Config
@@ -138,7 +139,8 @@ class ClaudeHistoryTests(unittest.TestCase):
         # The reader refuses a configuration path that passes through a symbolic link.
         self.root = Path(scratch.name).resolve()
         self.home = self.root / "claude-home"
-        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home), "HOME": str(self.root / "user")})
+        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home), "HOME": str(self.root / "user"),
+                                      "USERPROFILE": str(self.root / "user")})
         env.start()
         self.addCleanup(env.stop)
         self.session = str(uuid4())
@@ -323,8 +325,9 @@ class ClaudeHistoryTests(unittest.TestCase):
         # A home that belongs to someone else stays refused, and says why.
         (self.root / "user/.claude").unlink()
         (self.root / "user/.claude").symlink_to(elsewhere, target_is_directory=True)
-        with patch("session_dns.adapters.claude._uid", return_value=os.getuid() + 1):
-            self.assertRegex(self.error("invalid_path", claude.history, session).message, "another user")
+        if hasattr(os, "getuid"):  # Windows has no owner uid to compare; the reader skips that check there.
+            with patch("session_dns.adapters.claude._uid", return_value=os.getuid() + 1):
+                self.assertRegex(self.error("invalid_path", claude.history, session).message, "another user")
         (self.root / "user/.claude").unlink()
         (self.root / "user/.claude").write_text("not a directory")
         self.assertRegex(self.error("invalid_path", claude.history, session).message, "not a directory")
@@ -407,7 +410,8 @@ class ClaudeTurnCase(unittest.TestCase):
         self.executable.parent.mkdir()
         self.executable.write_text(f"#!{sys.executable}\n{FAKE_CLAUDE}", encoding="utf-8")
         self.executable.chmod(0o700)
-        env = patch.dict(os.environ, {"HOME": str(self.root / "user"), "FAKE_CLAUDE_ROOT": str(self.fake),
+        env = patch.dict(os.environ, {"HOME": str(self.root / "user"), "USERPROFILE": str(self.root / "user"),
+                                      "FAKE_CLAUDE_ROOT": str(self.fake),
                                       "CLAUDE_CONFIG_DIR": str(self.home)})
         env.start()
         self.addCleanup(env.stop)
@@ -470,8 +474,9 @@ class ClaudeTurnTests(ClaudeTurnCase):
             self.assertNotIn(option, argv)
         record = self.state / f"{session}.json"
         self.assertEqual(json.loads(record.read_text()), {"cwd": str(self.cwd), "model": "haiku", "effort": "low"})
-        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
         probe = self.adapter.probe(session)
         self.assertEqual((probe["state"], probe["source"]), ("live:idle", claude.CLI_SOURCE))
         for capability in ("send", "late_notice", "probe"):
@@ -486,7 +491,8 @@ class ClaudeTurnTests(ClaudeTurnCase):
         created, = self.calls()
         self.assertEqual(created["argv"][created["argv"].index("--append-system-prompt-file") + 1], str(path))
         self.assertEqual(path.read_text(encoding="utf-8"), "Be brief.\n")
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(json.loads((self.state / f"{session}.json").read_text())["charter"], str(path))
         # Every later turn passes it again: after a compaction the system prompt is rendered anew.
         self.adapter.send(session, "first")
@@ -530,7 +536,8 @@ class ClaudeTurnTests(ClaudeTurnCase):
         self.assertEqual(one["cwd"], str(self.cwd))
         log = self.state / f"{session}.log"
         self.assertIn('"reply to second"', log.read_text())
-        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
 
     def test_turns_do_not_inherit_the_callers_session(self):
         caller = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": str(uuid4()), "CLAUDE_CODE_ENTRYPOINT": "cli",
@@ -558,7 +565,7 @@ class ClaudeTurnTests(ClaudeTurnCase):
         self.assertFalse((self.state / f"{session}.notice").exists())
         # A session-dns turn of our own still running makes later sends queue.
         ours = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(ours, fcntl.LOCK_EX)
+        portable.flock(ours, portable.LOCK_EX)
         self.assertTrue(self.adapter.session_supports(session, "send"))
         self.assertEqual(self.adapter.send(session, "queued behind ours")["status"], "queued")
         os.close(ours)
@@ -602,7 +609,7 @@ class ClaudeTurnTests(ClaudeTurnCase):
                 (self.fake / "answer").write_text(answer)
                 before = len(self.calls())
                 turn = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-                fcntl.flock(turn, fcntl.LOCK_EX)
+                portable.flock(turn, portable.LOCK_EX)
                 receipt = self.adapter.send_notice(session, text="given text")
                 self.assertEqual(receipt, {"status": "queued", "threadId": session, "late": True})
                 self.assertEqual(self.adapter.send_notice(session, text="again")["merged"], True)
@@ -616,7 +623,12 @@ class ClaudeTurnTests(ClaudeTurnCase):
         with patch.dict(os.environ, {"SESSION_DNS_CLAUDE": "/chosen/claude", "PATH": str(self.executable.parent)}):
             self.assertEqual(Config.from_env().claude, "/chosen/claude")
             del os.environ["SESSION_DNS_CLAUDE"]
-            self.assertEqual(Config.from_env().claude, str(self.executable))
+            if os.name == "nt":  # Windows finds a name on PATH only with a PATHEXT extension.
+                stand_in = self.executable.with_name("claude.exe")
+                stand_in.touch()
+                self.assertEqual(os.path.normcase(Config.from_env().claude), os.path.normcase(str(stand_in)))
+            else:
+                self.assertEqual(Config.from_env().claude, str(self.executable))
             os.environ["PATH"] = str(self.root / "empty")
             self.assertIsNone(Config.from_env().claude)
 
@@ -762,7 +774,7 @@ class ClaudeCliTests(ClaudeTurnCase):
         # Mail sent while a turn runs waits as a late notice. Read before the turn ends, it starts no turn.
         turns = len(self.calls())
         held = os.open(self.state / f"{session}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(held, fcntl.LOCK_EX)
+        portable.flock(held, portable.LOCK_EX)
         long = self.cli("send", "room/worker", "--task", "x" * 4500)
         self.assertEqual((long["form"], long["delivery_status"]), ("wake", "queued"))
         self.assertTrue((self.state / f"{session}.notice").exists())

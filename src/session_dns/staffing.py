@@ -10,7 +10,6 @@ reports directory and the secretary.
 from __future__ import annotations
 
 import copy
-import fcntl
 import json
 import os
 import re
@@ -22,7 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import charter as charters, identity, scope
+from . import charter as charters, identity, portable, scope
 from .models import Error
 
 # The harnesses a room member can be spawned on.
@@ -122,7 +121,7 @@ def room_lock(config, room, what, wait=0, create=True):
         deadline = time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                portable.flock(handle, portable.LOCK_EX | portable.LOCK_NB)
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -992,7 +991,7 @@ def _remember(config, settings, entries):
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         try:
             team = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1054,7 +1053,7 @@ def _remember(config, settings, entries):
         team["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
         temporary.write_text(json.dumps(team, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, path)
+        portable.replace(temporary, path)
     finally:
         os.close(lock)
 
@@ -1065,7 +1064,7 @@ def team_locked(config, room):
     path = team_path(config, room)
     lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         yield path
     finally:
         os.close(lock)
@@ -1092,7 +1091,7 @@ def record_native(config, room, alias, native):
         return
     lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         try:
             team = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1105,7 +1104,7 @@ def record_native(config, room, alias, native):
         record["native"] = native
         temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
         temporary.write_text(json.dumps(team, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, path)
+        portable.replace(temporary, path)
     finally:
         os.close(lock)
 

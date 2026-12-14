@@ -1,7 +1,13 @@
+import {spawn} from 'node:child_process';
+import {lstatSync, statSync} from 'node:fs';
 import {request as httpRequest} from 'node:http';
+import {win32} from 'node:path';
+import {Duplex} from 'node:stream';
 
 const fallbackTimeoutMs = 8_000;
 const maxPayloadSize = 8 * 1024 * 1024;
+// After the client ends the proxy's stdin, how long the proxy has to exit by itself before it is killed.
+const proxyStopGraceMs = 1_000;
 export const clientName = 'waystone-codex-bridge';
 
 export class RpcError extends Error {
@@ -12,9 +18,153 @@ export class RpcError extends Error {
   }
 }
 
-// Undici's WebSocket handles the protocol. The dispatcher only routes the
-// HTTP Upgrade over a Unix socket and hands the resulting stream back to it.
-function unixUpgrade(socketPath, onError) {
+/** How connect reaches the App Server when no transport is named: Node cannot open an AF_UNIX socket on
+ * Windows (libuv takes the path for a named pipe there), so it goes through `codex app-server proxy`. */
+export function defaultTransport(platform = process.platform) {
+  return platform === 'win32' ? 'proxy' : 'unix';
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The codex program to run. Elsewhere it is used as configured. On Windows it must be the native codex.exe:
+ * Node runs a .cmd or .bat (such as npm's codex.cmd) only through a shell, and the shell would parse the
+ * prompt. A configured absolute path is used as it is; a name (default codex.exe) is looked up on PATH.
+ */
+export function codexProgram(configured, {platform = process.platform, env = process.env, exists = isFile} = {}) {
+  if (platform !== 'win32') return configured;
+  const name = typeof configured === 'string' && configured.trim() ? configured.trim() : 'codex.exe';
+  if (/\.(?:cmd|bat)$/i.test(name)) {
+    throw new Error(`codex-bridge: ${name} is a batch file; set codex in config/paths.json to the native codex.exe`);
+  }
+  if (win32.isAbsolute(name)) return name;
+  if (/[\\/]/.test(name)) throw new Error(`codex-bridge: the codex program must be an absolute path or a name: ${name}`);
+  const file = win32.extname(name) ? name : name + '.exe';
+  for (const entry of (env.PATH ?? '').split(';')) {
+    const directory = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!win32.isAbsolute(directory)) continue;
+    const candidate = win32.join(directory, file);
+    if (exists(candidate)) return candidate;
+  }
+  throw new Error(`codex-bridge: ${file} not found on PATH; set codex in config/paths.json`);
+}
+
+function proxyFailure(codex, {code, signal, spawnError}, stderr, connected) {
+  if (spawnError) {
+    // Not ENOENT: a missing codex is no reason to start the daemon with it.
+    return Object.assign(new Error(`codex app-server proxy could not start (${codex}): ${spawnError.message}`),
+      {code: 'ERR_CODEX_PROXY', cause: spawnError});
+  }
+  const detail = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
+  const how = signal ? 'was ended by ' + signal : code === 0 ? 'closed before the App Server answered' :
+    'exited with status ' + code;
+  const error = new Error(`codex app-server proxy ${how}${detail ? ': ' + detail : ''}`);
+  error.code = 'ERR_CODEX_PROXY';
+  // A proxy that could not reach the socket says so in its last line, as Rust prints the OS error. These codes
+  // let the caller start the managed daemon, as it does when a Unix socket connect fails the same way.
+  if (!connected && detail) {
+    if (/\(os error (?:61|111|10061)\)|connection refused|actively refused/i.test(detail)) error.code = 'ECONNREFUSED';
+    else if (/\(os error (?:2|3)\)|no such file|cannot find the (?:file|path)/i.test(detail)) error.code = 'ENOENT';
+  }
+  return error;
+}
+
+/**
+ * A stream over the stdio of `<codex> app-server proxy --sock <socketPath>`, which pipes it to the App Server's
+ * Unix socket. Destroying the stream kills the proxy; when the proxy fails, the stream fails with its last
+ * stderr line. destroySoon ends the proxy's stdin and lets it exit, as a socket's destroySoon ends the socket.
+ */
+function proxyStream(codex, socketPath) {
+  try {
+    lstatSync(socketPath);
+  } catch (error) {
+    // As connecting to a Unix socket that is not there fails, so the caller may start the daemon.
+    if (error.code === 'ENOENT') throw error;
+  }
+  const child = spawn(codex, ['app-server', 'proxy', '--sock', socketPath], {
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let stderr = '';
+  let received = false;
+  let ended;
+  let graceTimer;
+  const waiting = [];
+  const stream = new Duplex({
+    allowHalfOpen: false,
+    read() {
+      child.stdout.resume();
+    },
+    write(chunk, _encoding, callback) {
+      child.stdin.write(chunk, (error) => {
+        if (!error) return callback();
+        // The proxy is gone: its exit says why better than the broken pipe does.
+        afterEnd(() => callback(ended.failure ?? new Error('codex app-server proxy has exited', {cause: error})));
+      });
+    },
+    final(callback) {
+      // Node destroys a child's stdin when the child exits, and ending a destroyed stream never calls back.
+      let done = false;
+      const complete = () => {
+        if (done) return;
+        done = true;
+        callback();
+      };
+      if (!child.stdin.destroyed) child.stdin.end(complete);
+      afterEnd(complete);
+    },
+    destroy(error, callback) {
+      clearTimeout(graceTimer);
+      if (!ended) child.kill();
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe.destroy();
+      callback(error);
+    },
+  });
+  function afterEnd(fn) {
+    if (ended) fn();
+    else waiting.push(fn);
+  }
+  function finish(outcome) {
+    if (ended) return;
+    const failed = outcome.spawnError || outcome.signal || outcome.code !== 0 || !received;
+    ended = {failure: failed ? proxyFailure(codex, outcome, stderr, received) : undefined};
+    clearTimeout(graceTimer);
+    for (const fn of waiting.splice(0)) fn();
+    if (stream.destroyed) return;
+    if (ended.failure) stream.destroy(ended.failure);
+    else stream.push(null);
+  }
+  child.stdin.on('error', () => { /* reported through the write callback or the exit */ });
+  child.stdout.on('data', (chunk) => {
+    received = true;
+    if (!stream.push(chunk)) child.stdout.pause();
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (text) => {
+    stderr = (stderr + text).slice(-4096);
+  });
+  child.once('error', (spawnError) => finish({spawnError}));
+  // Close comes after the exit and the end of all output, so the whole of stderr is known by then.
+  child.once('close', (code, signal) => finish({code, signal}));
+  stream.destroySoon = () => {
+    stream.end();
+    const stop = () => {
+      graceTimer = setTimeout(() => stream.destroy(), proxyStopGraceMs);
+    };
+    if (stream.writableFinished) stop();
+    else stream.once('finish', stop);
+  };
+  return stream;
+}
+
+// Undici's WebSocket handles the protocol. The dispatcher only routes the HTTP Upgrade over a Unix socket, or
+// over the proxy's stdio, and hands the resulting stream back to it.
+function upgradeDispatcher(connection, onError) {
   let request;
   let socket;
   return {
@@ -28,7 +178,7 @@ function unixUpgrade(socketPath, onError) {
       upgradeHeaders.set('connection', 'Upgrade');
       upgradeHeaders.set('upgrade', 'websocket');
       request = httpRequest({
-        socketPath, method, path, headers: Object.fromEntries(upgradeHeaders), agent: false,
+        ...connection, method, path, headers: Object.fromEntries(upgradeHeaders),
       });
       request.on('error', (error) => {
         if (modern) handler.onResponseError(controller, error);
@@ -70,18 +220,35 @@ function unixUpgrade(socketPath, onError) {
   };
 }
 
-export async function connect(socketPath, {signal, onNotification, onDisconnect} = {}) {
+/**
+ * Open the App Server's control socket and initialize. `transport` is 'unix' (Node connects to the socket) or
+ * 'proxy' (`<codex> app-server proxy --sock <socketPath>` connects, and Node speaks over its stdio); the
+ * default is defaultTransport().
+ */
+export async function connect(socketPath, {
+  signal, onNotification, onDisconnect, transport: via = defaultTransport(), codex,
+} = {}) {
   function abortError() {
     return signal.reason instanceof Error ? signal.reason :
       new Error('App Server connection aborted', {cause: signal.reason});
   }
 
   if (signal?.aborted) throw abortError();
-  // Node can silently truncate overlong Unix addresses.
+  // Node can silently truncate overlong Unix addresses. Windows' AF_UNIX has the same 108-byte sun_path.
   const socketPathLimit = process.platform === 'darwin' ? 103 : 107;
   if (typeof socketPath !== 'string' || !socketPath || socketPath.includes('\0') ||
       Buffer.byteLength(socketPath) > socketPathLimit) {
     throw new Error(`Invalid App Server Unix socket path (expected 1–${socketPathLimit} bytes without NUL)`);
+  }
+  let connection;
+  if (via === 'unix') {
+    connection = {socketPath, agent: false};
+  } else if (via === 'proxy') {
+    if (typeof codex !== 'string' || !codex) throw new Error('The proxy transport needs the codex program');
+    // No agent: http then takes the connection from createConnection.
+    connection = {createConnection: () => proxyStream(codex, socketPath)};
+  } else {
+    throw new Error(`Unknown App Server transport: ${via}`);
   }
 
   const opened = Promise.withResolvers();
@@ -89,7 +256,7 @@ export async function connect(socketPath, {signal, onNotification, onDisconnect}
   let nextId = 0;
   let initialized = false;
   let failure;
-  const transport = unixUpgrade(socketPath, stop);
+  const transport = upgradeDispatcher(connection, stop);
   const client = new WebSocket('ws://localhost/', {dispatcher: transport});
   const openingTimer = setTimeout(() => stop(new Error('App Server WebSocket Upgrade timed out')), fallbackTimeoutMs);
   const abort = () => stop(abortError());

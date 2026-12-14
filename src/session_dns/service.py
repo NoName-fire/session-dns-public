@@ -1,7 +1,6 @@
 """Host-scoped session directory. Public methods return JSON-serializable records."""
 import dataclasses
 import errno
-import fcntl
 import hashlib
 import inspect
 import itertools
@@ -20,7 +19,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import charter as charters, hosts, identity, opening, reading, remote, scope, worktrees
+from . import charter as charters, hosts, identity, opening, portable, reading, remote, scope, worktrees
 from .adapters import SessionView, adapters_for
 from .adapters.base import HarnessAdapter
 from .config import Config, discovery_timeout
@@ -472,7 +471,7 @@ def _sole(path):
     while True:
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            portable.flock(fd, portable.LOCK_EX | portable.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             yield False
@@ -487,8 +486,7 @@ def _sole(path):
     try:
         yield True
     finally:
-        os.unlink(path)
-        os.close(fd)
+        portable.close_and_unlink(fd, path)
 
 
 def _held(path):
@@ -498,8 +496,8 @@ def _held(path):
     except OSError:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        portable.flock(fd, portable.LOCK_EX | portable.LOCK_NB)
+        portable.flock(fd, portable.LOCK_UN)
         return False
     except BlockingIOError:
         return True
@@ -4155,12 +4153,17 @@ class Service:
             try:
                 # A new session survives the CLI. The routing lock was released before this point,
                 # and close_fds keeps every other descriptor out of the child.
-                runner = subprocess.Popen(
-                    [sys.executable, "-I", "-B", "-c", bootstrap, str(Path(__file__).resolve().parents[1])],
-                    stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=log_path.parent, start_new_session=True,
+                runner = portable.popen_detached(
+                    [*portable.python(), "-I", "-B", "-c", bootstrap, str(Path(__file__).resolve().parents[1])],
+                    stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=log_path.parent,
                 )
             finally:
                 os.close(log)
+            if portable.WINDOWS:
+                # Windows has no fork: the runner is the worker, detached already, so it is not waited for.
+                runner.stdin.write(json.dumps(job).encode("utf-8"))
+                runner.stdin.close()
+                return {"status": "started"}
             # The runner reads the job, forks the worker and exits.
             try:
                 runner.communicate(json.dumps(job).encode("utf-8"), timeout=10)
@@ -4665,7 +4668,7 @@ class Service:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with open(descriptor, "w", encoding="utf-8") as file:
                 json.dump({"key": key, "warnings": list(warnings)}, file, ensure_ascii=False)
-            os.replace(temporary, path)
+            portable.replace(temporary, path)
         except OSError:
             pass
 
@@ -5232,8 +5235,9 @@ def _supervise_main():
 
 
 def _detached():
-    """Common start of a detached worker: fork away from the runner and detach stdin."""
-    if os.fork():
+    """Common start of a detached worker: fork away from the runner and detach stdin. On Windows the runner was
+    started detached and is not waited for (Service._detach), so it is the worker."""
+    if not portable.WINDOWS and os.fork():
         os._exit(0)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)

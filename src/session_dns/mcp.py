@@ -19,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import identity
+from . import identity, portable
 from .models import Error
 
 # Two eras of the protocol. Up to 2025-11-25 a client opens with `initialize`; from 2026-07-28 there is no
@@ -285,22 +285,43 @@ def bound(argv, limit, command=None):
     return [*kept, f"--timeout={limit:g}", *tail]
 
 
+def _close_job(job):
+    """Close the job of a command that did not give its answer. Its kill_on_close is still set, so whatever of
+    the command _stop could not end ends now, rather than running on unwatched."""
+    if job is not None:
+        try:
+            job.close()
+        except OSError:
+            pass
+
+
 def _stop(process):
     """End a command that outran its call. An interrupt first, so the command can end what it started (a
     private Codex App Server, an ssh connection); then its whole process group, which holds the ssh and
-    session-view children. What the command started in a session of its own is left."""
-    try:
-        process.send_signal(signal.SIGINT)
-        process.wait(timeout=_STOP_PATIENCE)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
-        pass
+    session-view children. What the command started in a session of its own is left.
+
+    On Windows the command's job object is ended at once: a console interrupt reaches only processes that
+    share a console, which an MCP server need not have. What broke away from the job (detached workers,
+    turn runners) is left, as a POSIX session of its own is."""
+    job = getattr(process, "job", None)
+    if job is not None:
+        job.kill(process, _STOP_PATIENCE)
+    else:
+        try:
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=_STOP_PATIENCE)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
         process.communicate(timeout=_STOP_PATIENCE)
     except (OSError, ValueError, subprocess.TimeoutExpired):
+        if portable.WINDOWS:
+            # Windows reads the pipes in threads; closing one they read would wait as long as the command runs.
+            return
         for stream in (process.stdin, process.stdout, process.stderr):
             try:
                 stream.close()
@@ -308,9 +329,14 @@ def _stop(process):
                 pass
 
 
-def _end(pid):
-    """_stop from a signal handler: the same steps without the Popen object, whose own wait may be the frame
-    this handler interrupted."""
+def _end(process):
+    """_stop from a signal handler: the same steps without waiting on the Popen object, whose own wait may be
+    the frame this handler interrupted."""
+    job = getattr(process, "job", None)
+    if job is not None:
+        job.kill(process)
+        return
+    pid = process.pid
     try:
         os.kill(pid, signal.SIGINT)
     except OSError:
@@ -329,6 +355,23 @@ def _end(pid):
         pass
 
 
+def _start(argv, **options):
+    """Popen argv in a session of its own; on Windows in a job object of its own (process.job), without a
+    console window."""
+    if not portable.WINDOWS:
+        return subprocess.Popen(argv, start_new_session=True, **options)
+    # Kill on close: a server its host ends at once (no time to stop a call) takes the call's command with it.
+    job = portable.job(kill_on_close=True)
+    try:
+        process = job.start(portable.argv(argv), creationflags=portable.NO_WINDOW, **options)
+    except BaseException:
+        job.close()
+        raise
+    process.job = job
+    portable.text_stdin(process)
+    return process
+
+
 class Runner:
     """Runs one command per call. `command` is the argument list that starts session-dns; the default is this
     package under this interpreter. SESSION_DNS_MCP_COMMAND names another, such as an installed entry that
@@ -337,7 +380,7 @@ class Runner:
     def __init__(self, command=None, env=None, cwd=None, call_timeout=DEFAULT_CALL_TIMEOUT, read_only=False,
                  self_ref=None, trust_env=False, fixed_self=False):
         self.command = list(command) if command else [
-            sys.executable, "-I", "-B", "-c", _BOOTSTRAP, str(Path(__file__).resolve().parents[1])]
+            *portable.python(), "-I", "-B", "-c", _BOOTSTRAP, str(Path(__file__).resolve().parents[1])]
         self.env = dict(os.environ if env is None else env)
         self.cwd = cwd
         self.call_timeout = float(call_timeout)
@@ -385,22 +428,36 @@ class Runner:
         argv = bound(argv, max(1.0, self.call_timeout - _GRACE), command)
         try:
             # Its own session, so that a command stopped at the deadline takes its ssh and session-view
-            # children with it.
-            process = subprocess.Popen(
-                [*self.command, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", env=self.env, cwd=cwd or self.cwd,
-                start_new_session=True)
+            # children with it; on Windows a job object holds them.
+            process = _start([*self.command, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=self.env,
+                             cwd=cwd or self.cwd)
         except (OSError, ValueError) as error:
             return f"session-dns: not_started: {error}", True
         self.running = process
+        job = getattr(process, "job", None)
         try:
             out, err = process.communicate(stdin if stdin is not None else "", timeout=self.call_timeout)
         except subprocess.TimeoutExpired:
             _stop(process)
+            _close_job(job)
             return (f"session-dns: call_timeout: The command was stopped after {self.call_timeout:g} s. It may "
                     "have taken effect: look with `dispatches` or `read` before sending again."), True
+        except BaseException:
+            if job is not None:
+                # Windows: a call that failed while its command ran does not leave the command running.
+                _stop(process)
+                _close_job(job)
+            raise
         finally:
             self.running = None
+        warning = None
+        # Only a command that gave its answer lets what it started to outlive it (an App Server daemon) go on.
+        kept = job.release() if job is not None else None
+        if kept is not None:
+            # The command's answer stands; only what it started is at risk.
+            warning = (f"session-dns: warning: the command finished, but its job could not be let go ({kept}): "
+                       "what it started ends when this server ends.")
         done = subprocess.CompletedProcess(process.args, process.returncode, out, err)
         out, err = done.stdout.strip(), done.stderr.strip()
         parts = [part for part in ((err, out) if done.returncode else (out, err)) if part]
@@ -409,6 +466,8 @@ class Runner:
         text = "\n".join(parts) or "(no output)"
         if len(text) > MAX_OUTPUT:
             text = text[:MAX_OUTPUT] + f"\n[cut at {MAX_OUTPUT} characters; ask for a smaller page]"
+        if warning:
+            text += "\n" + warning
         # 1 is a refused or failed command and 2 a usage error; `ask` uses 3 and above for answers that are not
         # failures of the call (no reply yet, stalled).
         return text, done.returncode in (1, 2) or done.returncode < 0
@@ -541,6 +600,11 @@ def serve_stdio(runner, source=None, sink=None):
 
 def read_token(path, create=True):
     """The bearer token in a file only its owner reads. A missing file is created with a fresh token."""
+    if portable.WINDOWS:
+        # Windows keeps no POSIX mode and nothing here reads a file's access list, so whether others can read the
+        # token cannot be checked: no token file, and so no HTTP server, there.
+        raise Error("unsupported", "The HTTP MCP server and its token file are not offered on Windows, where the "
+                    "file's privacy cannot be checked. Harnesses run `session-dns mcp` over standard input/output.")
     path = Path(path).expanduser()
     if not path.exists():
         if not create:
@@ -735,7 +799,7 @@ def _once(runner, action, tool, source=None, sink=None):
         # of its own and would outlive this process, so end it first.
         process = runner.running
         if process is not None:
-            _end(process.pid)
+            _end(process)
         os._exit(128 + number)
 
     for name in ("SIGTERM", "SIGHUP", "SIGINT"):

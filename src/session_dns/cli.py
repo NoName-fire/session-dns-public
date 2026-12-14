@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import portable
 from .config import Config, discovery_timeout
 from .identity import APP
 from .models import Error
@@ -1536,6 +1537,7 @@ def _task_text(path):
 
 
 def main(argv=None):
+    portable.utf8_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["late-notice"] and len(argv) == 2:
         return _late_notice(argv[1:])

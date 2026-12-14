@@ -14,6 +14,7 @@ import subprocess
 from typing import Optional
 import uuid
 
+from .. import portable
 from ..models import Error
 from ._cli_session import DetachedTurns, result as _result
 from .base import child_environment
@@ -26,7 +27,10 @@ MAX_ROWS = 200000
 MAX_PROJECTS = 4096
 _SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UUID = re.compile(_SESSION.pattern, re.IGNORECASE)
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+# A transcript or subagent file: never through a link, never waiting on a FIFO, read as bytes.
+_FILE = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+         | getattr(os, "O_BINARY", 0))
 _CHAIN_TYPES = {"user", "assistant", "system", "progress", "attachment"}
 # Claude Code injects these into text blocks. Omit the containing block even for
 # incomplete markup so a cut-off wrapper cannot expose its contents.
@@ -273,14 +277,8 @@ def _session_id(value):
 def _alive(pid):
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        # It exists but belongs to someone else.
-        return True
-    return True
+    # A process that belongs to someone else exists too.
+    return portable.alive(pid)
 
 
 def _exists(session):
@@ -300,7 +298,8 @@ def _config_home():
 
 
 def _uid():
-    return os.getuid()
+    """This user's ID; None on Windows, where files carry no owner ID to compare."""
+    return os.getuid() if hasattr(os, "getuid") else None
 
 
 def _resolved_home(home):
@@ -316,12 +315,12 @@ def _resolved_home(home):
         raise Error("invalid_path", f"Cannot resolve the Claude configuration directory {home}.") from exc
     uid = _uid()
     try:
-        for path in [*reversed(home.parents), home]:
+        for path in [*reversed(home.parents), home] if uid is not None else ():
             info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode) and info.st_uid not in (uid, 0):
                 raise Error("invalid_path", f"The link {path} on the way to the Claude configuration directory "
                             "belongs to another user.")
-        for path in reversed(real.parents):
+        for path in reversed(real.parents) if uid is not None else ():
             if os.lstat(path).st_uid not in (uid, 0):
                 raise Error("invalid_path", f"{path}, above the Claude configuration directory, belongs to "
                             "another user.")
@@ -330,18 +329,59 @@ def _resolved_home(home):
         raise Error("invalid_path", f"Cannot check the Claude configuration directory {home}.") from exc
     if not stat.S_ISDIR(info.st_mode):
         raise Error("invalid_path", f"The Claude configuration directory {real} is not a directory.")
-    if info.st_uid != uid:
+    if uid is not None and info.st_uid != uid:
         raise Error("invalid_path", f"The Claude configuration directory {real} belongs to another user.")
     return real
 
 
 @contextmanager
 def _descriptor(path, flags, parent=None):
+    """A directory opened without following a link at path (relative to the directory parent). Windows opens no
+    directory as a descriptor: there it is the checked path, and a link of any kind at it is refused."""
+    if portable.WINDOWS:
+        yield _directory_path(path, parent)
+        return
     fd = os.open(path, flags, dir_fd=parent)
     try:
         yield fd
     finally:
         os.close(fd)
+
+
+def _directory_path(name, parent):
+    path = Path(name) if parent is None else parent / name
+    info = os.lstat(path)
+    if portable.reparse_point(path):
+        raise OSError(errno.ELOOP, "A link is refused.", str(path))
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Not a directory.", str(path))
+    return path
+
+
+def _open_at(name, flags, parent):
+    """os.open(name, flags, dir_fd=parent). On Windows parent is a path from _descriptor; the file is opened
+    by path, and refused when name is a link or was replaced while it was opened, or when Windows reached it
+    by another path: a folder on the way replaced by a link after it was checked."""
+    if not portable.WINDOWS:
+        return os.open(name, flags, dir_fd=parent)
+    path = Path(name) if parent is None else parent / name
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        opened, found = os.fstat(fd), os.lstat(path)
+        if (portable.reparse_point(path) or (opened.st_dev, opened.st_ino) != (found.st_dev, found.st_ino)
+                or not portable.same_opened_path(fd, path)):
+            raise OSError(errno.ELOOP, "A link is refused.", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _stat_at(name, parent):
+    """os.stat(name, dir_fd=parent, follow_symlinks=False), with parent from _descriptor."""
+    if portable.WINDOWS:
+        return os.lstat(Path(name) if parent is None else parent / name)
+    return os.stat(name, dir_fd=parent, follow_symlinks=False)
 
 
 @contextmanager
@@ -368,7 +408,7 @@ def _transcript(session):
                         continue
                     try:
                         with _descriptor(entry.name, _DIRECTORY, projects) as project:
-                            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=project)
+                            fd = _open_at(filename, _FILE, project)
                     except FileNotFoundError:
                         continue
                     stack.callback(os.close, fd)

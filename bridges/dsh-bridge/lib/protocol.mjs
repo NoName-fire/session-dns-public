@@ -1,6 +1,53 @@
 import {readdirSync} from 'node:fs';
-import {homedir} from 'node:os';
-import {basename, dirname, isAbsolute, join} from 'node:path';
+import {homedir, userInfo} from 'node:os';
+import {basename, dirname, join, posix, win32} from 'node:path';
+
+// On Windows Node listens and connects on named pipes, not Unix sockets: `\\.\pipe\NAME` (or `\\?\pipe\NAME`),
+// where NAME has no backslash and the whole path is at most 256 characters.
+const pipeRoot = '\\\\.\\pipe\\';
+const pipePattern = /^\\\\[.?]\\pipe\\([^\\\0]+)$/i;
+const pipePathLimit = 256;
+
+/** The path rules of the platform a caller names (tests name one other than the host's). */
+function pathsOf(platform) {
+  return platform === 'win32' ? win32 : posix;
+}
+
+export function isPipePath(value) {
+  return typeof value === 'string' && pipePattern.test(value);
+}
+
+// The label a second host adds to the default pipe's name (see secondarySocketPath).
+const secondaryLabel = /^[A-Za-z0-9_-]{1,24}$/;
+
+/**
+ * The user part of the default pipe name. ASCII letters become lowercase (Windows compares account names and
+ * pipe names without case); a-z and 0-9 stay as they are; every other UTF-8 byte is written `_` and two hex
+ * digits (`ann-may` -> `ann_2dmay`). So two accounts never share a name, and the part holds no `-`: in
+ * `dsh-bridge-<user>-<label>` the first `-` after the user ends it, and one user's pipes never look like
+ * another's. Nor does it end in `.` or a space, which Windows would drop from a `\\.\` path.
+ */
+export function pipeUser(username) {
+  const bytes = Buffer.from(String(username ?? '').replace(/[A-Z]/g, letter => letter.toLowerCase()), 'utf8');
+  let part = '';
+  for (const byte of bytes) {
+    const kept = (byte >= 0x61 && byte <= 0x7a) || (byte >= 0x30 && byte <= 0x39);
+    part += kept ? String.fromCharCode(byte) : '_' + byte.toString(16).padStart(2, '0');
+  }
+  return part;
+}
+
+function currentUser(env) {
+  try {
+    return userInfo().username;
+  } catch {
+    return env.USERNAME ?? env.USER ?? '';
+  }
+}
+
+function listPipes() {
+  return readdirSync(pipeRoot);
+}
 
 const bareUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sessionUuid = /^session-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
@@ -25,25 +72,53 @@ export function validateRequestId(value) {
   return value;
 }
 
-export function defaultSocketPath(env = process.env) {
+/**
+ * The socket the bridge uses when none is named: $DSH_BRIDGE_SOCKET, else `$DSH_HOME/dsh-bridge/dsh-bridge.sock`;
+ * on Windows the named pipe `\\.\pipe\dsh-bridge-<user>`, the user written as pipeUser writes it.
+ */
+export function defaultSocketPath(env = process.env, {platform = process.platform, username} = {}) {
   if (typeof env.DSH_BRIDGE_SOCKET === 'string' && env.DSH_BRIDGE_SOCKET.trim()) {
     return env.DSH_BRIDGE_SOCKET.trim();
   }
+  if (platform === 'win32') return `${pipeRoot}dsh-bridge-${pipeUser(username ?? currentUser(env))}`;
   const dshHome = (typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim())
     ? env.DSH_HOME.trim()
-    : join(homedir(), '.dsh');
-  return join(dshHome, 'dsh-bridge', 'dsh-bridge.sock');
+    : pathsOf(platform).join(homedir(), '.dsh');
+  return pathsOf(platform).join(dshHome, 'dsh-bridge', 'dsh-bridge.sock');
 }
 
-/** The socket a second DSH host binds beside the default one: `dsh-bridge-<profile>.sock`. */
+/**
+ * The socket a second DSH host binds beside the default one: `dsh-bridge-<profile>.sock`, or for the pipe
+ * `\\.\pipe\dsh-bridge-<user>` the pipe `\\.\pipe\dsh-bridge-<user>-<profile>`.
+ */
 export function secondarySocketPath(defaultPath, name) {
-  const base = basename(defaultPath).replace(/\.sock$/, '');
   const label = String(name ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || String(process.pid);
+  if (isPipePath(defaultPath)) return `${defaultPath}-${label}`;
+  const base = basename(defaultPath).replace(/\.sock$/, '');
   return join(dirname(defaultPath), `${base}-${label}.sock`);
 }
 
-/** The sockets second hosts have bound beside the default one, by name. */
-export function siblingSocketPaths(defaultPath) {
+/**
+ * The sockets second hosts have bound beside the default one, by name. For a pipe, the pipes named as
+ * secondarySocketPath names them: the default's name, `-` and a label (Windows compares pipe names without
+ * case), from `list` (default: the entries of `\\.\pipe\`). Another user's default pipe is never among them,
+ * as a user part holds no `-` (see pipeUser).
+ */
+export function siblingSocketPaths(defaultPath, {list = listPipes} = {}) {
+  const pipe = pipePattern.exec(defaultPath ?? '');
+  if (pipe) {
+    const root = defaultPath.slice(0, defaultPath.length - pipe[1].length);
+    const prefix = pipe[1].toLowerCase() + '-';
+    try {
+      return list()
+        .filter(name => typeof name === 'string' && name.toLowerCase().startsWith(prefix)
+          && secondaryLabel.test(name.slice(prefix.length)) && isPipePath(root + name))
+        .sort()
+        .map(name => root + name);
+    } catch {
+      return [];
+    }
+  }
   const base = basename(defaultPath).replace(/\.sock$/, '');
   try {
     return readdirSync(dirname(defaultPath))
@@ -56,7 +131,14 @@ export function siblingSocketPaths(defaultPath) {
 }
 
 export function validateSocketPath(socketPath, platform = process.platform) {
-  if (typeof socketPath !== 'string' || !isAbsolute(socketPath) || socketPath.includes('\0')) {
+  if (platform === 'win32') {
+    // Node on Windows takes any socket path for a pipe name, so only a pipe path can work there.
+    if (!isPipePath(socketPath) || socketPath.length > pipePathLimit) {
+      throw new Error(`Expected a named pipe path (\\\\.\\pipe\\NAME, at most ${pipePathLimit} characters)`);
+    }
+    return socketPath;
+  }
+  if (typeof socketPath !== 'string' || !pathsOf(platform).isAbsolute(socketPath) || socketPath.includes('\0')) {
     throw new Error('Expected an absolute Unix socket path');
   }
   const maxBytes = platform === 'darwin' ? 103 : 107;

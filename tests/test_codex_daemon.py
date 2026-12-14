@@ -14,7 +14,7 @@ from session_dns.adapters import adapters_for, codex
 from session_dns.config import Config
 from session_dns.models import Error
 
-from test_adapters import frame, read_frame, read_request, response, unix_server, websocket_upgrade
+from test_adapters import UNIX_SERVER, frame, read_frame, read_request, response, unix_server, websocket_upgrade
 
 
 THREAD = "20000000-0000-4000-8000-000000000002"
@@ -82,6 +82,11 @@ class CodexDaemonCase(unittest.TestCase):
         return self.executable(path, f"#!/bin/sh\necho 'codex-cli {version}'\n")
 
 
+MANAGED_CODEX = unittest.skipIf(os.name == "nt", "the managed codex they fake is codex.exe on Windows, which a "
+                                "script cannot stand in for")
+
+
+@MANAGED_CODEX
 class ManagedDaemonRepairTests(CodexDaemonCase):
     def setUp(self):
         super().setUp()
@@ -192,6 +197,7 @@ class ManagedDaemonRepairTests(CodexDaemonCase):
         self.assertEqual(argv[argv.index("--socket") + 1], str(self.work / "explicit.sock"))
 
 
+@UNIX_SERVER
 class AppServerInspectionTests(CodexDaemonCase):
     def report(self, **env):
         return codex.app_server_report(self.home, {"PATH": str(self.bin), **env})
@@ -285,6 +291,7 @@ sys.exit(1)
 '''
 
 
+@MANAGED_CODEX
 class RunningAppServerTests(CodexDaemonCase):
     """The App Server that actually runs on the default socket, as codex app-server daemon version reports it."""
 

@@ -2,7 +2,6 @@
 """Build and install fixed session-dns releases with standard-library Python."""
 
 import argparse
-import fcntl
 import hashlib
 import io
 import json
@@ -13,8 +12,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+try:
+    import fcntl
+except ImportError:  # Windows: see releases_lock
+    fcntl = None
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -26,6 +32,10 @@ RECEIPT = "install.json"
 SHA_PREFIX_LENGTH = 12
 REGULAR_MODE = 0o644
 EXECUTABLE_MODE = 0o755
+# Windows keeps no POSIX modes (stat reports 0o666 or 0o444, and 0o777 for directories): they are not checked there.
+WINDOWS = os.name == "nt"
+# How long an installer on Windows waits for another to finish.
+LOCK_WAIT = 300
 
 
 class ReleaseError(Exception):
@@ -171,12 +181,12 @@ def verify_contents(root, files):
         name = path.relative_to(root).as_posix()
         mode = path.lstat().st_mode
         if name in directories and stat.S_ISDIR(mode):
-            if stat.S_IMODE(mode) != EXECUTABLE_MODE:
+            if not WINDOWS and stat.S_IMODE(mode) != EXECUTABLE_MODE:
                 raise ReleaseError(f"unexpected directory mode in installed release: {path}")
             pending.extend(path.iterdir())
         elif name in files and stat.S_ISREG(mode):
             expected = files[name]
-            if stat.S_IMODE(mode) != expected.mode or path.read_bytes() != expected.data:
+            if (not WINDOWS and stat.S_IMODE(mode) != expected.mode) or path.read_bytes() != expected.data:
                 raise ReleaseError(f"installed file differs from the archive or receipt: {path}")
         else:
             raise ReleaseError(f"unexpected entry or file type in installed release: {path}")
@@ -187,16 +197,26 @@ def verify_contents(root, files):
 
 
 def smoke_test(root, python):
+    # On Windows the interpreter reads and writes UTF-8 whatever the code page, as the installed entry runs it,
+    # and an interpreter that cannot start is the same error as one too old. POSIX keeps its text pipes and lets
+    # that OSError through.
+    utf8 = ["-X", "utf8"] if WINDOWS else []
+    text = {"encoding": "utf-8", "errors": "replace"} if WINDOWS else {"text": True}
     version_check = "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
-    version = subprocess.run(
-        [str(python), "-I", "-B", "-c", version_check],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
-    )
+    try:
+        version = subprocess.run(
+            [str(python), *utf8, "-I", "-B", "-c", version_check],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **text, timeout=30, check=False,
+        )
+    except OSError as exc:
+        if not WINDOWS:
+            raise
+        raise ReleaseError(f"interpreter must run Python 3.9+: {python}\n{exc}") from exc
     if version.returncode:
         raise ReleaseError(f"interpreter must run Python 3.9+: {python}\n{version.stderr.strip()}")
     help_result = subprocess.run(
-        [str(python), "-I", "-B", str(root / ENTRY), "--help"],
-        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
+        [str(python), *utf8, "-I", "-B", str(root / ENTRY), "--help"],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **text, timeout=30, check=False,
     )
     if help_result.returncode or not help_result.stdout.startswith("usage: session-dns "):
         raise ReleaseError(f"session-dns --help failed with {python}\n{help_result.stderr.strip()}")
@@ -229,10 +249,7 @@ def install_or_verify(archive, version, revision, sha256, python, prefix, *, ins
         releases.mkdir(parents=True, exist_ok=True)
     if not stat.S_ISDIR(releases.lstat().st_mode):
         raise ReleaseError(f"expected a release directory at {releases}")
-    # Serialize installers without adding a lockfile to the release tree.
-    directory_fd = os.open(releases, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX if install else fcntl.LOCK_SH)
+    with releases_lock(releases, install):
         if os.path.lexists(root) or not install:
             check_installed(root, files, python)
         else:
@@ -242,12 +259,45 @@ def install_or_verify(archive, version, revision, sha256, python, prefix, *, ins
                 write_release(staged, files)
                 check_installed(staged, files, python)
                 staged.rename(root)
-    finally:
-        os.close(directory_fd)
     return {"path": str(root), "release": release}
 
 
+@contextmanager
+def releases_lock(releases, exclusive):
+    """Serialize installers without adding a lockfile to the release tree: a lock on the releases directory.
+    Windows locks no directory and has no shared msvcrt lock: there an exclusive lock on .releases.lock beside
+    it, so the releases directory holds releases only."""
+    if not WINDOWS:
+        directory_fd = os.open(releases, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(directory_fd)
+        return
+    import msvcrt
+    lock_path = releases.parent / ".releases.lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ReleaseError(f"another installer holds {lock_path}") from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(lock_fd)
+
+
 def main(argv=None):
+    if WINDOWS:
+        # Errors carry Windows' own messages, in the user's language: callers read them as UTF-8.
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build", help="build a reproducible tar archive from a Git commit")

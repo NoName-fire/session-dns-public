@@ -30,7 +30,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import charter as charters, identity, opening
+from . import charter as charters, identity, opening, portable
 from . import subagents as subagent_records
 from .models import Error, Native
 from .service import _activity, _can, _host_state, _observed, _spawn_task, _target, arrived
@@ -73,6 +73,7 @@ _RELATIVE = re.compile(r"(?:\.{1,2}/)?[\w.@+-]+(?:/[\w.@+-]+)+/?")
 _FILE_NAME = re.compile(r"[\w.@+-]*[\w-]\.[A-Za-z][\w]*")
 _LINE_SUFFIX = re.compile(r"(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$")
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/]")  # an absolute Windows path: C:\x or C:/x
 _TRAILING = ".,:;!?"
 
 
@@ -366,6 +367,14 @@ def extract_evidence(text):
     for raw in _TOKEN_SPLIT.split(cleaned):
         token = raw.lstrip("(").rstrip(_TRAILING)
         token = _LINE_SUFFIX.sub("", token).rstrip(_TRAILING)
+        if portable.WINDOWS and not token.startswith("\\\\"):
+            # Windows paths: C:\x is absolute; a backslash elsewhere is read as a slash, which Windows takes too.
+            if _DRIVE_PATH.match(token) and len(token) > 3:
+                if token not in seen and len(paths) < EXTRACT_CAP:
+                    seen.add(token)
+                    paths.append((token, False))
+                continue
+            token = token.replace("\\", "/")
         if not token or ":" in token:
             kept.append(raw)
             continue
@@ -1198,6 +1207,12 @@ def _audits(service, room, rounds, allowed):
     return audits
 
 
+def _report_path(part):
+    """Whether a part of a secretary's line names the report: an absolute path or one under ~ (on Windows also
+    C:\\… or C:/…)."""
+    return part.startswith(("/", "~")) or (portable.WINDOWS and bool(_DRIVE_PATH.match(part)))
+
+
 def _verified_lines(service, room):
     """{report path: {"done", "total"}} from `report --done '<verdict> | verified X of N | <path>'` lines in the
     ledger, the latest for each path, sent by a member that was this room's secretary when it sent the line: the
@@ -1215,7 +1230,7 @@ def _verified_lines(service, room):
         parts = [part.strip() for part in (summary or "").split("|")]
         counted = next((_VERIFIED.fullmatch(part) for part in parts if _VERIFIED.fullmatch(part)), None)
         for part in parts:
-            if part.startswith(("/", "~")):
+            if _report_path(part):
                 path = os.path.normpath(os.path.expanduser(part))
                 found[path] = {"done": int(counted.group(1)), "total": int(counted.group(2))} if counted else None
     return found
@@ -1397,5 +1412,5 @@ def write(pack, path):
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     temporary.write_text(content, encoding="utf-8")
-    os.replace(temporary, target)
+    portable.replace(temporary, target)
     return str(target)

@@ -68,3 +68,26 @@ dsh-bridge health --json --socket ~/.dsh/dsh-bridge/dsh-bridge-web.sock
 ```
 
 插件在宿主启动时加载，更新插件文件或 session-dns 之后要重启 DSH 宿主。
+
+## 5. Windows
+
+Windows 上 Node 不能用 Unix socket，插件改为监听命名管道：默认 `\\.\pipe\dsh-bridge-<用户>`，后启动的宿主监听 `\\.\pipe\dsh-bridge-<用户>-<profile>`，`dsh-bridge` 列出 `\\.\pipe\` 找到它们，选宿主的规则同第 3 节。`<用户>` 由账户名写成：ASCII 字母转小写，`a-z` 和 `0-9` 照写，其余字符的每个 UTF-8 字节写成 `_` 加两位十六进制，例如 `Ann` 写成 `ann`，`ann-may` 写成 `ann_2dmay`，`a b` 写成 `a_20b`。这一段不含 `-`，所以两个账户不会得到同一个管道名，`ann` 找第二个宿主时也不会把 `ann-may` 的管道算进来。`DSH_BRIDGE_SOCKET`、`--socket` 和插件配置的 `socket` 在 Windows 上只接受 `\\.\pipe\...`。管道随宿主退出消失，不需要 chmod 或清理。
+
+**同一台 Windows 机器上的其他账户可以冒充你的 DSH 宿主。** 所有账户都能列出和创建命名管道，`dsh-bridge` 不核对管道是哪个账户建的。另一个账户可以抢在你的宿主之前建好 `\\.\pipe\dsh-bridge-<你的用户>`，或者在旁边建 `\\.\pipe\dsh-bridge-<你的用户>-desktop`。你的宿主拿不到默认名时会改用旁边的名字，`dsh-bridge` 则可能选中对方的管道：把提示词原文交给对方，并把对方编造的回复当作 DSH 的回复。这一版不防这种抢占，只在没有其他人能登录或运行程序的 Windows 机器上使用这个插件。反方向上，管道用 Windows 给命名管道的默认权限：按 Windows 文档，其他账户只能只读打开，发不了请求；管理员和 LocalSystem 不受此限。
+
+profile 在 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`，`name` 写插件的绝对路径：
+
+```yaml
+- insert:
+    - id: dsh-bridge
+      name: C:\Users\you\session-dns\bridges\dsh-bridge\plugin\index.mjs
+```
+
+`bin/dsh-bridge` 是 sh 脚本，Windows 上直接用 node 运行入口来验证：
+
+```powershell
+Get-ChildItem \\.\pipe\ | Where-Object Name -like 'dsh-bridge-*'
+node C:\Users\you\session-dns\bridges\dsh-bridge\lib\entry.mjs health --json
+```
+
+session-dns 工具：在插件配置、`SESSION_DNS_COMMAND` 和 `config/paths.json` 之后，插件在 `PATH` 里找 `session-dns.exe`，再找 `%USERPROFILE%\.local\bin\session-dns.exe`。不用 `.cmd` 或 `.bat`：Node 只能经 shell 运行它们，shell 会解析传给它的参数。

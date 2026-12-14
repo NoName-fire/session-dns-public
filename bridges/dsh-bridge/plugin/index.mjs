@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import {delimiter, dirname, isAbsolute, join, resolve} from 'node:path';
+import {delimiter, dirname, isAbsolute, join, resolve, win32} from 'node:path';
 import {
   defaultSocketPath, extractAssistantText, parseSessionId, secondarySocketPath,
   turnEndKind, turnEndMessage, turnOfRequest, validateRequestId, validateSocketPath,
@@ -58,18 +58,19 @@ export function hostProfile(ctx) {
 
 /**
  * Bind the bridge socket. Two DSH hosts can run at once (the desktop app and `dsh web`): the second finds the
- * default socket answered and binds `dsh-bridge-<profile>.sock` beside it. A socket that was named is never
- * replaced by another. Resolves the path that was bound.
+ * default socket answered and binds `dsh-bridge-<profile>.sock` beside it (on Windows the pipe
+ * `<default pipe>-<profile>`). A socket that was named is never replaced by another. Resolves the path that
+ * was bound.
  */
-export async function bindBridgeSocket(server, {path, named}, profile) {
+export async function bindBridgeSocket(server, {path, named}, profile, platform = process.platform) {
   try {
-    await bindSocket(server, path);
+    await bindSocket(server, path, platform);
     return path;
   } catch (error) {
     if (named || error?.message !== 'bridge_already_running') throw error;
   }
   const secondary = secondarySocketPath(path, profile);
-  await bindSocket(server, secondary);
+  await bindSocket(server, secondary, platform);
   return secondary;
 }
 
@@ -720,8 +721,32 @@ export function createBridgeServer(ctx) {
   return server;
 }
 
-export async function bindSocket(server, socketPath) {
-  validateSocketPath(socketPath);
+function listen(server, socketPath) {
+  return new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(socketPath, () => {
+      server.off('error', rejectListen);
+      resolveListen();
+    });
+  });
+}
+
+/**
+ * Listen on `socketPath`. A Unix socket is made private (0600) in a private directory, and one left by a host
+ * that is gone is replaced. A named pipe (Windows) exists only while a server holds it, so there is nothing to
+ * create, replace or chmod: a name in use is another host's.
+ */
+export async function bindSocket(server, socketPath, platform = process.platform) {
+  validateSocketPath(socketPath, platform);
+  if (platform === 'win32') {
+    try {
+      await listen(server, socketPath);
+    } catch (error) {
+      if (error?.code === 'EADDRINUSE') throw new Error('bridge_already_running', {cause: error});
+      throw error;
+    }
+    return;
+  }
   const parentDir = dirname(socketPath);
   fs.mkdirSync(parentDir, {recursive: true, mode: 0o700});
   let existingStat = null;
@@ -768,9 +793,28 @@ export async function bindSocket(server, socketPath) {
   });
 }
 
+/** Stop serving `socketPath`: a Unix socket file is removed; a named pipe (Windows) goes with its server. */
+export function releaseSocket(socketPath, platform = process.platform) {
+  if (platform === 'win32') return;
+  try {
+    if (fs.lstatSync(socketPath).isSocket()) fs.unlinkSync(socketPath);
+  } catch { /* ignore */ }
+}
+
+function isFile(path) {
+  try {
+    return fs.statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** The session-dns command as [program, ...arguments]: the plugin's `sessionDns` setting, SESSION_DNS_COMMAND,
- * the generated config/paths.json, then `session-dns` on PATH or in ~/.local/bin. Undefined when none is found. */
-export function sessionDnsCommand(config, env = process.env) {
+ * the generated config/paths.json, then `session-dns` on PATH or in ~/.local/bin. Undefined when none is found.
+ * On Windows (`platform` win32) the last two are `session-dns.exe` on PATH (and `.com` as PATHEXT orders them)
+ * and `%USERPROFILE%\.local\bin\session-dns.exe`; a .cmd or .bat is never taken, as Node runs those only
+ * through a shell, which would parse the arguments. `exists` tells whether a file is there. */
+export function sessionDnsCommand(config, env = process.env, {platform = process.platform, exists = isFile} = {}) {
   const given = config?.sessionDns ?? env.SESSION_DNS_COMMAND;
   if (Array.isArray(given) && given.length && given.every(word => typeof word === 'string' && word)) return [...given];
   if (typeof given === 'string' && given.trim()) return [given.trim()];
@@ -778,6 +822,22 @@ export function sessionDnsCommand(config, env = process.env) {
     const paths = JSON.parse(fs.readFileSync(new URL('../config/paths.json', import.meta.url), 'utf8'));
     if (typeof paths?.sessionDns === 'string' && paths.sessionDns.trim()) return [paths.sessionDns.trim()];
   } catch { /* no generated config */ }
+  if (platform === 'win32') {
+    const extensions = (env.PATHEXT || '.COM;.EXE').split(';').map(ext => ext.trim().toLowerCase())
+      .filter(ext => ext === '.exe' || ext === '.com');
+    const names = (extensions.length ? extensions : ['.exe']).map(ext => 'session-dns' + ext);
+    const home = env.USERPROFILE?.trim() || os.homedir();
+    const directories = (env.PATH ?? '').split(';').map(entry => entry.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(entry => win32.isAbsolute(entry));
+    for (const directory of directories) {
+      for (const name of names) {
+        const candidate = win32.join(directory, name);
+        if (exists(candidate)) return [candidate];
+      }
+    }
+    const installed = win32.join(home, '.local', 'bin', 'session-dns.exe');
+    return exists(installed) ? [installed] : undefined;
+  }
   const places = [...(env.PATH ?? '').split(delimiter).filter(Boolean), join(os.homedir(), '.local', 'bin')];
   for (const place of places) {
     const candidate = join(place, 'session-dns');
@@ -801,7 +861,7 @@ function runSessionDns(command, args, {input = '', signal, timeoutMs} = {}) {
       rejectRun(new Error('session-dns: the call was cancelled before it started.'));
       return;
     }
-    const child = spawn(command[0], [...command.slice(1), ...args], {env, stdio: ['pipe', 'pipe', 'pipe']});
+    const child = spawn(command[0], [...command.slice(1), ...args], {env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true});
     const chunks = {stdout: [], stderr: []};
     let size = 0;
     let settled = false;
@@ -925,9 +985,7 @@ export async function apply(ctx, config) {
     return () => new Promise(resolveClose => {
       server.abortAll();
       server.close(() => {
-        try {
-          if (fs.lstatSync(socketPath).isSocket()) fs.unlinkSync(socketPath);
-        } catch { /* ignore */ }
+        releaseSocket(socketPath);
         resolveClose();
       });
     });

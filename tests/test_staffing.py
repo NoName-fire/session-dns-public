@@ -20,6 +20,14 @@ from session_dns.config import Config
 from session_dns.models import Error
 from session_dns.service import Service
 
+# The project the fake rooms cover, as a registered scope spells it: on Windows a rooted path gains the drive.
+PROJECT = os.path.abspath("/home/user/project")
+
+
+def team_path(relative):
+    """A path under PROJECT, with this platform's separators."""
+    return os.path.join(PROJECT, *relative.split("/"))
+
 
 def scratch_dir(test):
     parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
@@ -55,7 +63,7 @@ class FakeService:
                 return service.spawn(ref, **options)
         return Acting()
 
-    def add_room(self, name, scopes=("/home/user/project",)):
+    def add_room(self, name, scopes=(PROJECT,)):  # A registry holds scopes normalised.
         self.rooms[name] = {"group": {"name": name, "scopes": list(scopes), "archived_at": None}, "members": []}
 
     def add_member(self, room, alias, role, harness="codex"):
@@ -205,12 +213,12 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(found, {(None, "scope")})
         self.service.add_room("demo", ["/home/user/other"])
         planned = staffing.plan(self.service, team(), base_dir=str(self.root))
-        self.assertIn("do not cover /home/user/project", planned["warnings"][0])
+        self.assertIn(f"do not cover {PROJECT}", planned["warnings"][0])
         self.assertEqual(staffing.plan(self.service, team(scope=None), base_dir=str(self.root))["warnings"], [])
 
     def test_relative_paths_start_at_the_manifest(self):
         (self.root / "tasks").mkdir()
-        (self.root / "tasks" / "lead.md").write_text("Lead the room.\n", encoding="utf-8")
+        (self.root / "tasks" / "lead.md").write_bytes(b"Lead the room.\n")
         (self.root / "charters").mkdir()
         (self.root / "charters" / "ui.md").write_text("Be careful.\n", encoding="utf-8")
         manifest = team(contract="CONTRACT.md", reports=".team/reports", scope=["."])
@@ -377,9 +385,9 @@ class StaffTests(unittest.TestCase):
                                                                  ("ui", "worker"), ("sec", "secretary")]})
         # The team's files default to .team/ under the room's first scope.
         self.assertEqual(result["files"], {
-            "contract": "/home/user/project/.team/CONTRACT.md", "board": "/home/user/project/.team/BOARD.md",
-            "decisions": "/home/user/project/.team/DECISIONS.md", "handoffs": "/home/user/project/.team/handoffs/",
-            "reports": "/home/user/project/.team/reports"})
+            "contract": team_path(".team/CONTRACT.md"), "board": team_path(".team/BOARD.md"),
+            "decisions": team_path(".team/DECISIONS.md"), "handoffs": team_path(".team/handoffs/"),
+            "reports": team_path(".team/reports")})
         self.assertEqual(be["prompt"], "standby")
         text = staffing.render(result)
         self.assertIn("Plan for room demo (dry run: nothing created)", text)
@@ -397,7 +405,7 @@ class StaffTests(unittest.TestCase):
         manifest["members"][3]["charter_file"] = __file__
         result = self.staff(manifest)
         self.assertEqual(result["room_status"], "created")
-        self.assertEqual(self.service.created, [("demo", ["/home/user/project"], "")])
+        self.assertEqual(self.service.created, [("demo", [PROJECT], "")])
         calls = dict(self.service.calls)
         self.assertEqual(set(calls), {"demo/lead", "demo/be-1", "demo/be-2", "demo/ui", "demo/sec"})
         self.assertEqual(calls["demo/lead"], {
@@ -562,11 +570,11 @@ class StaffTests(unittest.TestCase):
         roster = calls["demo/lead"]["prompt"].split("\n\n", 1)[1]
         self.assertEqual(roster, "\n".join([
             "Team files (absolute paths):",
-            "- Contract: /home/user/project/.team/CONTRACT.md (write it there before work starts)",
-            "- Board: /home/user/project/.team/BOARD.md",
-            "- Decision log: /home/user/project/.team/DECISIONS.md",
-            "- Handoffs: /home/user/project/.team/handoffs/ (workers write their handoff files here)",
-            "- Audit reports: /home/user/project/.team/reports (the secretary's; the team does not write there)",
+            f"- Contract: {team_path('.team/CONTRACT.md')} (write it there before work starts)",
+            f"- Board: {team_path('.team/BOARD.md')}",
+            f"- Decision log: {team_path('.team/DECISIONS.md')}",
+            f"- Handoffs: {team_path('.team/handoffs/')} (workers write their handoff files here)",
+            f"- Audit reports: {team_path('.team/reports')} (the secretary's; the team does not write there)",
             "",
             "Direct reports staffed with you (session-dns staff; they are created after you, and session-dns "
             "whoami shows them once they exist):",
@@ -1303,7 +1311,7 @@ class RealServiceTests(unittest.TestCase):
         """A team file without what differs between two fresh setups: the time, the paths, the spawned sessions."""
         natives = {f"codex:{m['native_id']}": m["alias"] for m in self.service.group_show("demo")["members"]}
         text = json.dumps({k: v for k, v in team.items() if k not in ("updated_at", "room_id")}, sort_keys=True)
-        text = text.replace(str(self.root), "ROOT")
+        text = text.replace(json.dumps(str(self.root))[1:-1], "ROOT")  # as JSON spells it (\\ on Windows)
         for native, alias in natives.items():
             text = text.replace(f'"{native}"', f'"session of {alias}"')
         return json.loads(text)
@@ -1560,7 +1568,9 @@ class RealServiceTests(unittest.TestCase):
                                                           {"alias": "sec", "role": "secretary"}]}
         self.staff_now(manifest)
         sec = self.service.resolve("demo/sec")
-        Service(self.config, self_ref=f"codex:{sec['native_id']}").leave("self")
+        leaver = Service(self.config, self_ref=f"codex:{sec['native_id']}")
+        self.addCleanup(leaver.close)  # An open registry cannot be deleted on Windows.
+        leaver.leave("self")
         newer = Service(self.config, self_ref="codex:newer")
         self.addCleanup(newer.close)
         newer.join("demo/audit", role="secretary", parent="hq/root", cross_group=True)
@@ -1771,6 +1781,8 @@ os.execv(real, [real, *sys.argv[1:]])
         runs = sorted(json.loads(line) for line in log.read_text(encoding="utf-8").splitlines())
         return [(a, b) for a, b in zip(runs, runs[1:]) if b[0] < a[1]]
 
+    @unittest.skipIf(os.name == "nt", "the slow git stand-in is a script named git on PATH, which Windows does not "
+                     "start as git (test_many_worktrees_of_one_repository_at_once_all_succeed runs there)")
     def test_no_two_git_worktree_add_in_one_repository_overlap(self):
         log = self.slow_git()
         results = self.make_all(threads=4, processes=3)
@@ -1786,6 +1798,8 @@ os.execv(real, [real, *sys.argv[1:]])
         self.assertNotEqual(self.overlapping(log), [])
 
 
+    @unittest.skipIf(os.name == "nt", "the slow git stand-in is a script named git on PATH, which Windows does not "
+                     "start as git (test_many_worktrees_of_one_repository_at_once_all_succeed runs there)")
     def test_two_spellings_of_one_repository_share_its_lock(self):
         from session_dns import worktrees
         other = self.root / "SHOP"
@@ -1860,7 +1874,7 @@ print(json.dumps(receipt))
                     if key not in ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
                                    "CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID", "HERDR_SESSION", "SESSION_DNS_SSH")}
         self.env.update({
-            "HOME": str(self.root), "GIT_CEILING_DIRECTORIES": str(self.root),
+            "HOME": str(self.root), "USERPROFILE": str(self.root), "GIT_CEILING_DIRECTORIES": str(self.root),
             "CODEX_HOME": str(self.root / "codex-home"), "SESSION_DNS_HOST": "fixture-host",
             "SESSION_DNS_DB": str(self.root / "state" / "registry.sqlite3"),
             "SESSION_DNS_CODEX_SOCKET": str(self.root / "absent.sock"),

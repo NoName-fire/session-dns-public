@@ -29,7 +29,8 @@ class StoreTests(unittest.TestCase):
         parent.mkdir(exist_ok=True)
         scratch = tempfile.TemporaryDirectory(prefix="store-", dir=parent)
         self.addCleanup(scratch.cleanup)
-        self.path = Path(scratch.name) / "registry ?#.sqlite3"
+        # Characters a SQLite URI must escape; Windows allows no "?" in a file name.
+        self.path = Path(scratch.name) / ("registry %#.sqlite3" if os.name == "nt" else "registry ?#.sqlite3")
 
     def open(self, host="mac", readonly=False):
         store = Store(self.path, host, readonly)
@@ -38,7 +39,8 @@ class StoreTests(unittest.TestCase):
 
     def test_migration_wal_and_transaction_rollback(self):
         store = self.open()
-        self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(self.path.stat().st_mode & 0o077, 0)
         self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(store.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(store.db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
@@ -266,7 +268,9 @@ class StoreTests(unittest.TestCase):
             Path(str(self.path) + suffix).unlink(missing_ok=True)
         store = self.open(readonly=True)
         self.assertEqual(store.group("stored")["name"], "stored")
-        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        # Windows locks no directory: the writer left the lock file that stands for it, and only that.
+        beside = [Path(str(self.path) + ".open-lock")] if os.name == "nt" else []
+        self.assertEqual(sorted(self.path.parent.iterdir()), sorted([self.path, *beside]))
         writer = self.open()
         with writer.write() as db:
             db.execute("INSERT INTO groups(host, name) VALUES ('mac', 'newer')")
@@ -296,14 +300,18 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(Error) as failure:
             self.open(readonly=True)
         self.assertEqual(failure.exception.code, "registry_recovery_required")
-        # Orphan -shm without -wal must never fall back to immutable=1.
-        wal.unlink(missing_ok=True)
-        writer = self.open()
-        wal.unlink(missing_ok=True)
-        self.assertTrue(shm.exists())
-        with self.assertRaises(Error) as incomplete:
-            self.open(readonly=True)
-        self.assertEqual(incomplete.exception.code, "registry_recovery_required")
+        # Orphan -shm without -wal must never fall back to immutable=1. (Windows removes no file SQLite holds
+        # open, so no orphan can be made while the writer runs.)
+        if os.name != "nt":
+            wal.unlink(missing_ok=True)
+            writer = self.open()
+            wal.unlink(missing_ok=True)
+            self.assertTrue(shm.exists())
+            with self.assertRaises(Error) as incomplete:
+                self.open(readonly=True)
+            self.assertEqual(incomplete.exception.code, "registry_recovery_required")
+        else:
+            writer = self.open()
         # Bounded routing timeout returns routing_busy instead of hanging.
         with writer.routing(membership=False):
             with self.assertRaises(Error) as busy:

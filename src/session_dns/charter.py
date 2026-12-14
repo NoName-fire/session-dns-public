@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from . import portable
 from .models import Error
 
 
@@ -107,7 +108,7 @@ def keep(db, member, label, text, **extra):
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with open(descriptor, "w", encoding="utf-8") as file:
         json.dump({"session": session, "charter": label, "text": text, **extra}, file, ensure_ascii=False)
-    os.replace(temporary, path)
+    portable.replace(temporary, path)
 
 
 def kept(db, member):

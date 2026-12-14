@@ -315,6 +315,11 @@ class ServiceTests(unittest.TestCase):
         self.bridge.send.assert_called_once()
 
     def test_spawn_commits_before_dispatch_and_keeps_failed_member(self):
+        # The worker a failed spawn starts is not what this test checks; one left running keeps its log open past
+        # the cleanup on Windows.
+        detach = patch.object(Service, "_detach", return_value={"status": "started"})
+        detach.start()
+        self.addCleanup(detach.stop)
         observed = []
         def send(target, text, *, routing_fd):
             peer = self.open()

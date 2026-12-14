@@ -4,6 +4,8 @@ import {homedir} from 'node:os';
 import {isAbsolute, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {runBridge} from './bridge.mjs';
+import {helpText} from './help.mjs';
+import {codexProgram} from './rpc.mjs';
 
 const daemonStartTimeoutMs = 30_000;
 
@@ -12,29 +14,16 @@ function startManagedDaemon(codexPath) {
     const startSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(daemonStartTimeoutMs)]) :
       AbortSignal.timeout(daemonStartTimeoutMs);
     execFile(codexPath, ['app-server', 'daemon', 'start'], {
-      signal: startSignal, maxBuffer: 1024 * 1024,
+      signal: startSignal, maxBuffer: 1024 * 1024, windowsHide: true,
     }, (error, _stdout, stderr) => {
       if (!error) return resolveStart();
-      const detail = typeof stderr === 'string' ? stderr.trim().split('\n').filter(Boolean).at(-1) : '';
+      const detail = typeof stderr === 'string' ? stderr.trim().split(/\r?\n/).filter(Boolean).at(-1) : '';
       rejectStart(new Error(detail || error.message, {cause: error}));
     });
   });
 }
 
-const help = `codex-bridge send THREAD TEXT [--wait | --no-wait]
-codex-bridge new [--cwd DIR] [--model MODEL] [--effort EFFORT] [--name TITLE] [TEXT] [--wait | --no-wait]
-codex-bridge rename THREAD --name TITLE
-
-Use - for TEXT to read stdin. THREAD is a UUID, codex:UUID, or codex://threads/UUID.
---name TITLE        Set the thread title with new or rename
---model MODEL       Model for new thread (default: Codex config.toml)
---effort EFFORT     Reasoning effort for new thread (e.g. medium, high, xhigh)
---timeout SECONDS   Total deadline including queue time (default 1800)
---socket PATH       Unix socket (default: $CODEX_HOME/app-server-control/app-server-control.sock)
---json              Print a machine-readable receipt; errors go to stderr
-
-Default socket connections automatically start the managed daemon if needed.
-Managed threads wait for their own turn by default. Desktop queue delivery returns at enqueue.`;
+const help = helpText();
 
 function output(result, json) {
   if (json) return JSON.stringify(result);
@@ -77,8 +66,10 @@ try {
       throw new Error('Use send THREAD TEXT, new [TEXT], or rename THREAD --name TITLE. See codex-bridge --help');
     }
     const config = readConfig();
-    const {socket, codex, desktop_queue: desktopQueue} =
+    const {socket, codex: configuredCodex, desktop_queue: desktopQueue} =
       config === undefined ? {codex: 'codex', desktop_queue: false} : config;
+    // As configured, except on Windows: the native codex.exe, absolute (see codexProgram).
+    const codex = codexProgram(configuredCodex);
     const usingDefaultSocket = values.socket === undefined && socket === undefined;
     const socketPath = values.socket ?? socket ?? join(process.env.CODEX_HOME || join(homedir(), '.codex'),
       'app-server-control', 'app-server-control.sock');
@@ -90,7 +81,7 @@ try {
       text: message === '-' ? readFileSync(0, 'utf8') : message,
       cwd: values.cwd === undefined ? undefined : resolve(values.cwd),
       model: values.model, effort: values.effort, name: values.name,
-      socketPath, desktopQueue, startDaemon, wait: values.wait,
+      socketPath, desktopQueue, startDaemon, wait: values.wait, codex,
       timeoutMs: values.timeout === undefined ? undefined : Number(values.timeout) * 1000,
     });
     console.log(output(receipt, json));

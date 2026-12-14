@@ -5,6 +5,7 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
+from . import portable
 from .models import Error
 
 
@@ -76,6 +77,20 @@ _PATH_BODY = r"[^\s,;)\]}\x22\x27\x60" + _CJK_PUNCT + r"]"
 _PATH_EXPR = r"(?a:(?<![\w/:])((?:/" + _PATH_BODY + r"+|(?:~/|\.\.?/)" + _PATH_BODY + r"*)))"
 _TRAILING_PUNCT = ".,:;!?"
 _TOKENS = re.compile(r"""https?://[^\s]+|"([^"]+)"|'([^']+)'|`([^`]+)`|""" + _PATH_EXPR)
+# On Windows also a drive path (C:\x, C:/x) and relative paths written with a backslash (.\x, ..\x, ~\x).
+_WINDOWS_START = re.compile(r"[A-Za-z]:[\\/]|~[\\/]|\.\.?[\\/]|/")
+_WINDOWS_PATH_EXPR = (r"(?a:(?<![\w/:\\])((?:[A-Za-z]:[\\/]" + _PATH_BODY + r"+|/" + _PATH_BODY
+                      + r"+|(?:~[\\/]|\.\.?[\\/])" + _PATH_BODY + r"*)))")
+_WINDOWS_TOKENS = re.compile(r"""https?://[^\s]+|"([^"]+)"|'([^']+)'|`([^`]+)`|""" + _WINDOWS_PATH_EXPR)
+
+
+def _grammar():
+    """(token pattern, path expression) of this platform's filesystem references."""
+    return (_WINDOWS_TOKENS, _WINDOWS_PATH_EXPR) if portable.WINDOWS else (_TOKENS, _PATH_EXPR)
+
+
+def _starts_path(value):
+    return bool(_WINDOWS_START.match(value)) if portable.WINDOWS else value.startswith(_PATH_START)
 
 
 def _strip_unquoted(value):
@@ -93,20 +108,21 @@ def _looks_like_command(value):
         pass
     if re.search(r"\s--?[A-Za-z0-9]", value):
         return True
-    return sum(1 for _ in re.finditer(_PATH_EXPR, value)) > 1
+    return sum(1 for _ in re.finditer(_grammar()[1], value)) > 1
 
 
 def text_signals(text, groups):
     paths = []
+    tokens = _grammar()[0]
 
     def extract(match):
         quoted = next((g for g in match.groups()[:3] if g is not None), None)
         if quoted is not None:
-            if quoted.startswith(_PATH_START) and not _looks_like_command(quoted):
+            if _starts_path(quoted) and not _looks_like_command(quoted):
                 paths.append(normalize(quoted))
                 return " "
             # Inspect filesystem references inside a quoted sentence, command, or code span.
-            return _TOKENS.sub(extract, quoted)
+            return tokens.sub(extract, quoted)
         unquoted = match.group(4)
         if unquoted is None:  # URL
             return " "
@@ -115,7 +131,7 @@ def text_signals(text, groups):
             paths.append(normalize(cleaned))
         return " "
 
-    rest = _TOKENS.sub(extract, text or "")
+    rest = tokens.sub(extract, text or "")
     names = {g["name"] for g in groups if re.search(
         r"(?<![\w-])" + re.escape(g["name"]) + r"(?![\w-])", rest, re.I | re.ASCII)}
     return paths, names

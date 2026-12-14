@@ -194,10 +194,10 @@ class MailboxTests(unittest.TestCase):
         self.assertIsNotNone(self.row(sent["dispatch_id"])["read_at"])
         self.assertEqual(self.worker.check()["messages"], [])
         self.assertEqual(len(self.open(CLAUDE).check()["messages"]), 1)
-        self.error("missing_self", Service(self.config).check)
         # A terminal sender has no identity to answer.
         anonymous = Service(self.config)
         self.addCleanup(anonymous.close)
+        self.error("missing_self", anonymous.check)
         anonymous.adapters["codex"] = self.bridge
         anonymous.send("codex:worker", "anonymous", form="wake")
         message, = self.worker.check()["messages"]
@@ -683,7 +683,10 @@ class MailboxTests(unittest.TestCase):
         self.assertIn("worktree prune", caught.exception.message)
         self.assertEqual((caught.exception.details["path"], self.bridge.spawn.call_count, self.reservations()),
                          (str(place), spawned, []))
-        # A spawn folder that is a link out of the worktree at the base is refused, and nothing is left.
+        # A spawn folder that is a link out of the worktree at the base is refused, and nothing is left. Git for
+        # Windows checks a committed link out as a plain file (core.symlinks is off), so there is no link there.
+        if os.name == "nt":
+            return
         outside = self.path / "outside"
         outside.mkdir()
         git(root, "checkout", "-q", "-b", "linky")
@@ -1362,13 +1365,13 @@ class MailboxTests(unittest.TestCase):
             self.lead.send("claude", "third")
         self.assertEqual(self.lead.wake_later(CLAUDE, timeout=0.05, interval=0.01)["status"], "timed_out")
         # One waker per target.
-        import fcntl
+        from session_dns import portable
         lock = os.open(self.lead._wake_lock_path(Native("claude", CLAUDE.split(":", 1)[1])), os.O_CREAT | os.O_RDWR)
         self.addCleanup(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "duplicate")
         self.assertEqual(self.lead._start_waker(Native("claude", CLAUDE.split(":", 1)[1]))["status"], "running")
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        portable.flock(lock, portable.LOCK_UN)
         host.statuses = ["unknown"]
         result = self.lead.wake_later(CLAUDE, interval=0.01)
         self.assertEqual((result["status"], result["error"]["code"]), ("unknown", "wake_unconfirmed"))
@@ -1379,8 +1382,9 @@ class MailboxTests(unittest.TestCase):
             self.lead.send("claude", "fourth", form="wake")
         self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "unroutable")
         self.lead.hosts = [host]
-        os.rename(self.config.db, self.path / "moved")
-        self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "registry_gone")
+        if os.name != "nt":  # Windows renames no file that is open, and this process holds the registry.
+            os.rename(self.config.db, self.path / "moved")
+            self.assertEqual(self.lead.wake_later(CLAUDE, interval=0.01)["status"], "registry_gone")
 
     def downgrade(self):
         """Do what an installer's rollback does to the registry: put back a version-2 file."""
@@ -1717,14 +1721,14 @@ class MailboxTests(unittest.TestCase):
                          ["kept", "marked", "marked"])
         self.assertFalse(Path(marker._mark_lock_path(Native("codex", "worker"))).exists())
         # A running marker is enough: a second one ends at once, and a sender does not start another.
-        import fcntl
+        from session_dns import portable
         lock = os.open(marker._mark_lock_path(Native("codex", "worker")), os.O_CREAT | os.O_RDWR)
         self.addCleanup(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        portable.flock(lock, portable.LOCK_EX)
         self.assertEqual(marker.mark_when_done("codex:worker", interval=0.01)["status"], "duplicate")
         self.assertEqual(self.lead.send("worker", "busy")["mark_read"]["status"], "running")
         # A turn that never ends in time, or ends in a closed window, is not marked.
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        portable.flock(lock, portable.LOCK_UN)
         self.bridge.probe.return_value = {"state": "live:running"}
         self.assertEqual(marker.mark_when_done("codex:worker", timeout=0.05, interval=0.01)["status"], "timeout")
 
@@ -2603,7 +2607,11 @@ class QueueMergeTests(unittest.TestCase):
         entry, = self.queue.entries
         self.assertEqual([entry["text"].count(f"[session-dns] {kind} from a/lead") for kind in ("reply", "done")],
                          [2, 1])
-        # A reply whose turn is watched starts a turn of its own.
+        # A reply whose turn is watched starts a turn of its own. (Its read marker is not what this test checks;
+        # one left running keeps its log open past the cleanup on Windows.)
+        detach = patch.object(Service, "_detach", return_value={"status": "started"})
+        detach.start()
+        self.addCleanup(detach.stop)
         watched = self.lead.reply(asked["dispatch_id"], "watch this", notify=True)
         self.assertNotIn("merged_into", watched)
         self.assertEqual(len(self.queue.entries), 2)

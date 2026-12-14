@@ -427,7 +427,7 @@ class DigestTests(unittest.TestCase):
             pack["room_id"] = room_id
         (folder / "digest.json").write_text(json.dumps(pack), encoding="utf-8")
         if text is not None:
-            (folder / "report.md").write_text(text, encoding="utf-8")
+            (folder / "report.md").write_bytes(text.encode("utf-8"))
         return folder
 
     def staffed(self, audits=()):
@@ -437,7 +437,7 @@ class DigestTests(unittest.TestCase):
             self.audit_round(reports, name, text)
         folder = self.path / "team" / ".team"
         folder.mkdir()
-        (folder / "BOARD.md").write_text("# Board\n- w1: parser\n", encoding="utf-8")
+        (folder / "BOARD.md").write_bytes(b"# Board\n- w1: parser\n")
         (self.path / "teams").mkdir()
         (self.path / "teams" / "team.json").write_text(json.dumps({
             "room": "team", "contract": str(folder / "CONTRACT.md"), "reports": str(reports), "lang": "en",
@@ -509,7 +509,7 @@ class DigestTests(unittest.TestCase):
         self.audit_round(reports, "20261214T090000Z", "## Verdict\ntheirs\n", room="other")
         (reports / "archive").mkdir()
         (reports / "20261214T100000Z").mkdir()
-        (reports / "20261214T100000Z" / "report.md").write_text("## Verdict\nno pack\n", encoding="utf-8")
+        (reports / "20261214T100000Z" / "report.md").write_bytes(b"## Verdict\nno pack\n")
         self.audit_round(reports, "20261214T110000Z", "## Verdict\nold room\n", room_id=-1)
         self.audit_round(reports, "20261213T100000Z", "## Verdict\nours, newer\n", room_id=None)
         team = self.build("@team", {"ended_text": ""}, git=False, live=False)["team"]
@@ -538,7 +538,7 @@ class DigestTests(unittest.TestCase):
         linked = self.path / "linked-round"
         linked.mkdir()
         (linked / "digest.json").write_text(json.dumps({"target": "@team"}), encoding="utf-8")
-        (linked / "report.md").write_text("## Verdict\nlinked\n", encoding="utf-8")
+        (linked / "report.md").write_bytes(b"## Verdict\nlinked\n")
         (reports / "20261214T000000Z").symlink_to(linked, target_is_directory=True)
         round_report = reports / "20261212T100000Z" / "report.md"
         round_report.unlink()
@@ -607,7 +607,8 @@ class DigestTests(unittest.TestCase):
         (folder / "BOARD.md").write_bytes(b"AB\r\nCD\r\nlone\rend\n")
         self.assertEqual(self.reader().digest("@team", file="board")["text"], "AB\r\nCD\r\nlone\rend\n")
         os.environ.update({"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test", "SESSION_DNS_HOSTS": "",
-                           "SESSION_DNS_SESSION_VIEW": str(self.path / "absent"), "HOME": str(self.path)})
+                           "SESSION_DNS_SESSION_VIEW": str(self.path / "absent"), "HOME": str(self.path),
+                           "USERPROFILE": str(self.path)})
         for extra in ((), ("--json",)):
             stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="")
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
@@ -968,6 +969,7 @@ class DigestTests(unittest.TestCase):
         screen = self.path / "pack" / "digest.md"
         os.environ.update({"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test", "SESSION_DNS_HOSTS": "",
                            "SESSION_DNS_SESSION_VIEW": str(self.path / "absent"), "HOME": str(self.path),
+                           "USERPROFILE": str(self.path),
                            "CODEX_HOME": str(self.path / "codex-home")})
 
         def run(*args):

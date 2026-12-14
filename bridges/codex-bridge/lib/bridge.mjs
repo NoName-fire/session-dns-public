@@ -130,10 +130,13 @@ async function connectWithAutoStart(connectRpc, socketPath, connectOptions, star
   }
 }
 
-/** Run one local bridge operation. The caller owns socket selection and any retry decision. */
+/**
+ * Run one local bridge operation. The caller owns socket selection and any retry decision. `transport` and
+ * `codex` go to connect: on Windows the socket is reached through `<codex> app-server proxy`.
+ */
 export async function runBridge({
   action, threadId, text, cwd, model, effort, name, socketPath, desktopQueue, startDaemon, wait = true,
-  timeoutMs = defaultTimeoutMs,
+  timeoutMs = defaultTimeoutMs, transport, codex,
 }, connectRpc = connect) {
   if (!['send', 'new', 'rename'].includes(action)) throw new Error('Expected send, new, or rename');
   if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) throw new Error('Expected an absolute socket path');
@@ -176,6 +179,7 @@ export async function runBridge({
   try {
     rpc = await connectWithAutoStart(connectRpc, socketPath, {
       signal, onNotification, onDisconnect: error => controller.abort(error),
+      ...(transport === undefined ? {} : {transport}), ...(codex === undefined ? {} : {codex}),
     }, startDaemon, signal);
     if (action === 'rename') {
       // Persisted threads can be named directly, including while unloaded.

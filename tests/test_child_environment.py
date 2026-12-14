@@ -61,7 +61,7 @@ class ChildEnvironmentTests(unittest.TestCase):
             path.chmod(0o700)
         (self.root / "project").mkdir()
         environment = patch.dict(os.environ, {**CALLER, "FAKE_ENV_LOG": str(self.log),
-                                              "HOME": str(self.root / "home")})
+                                              "HOME": str(self.root / "home"), "USERPROFILE": str(self.root / "home")})
         environment.start()
         self.addCleanup(environment.stop)
         for name in ("SSH_CLIENT", "SSH_CONNECTION", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):

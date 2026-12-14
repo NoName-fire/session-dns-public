@@ -1,4 +1,3 @@
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from session_dns import portable  # noqa: E402
 
 from session_dns.adapters import adapters_for, agy
 from session_dns.config import Config
@@ -70,7 +71,8 @@ class AgyCase(unittest.TestCase):
         self.executable.parent.mkdir()
         self.executable.write_text(f"#!{sys.executable}\n{FAKE_AGY}", encoding="utf-8")
         self.executable.chmod(0o700)
-        env = patch.dict(os.environ, {"HOME": str(self.root / "home"), "FAKE_AGY_ROOT": str(self.fake)})
+        env = patch.dict(os.environ, {"HOME": str(self.root / "home"), "USERPROFILE": str(self.root / "home"),
+                                      "FAKE_AGY_ROOT": str(self.fake)})
         env.start()
         self.addCleanup(env.stop)
         for name in ("FAKE_AGY_FAIL", "FAKE_AGY_SLEEP", "FAKE_AGY_AUTH", "SESSION_DNS_AGY", "ANTIGRAVITY_LS_ADDRESS",
@@ -125,8 +127,9 @@ class AgyAdapterTests(AgyCase):
         self.assertIn("READY", call["prompt"][0])
         record = self.state / f"{native}.json"
         self.assertEqual(json.loads(record.read_text()), {"cwd": str(self.cwd), "model": "fake-model", "effort": "high"})
-        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
         self.assertEqual(self.adapter.probe(native)["state"], "live:idle")
         self.assertEqual(self.spawn()["status"], "created")
         self.assertNotIn("--model", self.calls()[-1]["argv"])
@@ -150,7 +153,8 @@ class AgyAdapterTests(AgyCase):
         self.assertEqual(call["cwd"], str(self.cwd))
         log = self.state / f"{native}.log"
         self.assertIn("reply to " + text.splitlines()[0], log.read_text())
-        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        if os.name != "nt":  # Windows keeps no POSIX modes.
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
 
     def test_sends_to_one_conversation_run_in_order(self):
         native = self.spawn(model="fake-model")["threadId"]
@@ -197,11 +201,11 @@ class AgyAdapterTests(AgyCase):
         presence.parent.mkdir(parents=True)
         holder = os.open(presence, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(holder, fcntl.LOCK_EX)
+            portable.flock(holder, portable.LOCK_EX)
             self.error("target_busy", self.adapter.send, native, "hello")
             # A session-dns turn of our own still running makes later sends queue.
             ours = os.open(self.state / f"{native}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(ours, fcntl.LOCK_EX)
+            portable.flock(ours, portable.LOCK_EX)
             self.assertEqual(self.adapter.send(native, "queued behind ours")["status"], "queued")
             self.assertEqual(self.adapter.probe(native)["state"], "live:running")
             os.close(ours)
@@ -296,7 +300,7 @@ class AgyAdapterTests(AgyCase):
             server.assert_called_once_with(native)
             ours = os.open(self.state / f"{native}.lock", os.O_RDWR | os.O_CREAT, 0o600)
             self.addCleanup(os.close, ours)
-            fcntl.flock(ours, fcntl.LOCK_EX)
+            portable.flock(ours, portable.LOCK_EX)
             self.assertEqual(inside.probe(native)["source"], agy.CLI_SOURCE)
             server.assert_called_once()
 
@@ -304,7 +308,12 @@ class AgyAdapterTests(AgyCase):
         with patch.dict(os.environ, {"SESSION_DNS_AGY": "/chosen/agy", "PATH": str(self.executable.parent)}):
             self.assertEqual(Config.from_env().agy, "/chosen/agy")
             del os.environ["SESSION_DNS_AGY"]
-            self.assertEqual(Config.from_env().agy, str(self.executable))
+            if os.name == "nt":  # Windows finds a name on PATH only with a PATHEXT extension.
+                stand_in = self.executable.with_name("agy.exe")
+                stand_in.touch()
+                self.assertEqual(os.path.normcase(Config.from_env().agy), os.path.normcase(str(stand_in)))
+            else:
+                self.assertEqual(Config.from_env().agy, str(self.executable))
             os.environ["PATH"] = str(self.root / "empty")
             self.assertIsNone(Config.from_env().agy)
 
@@ -325,7 +334,7 @@ class AgyAdapterTests(AgyCase):
     def hold(self, native):
         """Hold the conversation's turn lock, as a running turn does; release by closing the descriptor."""
         descriptor = os.open(self.state / f"{native}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        portable.flock(descriptor, portable.LOCK_EX)
         return descriptor
 
     def finish(self, native, marker):
@@ -416,7 +425,7 @@ class AgyAdapterTests(AgyCase):
         presence.parent.mkdir(parents=True)
         holder = os.open(presence, os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, holder)
-        fcntl.flock(holder, fcntl.LOCK_EX)
+        portable.flock(holder, portable.LOCK_EX)
         self.error("target_busy", self.adapter.send_notice, native, text="x")
         self.assertFalse(marker.exists())
         self.assertEqual(len(self.calls()), 1)
@@ -425,7 +434,7 @@ class AgyAdapterTests(AgyCase):
         command = json.loads(self.adapter._callback("c"))
         self.assertEqual(command["env"], {"SESSION_DNS_DB": str(self.registry), "SESSION_DNS_HOST": "test"})
         self.assertEqual(command["argv"][-1], "agy:c")
-        self.assertEqual(command["argv"][1:3], ["-I", "-B"])
+        self.assertEqual(command["argv"][:len(portable.python()) + 2], [*portable.python(), "-I", "-B"])
 
 
 class AgyCliTests(AgyCase):

@@ -144,6 +144,8 @@ def _nodes(roots):
     return found
 
 
+@unittest.skipIf(os.name == "nt", "herdr does not run on Windows, and spawn --front is refused there "
+                 "(test_windows checks the refusal)")
 class HerdrFrontTests(HostCase):
     def setUp(self):
         super().setUp()
@@ -341,7 +343,8 @@ class HerdrFrontTests(HostCase):
     def claim(self, claim):
         """Run the commands a failed spawn printed to claim its session, as a shell would."""
         os.environ.update({"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test", "SESSION_DNS_HOSTS": "",
-                           "HOME": str(self.path), "CODEX_HOME": str(self.path / "codex-home")})
+                           "HOME": str(self.path), "USERPROFILE": str(self.path),
+                           "CODEX_HOME": str(self.path / "codex-home")})
         for command in claim:
             argv = shlex.split(command)
             self.assertEqual(argv[0], "session-dns")

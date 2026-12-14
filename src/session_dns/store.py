@@ -1,6 +1,5 @@
 """SQLite persistence for the local session registry."""
 
-import fcntl
 import json
 import os
 import sqlite3
@@ -8,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import portable
 from .models import Error
 
 
@@ -187,14 +187,47 @@ ACTIVE_MEMBER = """
 """
 
 
+def _open_reader_lock(path):
+    """Windows: the registry's lock file opened for a reader, or None when there is no registry to read.
+
+    A reader makes no file where there is no registry, as on POSIX: a registry made from then on is not read
+    without its lock. A writer makes the lock file before the registry, so a registry with no lock file is one a
+    writer is making this instant, or one made before lock files (or copied in): the reader opens the lock file
+    as a writer would and waits for its lock. A lock file it cannot open is never read past."""
+    lock = str(path) + ".open-lock"
+    try:
+        return os.open(lock, os.O_RDONLY)
+    except FileNotFoundError:
+        if not os.path.exists(path):
+            return None
+        try:
+            return os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            problem = exc
+    except OSError as exc:
+        problem = exc
+    raise Error("registry_recovery_required",
+                f"Cannot open the lock file of the registry {Path(path).name} ({problem.strerror or problem}). Open "
+                "the registry with a write-capable command before using read-only discovery.")
+
+
 @contextmanager
 def _open_close_lock(path, mode):
     # Coordinate database opens and closes, when SQLite can create or unlink
     # WAL sidecars. Lock the directory so read-only calls need no lock file.
-    fd = os.open(path.parent, os.O_RDONLY)
+    # Windows cannot lock a directory: a lock file beside the registry stands for it (see _open_reader_lock).
+    # Yields whether the lock is held: only a Windows reader with no registry to read goes without.
+    if portable.WINDOWS:
+        fd = (_open_reader_lock(path) if mode == portable.LOCK_SH
+              else os.open(str(path) + ".open-lock", os.O_CREAT | os.O_RDWR, 0o600))
+        if fd is None:
+            yield False
+            return
+    else:
+        fd = os.open(path.parent, os.O_RDONLY)
     try:
-        fcntl.flock(fd, mode)
-        yield
+        portable.flock(fd, mode)
+        yield True
     finally:
         os.close(fd)
 
@@ -256,7 +289,7 @@ class Store:
         else:
             if upgrade:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with _open_close_lock(self.path, fcntl.LOCK_EX):
+            with _open_close_lock(self.path, portable.LOCK_EX):
                 # SQLite derives sidecar permissions from the main database file.
                 if upgrade:
                     try:
@@ -299,8 +332,8 @@ class Store:
 
     def _open_readonly(self):
         if self.path.parent.is_dir():
-            with _open_close_lock(self.path, fcntl.LOCK_SH):
-                if self.path.exists():
+            with _open_close_lock(self.path, portable.LOCK_SH) as locked:
+                if locked and self.path.exists():
                     return self._read_existing()
         db = _connect(":memory:")
         for statement in SCHEMA:
@@ -453,17 +486,17 @@ class Store:
         lock_path = str(self.path) + ".routing-lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            mode = fcntl.LOCK_EX if membership else fcntl.LOCK_SH
+            mode = portable.LOCK_EX if membership else portable.LOCK_SH
             if not wait:
                 try:
-                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    portable.flock(fd, mode | portable.LOCK_NB)
                 except BlockingIOError as exc:
                     raise Error("routing_busy", "A delivery or membership update is in progress. Retry the edit.") from exc
             elif timeout is not None:
                 deadline = time.monotonic() + timeout
                 while True:
                     try:
-                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                        portable.flock(fd, mode | portable.LOCK_NB)
                         break
                     except BlockingIOError as exc:
                         if time.monotonic() >= deadline:
@@ -471,7 +504,7 @@ class Store:
                                         "deliveries to finish. Retry the edit.") from exc
                         time.sleep(0.02)
             else:
-                fcntl.flock(fd, mode)
+                portable.flock(fd, mode)
             yield fd
         finally:
             os.close(fd)
@@ -480,7 +513,7 @@ class Store:
         if self.readonly:
             self.db.close()
         else:
-            with _open_close_lock(self.path, fcntl.LOCK_EX):
+            with _open_close_lock(self.path, portable.LOCK_EX):
                 self.db.close()
 
     def group(self, name, archived=False):

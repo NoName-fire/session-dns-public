@@ -325,6 +325,7 @@ class FrontEndSupervisorTests(HostCase):
     def supervisor(self, states, on_poll=None):
         """A supervisor whose clock moves only when it sleeps; each poll after a sleep sees the next state."""
         supervisor = Service(self.config, self_ref="agy:lead", readonly=True)
+        self.addCleanup(supervisor.close)
         supervisor.adapters["agy"] = self.sender
         states = list(states)
         clock = [0.0]
@@ -617,6 +618,8 @@ class Located(hosts.Host):
         return {"status": "queued"}
 
 
+@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "the Claude Code inbox host is off where Python has no AF_UNIX "
+                     "sockets (Windows), and its stand-in inbox is one")
 class ClaudeInboxTests(HostCase):
     def setUp(self):
         super().setUp()
@@ -713,6 +716,8 @@ class ClaudeInboxTests(HostCase):
 
 
 class DefaultHostTests(HostCase):
+    @unittest.skipIf(os.name == "nt", "the fake herdr and orca are found on PATH without an extension; Windows "
+                     "finds only names with a PATHEXT one, and neither front end runs there")
     def test_default_hosts_are_the_front_ends_that_are_installed(self):
         self.assertEqual([h.name for h in hosts.enabled(self.config)], ["herdr", "orca"])
         self.assertEqual([h.name for h in hosts.enabled(Config("db", "h", "v", "b", "s", orca="/bin/orca"))],

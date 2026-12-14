@@ -234,7 +234,7 @@ class AuditTests(unittest.TestCase):
         # The round's report is a link to a file inside the room's scope but outside the reports folder.
         kept = self.project / "notes" / "first-audit.md"
         kept.parent.mkdir()
-        kept.write_text("## Verdict: on track\n", encoding="utf-8")
+        kept.write_bytes(b"## Verdict: on track\n")
         report = Path(first["folder"]) / "report.md"
         report.symlink_to(kept)
         planned = self.run_audit(dry_run=True, now=datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc))

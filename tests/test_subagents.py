@@ -328,7 +328,7 @@ def conversation(number):
 class AgySubagentTests(Scratch):
     def setUp(self):
         super().setUp()
-        os.environ["HOME"] = str(self.path)
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.path)
         self.store = self.path / subagents.AGY_SUMMARIES
         self.store.parent.mkdir(parents=True)
         self.db = sqlite3.connect(self.store)

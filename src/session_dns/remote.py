@@ -8,6 +8,7 @@ import json
 import shlex
 import subprocess
 
+from . import portable
 from .models import Error
 
 CONNECT_TIMEOUT = 15
@@ -55,8 +56,8 @@ def run(config, machine, args, stdin=None, timeout=None):
     argv = [executable, "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT}", machine["ssh"], "--",
             command_line(machine, args)]
     try:
-        done = subprocess.run(argv, input=stdin if stdin is not None else "", capture_output=True,
-                              encoding="utf-8", timeout=timeout or TIMEOUT, check=False)
+        done = portable.run_text(portable.argv(argv), stdin if stdin is not None else "",
+                                 timeout=timeout or TIMEOUT)
     except subprocess.TimeoutExpired:
         return Reply(None, "", "")
     except OSError as exc:

@@ -2,6 +2,7 @@ import json
 import subprocess
 from typing import Optional
 
+from .. import portable
 from ..identity import native
 from ..models import Error
 from .base import HarnessAdapter, child_environment
@@ -57,7 +58,7 @@ class DshAdapter(HarnessAdapter):
             argv.extend(("--socket", self.socket_path))
         try:
             result = subprocess.run(
-                argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                portable.argv(argv), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                 timeout=_PROBE_TIMEOUT + 2, check=False, env=child_environment(),
             )
         except subprocess.TimeoutExpired:
@@ -91,8 +92,8 @@ class DshAdapter(HarnessAdapter):
         if self.socket_path:
             argv.extend(("--socket", self.socket_path))
         try:
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                                    timeout=timeout + 2, check=False, env=child_environment())
+            result = subprocess.run(portable.argv(argv), stdin=subprocess.DEVNULL, capture_output=True,
+                                    encoding="utf-8", timeout=timeout + 2, check=False, env=child_environment())
         except (subprocess.TimeoutExpired, OSError, ValueError, UnicodeDecodeError):
             return None
         receipt = _receipt_from(result.stdout) if not result.returncode else None
@@ -200,13 +201,9 @@ class DshAdapter(HarnessAdapter):
         argv = [self.executable, *args, "--json", "--no-wait", "--timeout", str(_BRIDGE_TIMEOUT)]
         if self.socket_path:
             argv.extend(("--socket", self.socket_path))
-        stdin_options = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
         try:
-            result = subprocess.run(
-                argv, **stdin_options, capture_output=True, encoding="utf-8",
-                pass_fds=() if routing_fd is None else (routing_fd,),
-                timeout=_BRIDGE_TIMEOUT + 5, check=False, env=child_environment(),
-            )
+            result = portable.run_text(portable.argv(argv), text, hold=routing_fd, timeout=_BRIDGE_TIMEOUT + 5,
+                                       env=child_environment())
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", f"dsh-bridge {args[0]} timed out.", unconfirmed=True) from exc
         except UnicodeDecodeError as exc:

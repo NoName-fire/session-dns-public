@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_adapters import (THREAD_ID, FakeReadState, frame, read_frame, read_request, response, turn, unix_server,
+from test_adapters import (UNIX_SERVER, THREAD_ID, FakeReadState, frame, read_frame, read_request, response, turn, unix_server,
                            websocket_upgrade)
 from test_claude import write_dialogue, write_fixture
 from test_opening import repository  # noqa: E402
@@ -170,7 +170,10 @@ class CliTests(unittest.TestCase):
         if not parent.is_dir() and (WORKSPACE / ".tmp").is_dir():
             parent = WORKSPACE / ".tmp"
         parent.mkdir(exist_ok=True)
-        scratch = tempfile.TemporaryDirectory(prefix="cli-", dir=parent)
+        # The detached workers a command starts may still have their logs open when a test ends; Windows
+        # removes no open file, so there what they hold is left for them.
+        scratch = tempfile.TemporaryDirectory(prefix="cli-", dir=parent,
+                                              **({"ignore_cleanup_errors": True} if os.name == "nt" else {}))
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
         self.registry = self.root / "state" / "registry.sqlite3"
@@ -187,7 +190,7 @@ class CliTests(unittest.TestCase):
                      "CLAUDE_CODE_MESSAGING_SOCKET", "SESSION_DNS_SSH"):
             self.env.pop(name, None)
         self.env.update({
-            "HOME": str(self.root),
+            "HOME": str(self.root), "USERPROFILE": str(self.root),
             # The scratch directory can be inside an unrelated Git checkout.
             "GIT_CEILING_DIRECTORIES": str(self.root),
             "CODEX_HOME": str(self.root / "codex-home"),
@@ -360,6 +363,7 @@ class CliTests(unittest.TestCase):
                 client.sendall(frame(1, response(request, rpc.request(request["method"], request["params"]))))
         return unix_server(handle)
 
+    @UNIX_SERVER
     def test_mark_read_reports_each_target_and_fails_only_on_lookup(self):
         self.create_room_and_join()
         self.result("join", "room/worker", f"codex:{THREAD_ID}")
@@ -390,6 +394,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.result("mark-read", "nobody", expected=1)["error"]["code"], "alias_not_in_room")
         self.assertIn("usage: session-dns mark-read", self.cli("mark-read", expected=2).stderr)
 
+    @UNIX_SERVER
     def test_a_detached_read_marker_marks_the_turn_a_send_started(self):
         self.create_room_and_join()
         self.result("join", "room/worker", f"codex:{THREAD_ID}")
@@ -1058,6 +1063,8 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
         self.assertEqual(explicit[explicit.index("--socket") + 1], str(self.root / "absent.sock"))
         self.assertNotIn("--socket", managed)
 
+    @unittest.skipIf(os.name == "nt", "Windows hands no lock to a child process (no pass_fds): there the bridge "
+                     "ends with its caller (test_a_killed_sender_takes_its_bridge_with_it)")
     def test_bridge_pins_route_after_caller_process_dies(self):
         # Membership changes would wait for the delivery the helper still holds; here they fail at once.
         self.env["SESSION_DNS_ROUTING_WAIT"] = "0"
@@ -1111,10 +1118,60 @@ while time.monotonic() < deadline and not (root / "finish").exists():
             time.sleep(0.05)
         self.assertEqual(result.returncode, 0)
 
+    @unittest.skipUnless(os.name == "nt", "the Windows side of test_bridge_pins_route_after_caller_process_dies")
+    def test_a_killed_sender_takes_its_bridge_with_it(self):
+        self.env["SESSION_DNS_ROUTING_WAIT"] = "0"
+        self.create_room_and_join()
+        self.result("join", "room/helper", OTHER)
+        self.result("group", "create", "next", "--scope", self.other_scope)
+        self.env["SESSION_DNS_CODEX_BRIDGE"] = self.executable("orphan-bridge", """
+import os, time
+from pathlib import Path
+root = Path(os.environ["SESSION_DNS_TEST_ROOT"])
+(root / "ready").touch()
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline and not (root / "finish").exists():
+    time.sleep(0.01)
+(root / "finished").touch()
+""")
+        process = subprocess.Popen(
+            [sys.executable, str(WORKSPACE / "bin/session-dns"), "send", "helper", "fixture",
+             "--idempotency-key", "interrupted"], cwd=self.scope, env=self.env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + PATIENCE
+            while not (self.root / "ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / "ready").exists(), "the bridge never started")
+            process.kill()
+            process.wait(timeout=PATIENCE)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=PATIENCE)
+        # The bridge ended with its sender, in the sender's job: told to finish now, it never does.
+        (self.root / "finish").touch()
+        time.sleep(1)
+        self.assertFalse((self.root / "finished").exists(), "the bridge outlived its sender")
+        # The ledger keeps what the sender committed before the call: pending, unconfirmed.
+        replay = self.result("send", "helper", "fixture", "--idempotency-key", "interrupted", expected=1)
+        self.assertEqual(replay["error"]["details"]["dispatch"]["delivery_status"], "pending")
+        # And the route is free once Windows has let go of the sender's lock.
+        deadline = time.monotonic() + PATIENCE
+        while True:
+            result = subprocess.run([sys.executable, str(WORKSPACE / "bin/session-dns"), "join",
+                                     "next/helper", OTHER, "--move", "--json"], cwd=self.scope, env=self.env,
+                                    capture_output=True, timeout=PATIENCE)
+            if result.returncode == 0 or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_fake_spawn_task_and_guarded_delivery(self):
         self.create_room_and_join()
         task = self.root / "task file.txt"
-        task.write_text("Initial fixture task\nSecond line\n", encoding="utf-8")
+        task.write_bytes(b"Initial fixture task\nSecond line\n")
         # No supervisor: its settled mail would be one more bridge call in the counts below.
         spawned = self.result("spawn", "room/worker", "--role", "实现与审阅", "--task-file", task, "--no-notify")
         self.assertEqual(spawned["member"]["native_id"], SPAWNED)
@@ -1259,6 +1316,7 @@ else:
         self.assertEqual(self.result("send", uri, "text", "--task", "duplicate", expected=2)["error"]["code"],
                          "usage_error")
 
+    @unittest.skipIf(os.name == "nt", "herdr does not run on Windows")
     def test_deferred_waker_reaches_a_busy_herdr_agent_after_the_cli_exits(self):
         session = "50000000-0000-4000-8000-000000000006"
         state = self.root / "herdr-state.json"

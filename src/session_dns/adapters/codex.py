@@ -10,6 +10,7 @@ import tempfile
 import time
 from typing import Optional
 
+from .. import portable
 from ..models import Error
 from ._codex_rpc import AppServerRpc, ProtocolError, RpcError
 from .base import HarnessAdapter, child_environment
@@ -21,7 +22,7 @@ _SOURCE = "codex.app-server"
 # Relative to CODEX_HOME. The managed daemon runs its own Codex package, which
 # stays at the version it was pinned to while the CLI is upgraded.
 _SOCKET = "app-server-control/app-server-control.sock"
-_MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex"
+_MANAGED_CODEX = "packages/app-server-daemon/current/bin/codex" + (".exe" if portable.WINDOWS else "")
 _UPDATE_TIMEOUT = 300
 _DAEMON_VERSION_TIMEOUT = 10
 _MODEL_HINT = ("If the model should be available, the App Server that ran the turn may be older than the Codex "
@@ -279,7 +280,7 @@ def _mark_read(rpc, thread_id, ours):
 
 def _version(binary):
     try:
-        done = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+        done = subprocess.run(portable.argv([str(binary), "--version"]), stdin=subprocess.DEVNULL, capture_output=True,
                               encoding="utf-8", timeout=10, check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -292,22 +293,30 @@ def _release(version):
 
 
 def _listening(path):
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        probe.settimeout(2)
-        probe.connect(str(path))
+        portable.connect_unix(str(path), timeout=2).close()
         return True
     except (OSError, ValueError):
         return False
-    finally:
-        probe.close()
+
+
+def _is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        # An elevated process on Windows 11 does not follow a junction a standard user made (WinError 448,
+        # ERROR_UNTRUSTED_MOUNT_POINT), and Codex makes `current` as the user. Its version is then unknown,
+        # as when the package is missing.
+        if portable.WINDOWS:
+            return False
+        raise
 
 
 def _versions(codex_home, env):
     cli = shutil.which("codex", path=env.get("PATH"))
     managed = Path(codex_home) / _MANAGED_CODEX
     cli_version = _version(cli) if cli else None
-    server_version = _version(managed) if managed.is_file() else None
+    server_version = _version(managed) if _is_file(managed) else None
     stale = bool(cli_version and server_version and _release(server_version) < _release(cli_version))
     return cli, cli_version, server_version, stale
 
@@ -334,7 +343,7 @@ def _running(cli, codex_home, env):
     if not cli:
         return None
     try:
-        done = subprocess.run([cli, "app-server", "daemon", "version"], stdin=subprocess.DEVNULL,
+        done = subprocess.run(portable.argv([cli, "app-server", "daemon", "version"]), stdin=subprocess.DEVNULL,
                               capture_output=True, encoding="utf-8", timeout=_DAEMON_VERSION_TIMEOUT, check=False,
                               env={**child_environment(env), "CODEX_HOME": str(codex_home)})
         info = json.loads(done.stdout) if done.returncode == 0 else None
@@ -431,7 +440,7 @@ def _update_daemon(cli, codex_home, socket_path, before):
     if _busy(socket_path):
         return "a Codex turn may be running on the app-server"
     try:
-        done = subprocess.run([cli, "app-server", "daemon", "update", "--from-cli", "--yes"],
+        done = subprocess.run(portable.argv([cli, "app-server", "daemon", "update", "--from-cli", "--yes"]),
                               stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                               timeout=_UPDATE_TIMEOUT, check=False, env=child_environment())
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -652,6 +661,10 @@ class CodexAdapter(HarnessAdapter):
         process has loaded ("open in another app") until the daemon unloads it, about a minute after its last
         client leaves. So a private App Server of the Codex CLI creates the thread and stops right after.
         """
+        if portable.WINDOWS:
+            # Its socket would need a folder only this user can open, which mkdtemp does not make on Windows.
+            raise Error("unsupported_spawn", "spawn --front is not available on Windows: spawn the Codex thread "
+                        "without --front and resume it in the Codex app.")
         cli = shutil.which("codex")
         if not cli:
             raise Error("bridge_unavailable", "The codex CLI is not on PATH.")
@@ -722,13 +735,9 @@ class CodexAdapter(HarnessAdapter):
             argv.extend(("--socket", socket))
         elif self.socket_path and not self.codex_home:
             argv.extend(("--socket", self.socket_path))
-        stdin_options = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
         try:
-            result = subprocess.run(
-                argv, **stdin_options, capture_output=True, encoding="utf-8",
-                pass_fds=() if routing_fd is None else (routing_fd,),
-                timeout=_BRIDGE_TIMEOUT + 5, check=False, env=child_environment(),
-            )
+            result = portable.run_text(portable.argv(argv), text, hold=routing_fd, timeout=_BRIDGE_TIMEOUT + 5,
+                                       env=child_environment())
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", f"codex-bridge {args[0]} timed out.", unconfirmed=True) from exc
         except UnicodeDecodeError as exc:

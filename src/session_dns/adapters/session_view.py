@@ -3,6 +3,7 @@ import re
 import subprocess
 from typing import Optional
 
+from .. import portable
 from ..identity import APP, HARNESSES, native
 from ..models import Error
 from . import claude
@@ -186,7 +187,7 @@ class SessionView:
             argv.extend(("--scope", scope))
         try:
             result = subprocess.run(
-                argv, stdin=subprocess.DEVNULL, capture_output=True,
+                portable.argv(argv), stdin=subprocess.DEVNULL, capture_output=True,
                 encoding="utf-8", timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired as exc:
