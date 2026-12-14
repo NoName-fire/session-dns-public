@@ -6,10 +6,13 @@ import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {BridgeError, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
-import {parseSessionId, turnOfRequest, validateRequestId} from '../../bridges/dsh-bridge/lib/protocol.mjs';
+import {BridgeError, chooseSocket, runBridge} from '../../bridges/dsh-bridge/lib/bridge.mjs';
 import {
-  apply, bindSocket, createBridgeServer, registerSessionDnsTools, sessionDnsCommand, sessionDnsTool,
+  parseSessionId, secondarySocketPath, siblingSocketPaths, turnOfRequest, validateRequestId,
+} from '../../bridges/dsh-bridge/lib/protocol.mjs';
+import {
+  apply, bindBridgeSocket, bindSocket, createBridgeServer, registerSessionDnsTools, sessionDnsCommand,
+  sessionDnsTool,
 } from '../../bridges/dsh-bridge/plugin/index.mjs';
 
 const SID_A = 'session-10000000-0000-4000-8000-00000000000a';
@@ -916,6 +919,72 @@ test('apply registers the tools only where DSH has a tool registry', async () =>
     for (const close of closers.splice(0)) await close();
   } finally {
     if (saved === undefined) delete process.env.DSH_BRIDGE_SOCKET; else process.env.DSH_BRIDGE_SOCKET = saved;
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+function profiled(host, profile) {
+  return {...host.ctx, get: name => (name === 'profileContext' ? {name: profile} : undefined)};
+}
+
+test('a second DSH host binds a socket of its own, and requests prefer the session\'s host, then the desktop app', async () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'dshb-two-'));
+  const main = join(dir, 'dsh-bridge.sock');
+  const web = createFakeHost();
+  const desktop = createFakeHost();
+  web.addAgent(SID_A);
+  const servers = [createBridgeServer(profiled(web, 'web')), createBridgeServer(profiled(desktop, 'desktop'))];
+  try {
+    // One host: the default socket, and the client asks nobody which to use.
+    assert.equal(await bindBridgeSocket(servers[0], {path: main, named: false}, 'web'), main);
+    const asked = [];
+    const counting = (...call) => { asked.push(call); throw new Error('not expected'); };
+    assert.equal(await chooseSocket(main, {action: 'new'}, counting), main);
+    assert.equal(asked.length, 0);
+    assert.equal((await runBridge({action: 'health', socketPath: main})).profile, 'web');
+    // The desktop app starts second: it does not take the socket over, it listens beside it.
+    const second = await bindBridgeSocket(servers[1], {path: main, named: false}, 'desktop');
+    assert.equal(second, join(dir, 'dsh-bridge-desktop.sock'));
+    assert.deepEqual(siblingSocketPaths(main), [second]);
+    assert.equal(fs.statSync(second).mode & 0o777, 0o600);
+    // New sessions and sessions nobody has loaded go to the desktop app, whichever host started first.
+    assert.equal(await chooseSocket(main, {action: 'new'}), second);
+    assert.equal(await chooseSocket(main, {action: 'health'}), second);
+    assert.equal(await chooseSocket(main, {action: 'send', sessionId: SID_B}), second);
+    // A session goes to the host that has it loaded.
+    assert.equal(await chooseSocket(main, {action: 'send', sessionId: SID_A}), main);
+    desktop.addAgent(SID_B);
+    assert.equal(await chooseSocket(main, {action: 'status', sessionId: SID_B}), second);
+    // A socket left by a host that is gone is passed over.
+    fs.writeFileSync(join(dir, 'dsh-bridge-gone.sock'), '');
+    assert.equal(await chooseSocket(main, {action: 'send', sessionId: SID_A}), main);
+    // The command line follows the same choice when no socket is named.
+    const env = {...process.env, DSH_HOME: dir, DSH_BRIDGE_SOCKET: ''};
+    fs.mkdirSync(join(dir, 'dsh-bridge'));
+    const viaHome = join(dir, 'dsh-bridge', 'dsh-bridge.sock');
+    const third = createBridgeServer(profiled(createFakeHost(), 'desktop'));
+    servers.push(third);
+    await bindBridgeSocket(third, {path: viaHome, named: false}, 'desktop');
+    const health = await new Promise(resolve => {
+      const child = spawn(process.execPath, [ENTRY, 'health', '--json'], {env, stdio: ['ignore', 'pipe', 'pipe']});
+      let out = '';
+      child.stdout.on('data', chunk => { out += chunk; });
+      child.on('close', code => resolve({code, out}));
+    });
+    assert.equal(health.code, 0, health.out);
+    assert.equal(JSON.parse(health.out).profile, 'desktop');
+    // A socket that was named is not replaced by another.
+    const fourth = createBridgeServer(profiled(createFakeHost(), 'web'));
+    servers.push(fourth);
+    await assert.rejects(bindBridgeSocket(fourth, {path: main, named: true}, 'web'), /bridge_already_running/);
+    // No profile name: the process id tells the sockets apart.
+    assert.equal(secondarySocketPath(main, undefined), join(dir, `dsh-bridge-${process.pid}.sock`));
+    assert.equal(secondarySocketPath(main, '../x y'), join(dir, 'dsh-bridge-xy.sock'));
+  } finally {
+    for (const server of servers) {
+      server.abortAll();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    }
     fs.rmSync(dir, {recursive: true, force: true});
   }
 });

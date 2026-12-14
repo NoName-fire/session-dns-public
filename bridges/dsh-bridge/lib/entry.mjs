@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {parseArgs} from 'node:util';
-import {runBridge} from './bridge.mjs';
+import {chooseSocket, runBridge} from './bridge.mjs';
 import {defaultSocketPath} from './protocol.mjs';
 
 const help = `dsh-bridge send SESSION TEXT [--wait | --no-wait] [--request-id ID]
@@ -21,7 +21,8 @@ Use - for TEXT to read stdin. SESSION is session-UUID, dsh:session-UUID, dsh:UUI
 --title TITLE       Title for new session (default for empty new: 'DSH bridge')
 --request-id ID     Explicit idempotency key for queued prompt delivery
 --timeout SECONDS   Total deadline including queue time (default 1800)
---socket PATH       Unix socket (default: $DSH_BRIDGE_SOCKET or $DSH_HOME/dsh-bridge/dsh-bridge.sock)
+--socket PATH       Unix socket (default: $DSH_BRIDGE_SOCKET or $DSH_HOME/dsh-bridge/dsh-bridge.sock; with
+                    several DSH hosts running, the one that has the session, else the desktop app)
 --json              Print a machine-readable receipt; errors go to stderr
 
 turn is read-only: reports how the turn that took in REQUEST_ID ended (completed, aborted, error, ..., running, absent, or unknown when the session is not loaded).
@@ -93,7 +94,11 @@ try {
       throw new Error(`${action} takes REQUEST_ID as an argument, not --request-id`);
     }
     const envSocket = process.env.DSH_BRIDGE_SOCKET?.trim() || undefined;
-    const socketPath = values.socket ?? envSocket ?? readConfigSocket() ?? defaultSocketPath();
+    const sessionField = ['send', 'status', 'turn', 'queue', 'queue-update', 'queue-delete'].includes(action)
+      ? fields[0] : undefined;
+    // A socket that was named is used as it is. Otherwise several DSH hosts may be running: see chooseSocket.
+    const socketPath = values.socket ?? envSocket ?? readConfigSocket()
+      ?? await chooseSocket(defaultSocketPath(), {action, sessionId: sessionField});
     const message = action === 'send' ? fields[1] : (action === 'new' ? fields[0] : (action === 'queue-update' ? fields[2] : undefined));
     let resolvedCwd;
     if (values.cwd !== undefined) {
@@ -109,7 +114,7 @@ try {
     }
     const receipt = await runBridge({
       action,
-      sessionId: ['send', 'status', 'turn', 'queue', 'queue-update', 'queue-delete'].includes(action) ? fields[0] : undefined,
+      sessionId: sessionField,
       text: message === '-' ? readFileSync(0, 'utf8') : message,
       cwd: resolvedCwd,
       preset: values.preset,

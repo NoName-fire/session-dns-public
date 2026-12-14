@@ -1,5 +1,6 @@
+import {readdirSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {basename, dirname, isAbsolute, join} from 'node:path';
 
 const bareUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sessionUuid = /^session-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
@@ -32,6 +33,26 @@ export function defaultSocketPath(env = process.env) {
     ? env.DSH_HOME.trim()
     : join(homedir(), '.dsh');
   return join(dshHome, 'dsh-bridge', 'dsh-bridge.sock');
+}
+
+/** The socket a second DSH host binds beside the default one: `dsh-bridge-<profile>.sock`. */
+export function secondarySocketPath(defaultPath, name) {
+  const base = basename(defaultPath).replace(/\.sock$/, '');
+  const label = String(name ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || String(process.pid);
+  return join(dirname(defaultPath), `${base}-${label}.sock`);
+}
+
+/** The sockets second hosts have bound beside the default one, by name. */
+export function siblingSocketPaths(defaultPath) {
+  const base = basename(defaultPath).replace(/\.sock$/, '');
+  try {
+    return readdirSync(dirname(defaultPath))
+      .filter(name => name.startsWith(base + '-') && name.endsWith('.sock'))
+      .sort()
+      .map(name => join(dirname(defaultPath), name));
+  } catch {
+    return [];
+  }
 }
 
 export function validateSocketPath(socketPath, platform = process.platform) {

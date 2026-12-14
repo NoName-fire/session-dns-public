@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import net from 'node:net';
 import {isAbsolute} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
-import {parseSessionId, validateRequestId, validateSocketPath} from './protocol.mjs';
+import {parseSessionId, siblingSocketPaths, validateRequestId, validateSocketPath} from './protocol.mjs';
 
 export const defaultTimeoutMs = 30 * 60 * 1000;
 
@@ -97,6 +97,40 @@ function sendSocketRequest(socketPath, request, {timeoutMs, onFrame}) {
       finish(rejectPromise, err);
     });
   });
+}
+
+// The DSH host a request goes to when several run and none has the session loaded.
+export const PREFERRED_PROFILE = 'desktop';
+const HOST_PROBE_MS = 1500;
+
+/**
+ * Pick the socket for a request that named none. One host: its socket, without a probe. Several (a second
+ * host binds `dsh-bridge-<profile>.sock` beside the default): the host that has the session loaded; else the
+ * desktop app's; else the default socket's host; else the first that answers.
+ */
+export async function chooseSocket(defaultPath, {action, sessionId} = {}, transport = sendSocketRequest,
+  siblings = siblingSocketPaths) {
+  const others = siblings(defaultPath);
+  if (!others.length) return defaultPath;
+  const hosts = [];
+  for (const socketPath of [defaultPath, ...others]) {
+    try {
+      const health = await runBridge({action: 'health', socketPath, timeoutMs: HOST_PROBE_MS}, transport);
+      if (health.ok) hosts.push({socketPath, profile: health.profile});
+    } catch { /* no host behind this socket */ }
+  }
+  if (!hosts.length) return defaultPath;
+  hosts.sort((a, b) => Number(b.profile === PREFERRED_PROFILE) - Number(a.profile === PREFERRED_PROFILE));
+  if (sessionId !== undefined && hosts.length > 1 && action !== 'health' && action !== 'new') {
+    for (const host of hosts) {
+      try {
+        const status = await runBridge(
+          {action: 'status', sessionId, socketPath: host.socketPath, timeoutMs: HOST_PROBE_MS * 2}, transport);
+        if (typeof status.state === 'string' && status.state.startsWith('live')) return host.socketPath;
+      } catch { /* this host cannot say */ }
+    }
+  }
+  return hosts[0].socketPath;
 }
 
 /** Run one local DSH bridge operation. */
@@ -197,6 +231,7 @@ export async function runBridge({
             return {
               ok: Boolean(frame.ok), version: frame.version, delivery: 'dsh-host',
               ...(Array.isArray(frame.actions) ? {actions: frame.actions} : {}),
+              ...(typeof frame.profile === 'string' && frame.profile ? {profile: frame.profile} : {}),
             };
           }
           if (action === 'queue') {

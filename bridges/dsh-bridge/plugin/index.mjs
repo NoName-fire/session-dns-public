@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import {delimiter, dirname, isAbsolute, join, resolve} from 'node:path';
 import {
-  defaultSocketPath, extractAssistantText, parseSessionId,
+  defaultSocketPath, extractAssistantText, parseSessionId, secondarySocketPath,
   turnEndKind, turnEndMessage, turnOfRequest, validateRequestId, validateSocketPath,
 } from '../lib/protocol.mjs';
 
@@ -30,16 +30,47 @@ const MAX_TOOL_OUTPUT_BYTES = 4 * 1024 * 1024;
 // end the command it started.
 const TOOL_STOP_GRACE_MS = 8_000;
 
-function readConfiguredSocket() {
-  if (process.env.DSH_BRIDGE_SOCKET?.trim()) return process.env.DSH_BRIDGE_SOCKET.trim();
+/** The socket to bind: {path, named}. `named` is false for the default, which a second host may not get. */
+function readConfiguredSocket(pluginConfig) {
+  if (process.env.DSH_BRIDGE_SOCKET?.trim()) return {path: process.env.DSH_BRIDGE_SOCKET.trim(), named: true};
+  if (typeof pluginConfig?.socket === 'string' && pluginConfig.socket.trim()) {
+    return {path: pluginConfig.socket.trim(), named: true};
+  }
   try {
     const configUrl = new URL('../config/paths.json', import.meta.url);
     const config = JSON.parse(fs.readFileSync(configUrl, 'utf8'));
-    if (typeof config?.socket === 'string' && config.socket.trim()) return config.socket.trim();
+    if (typeof config?.socket === 'string' && config.socket.trim()) return {path: config.socket.trim(), named: true};
   } catch {
     // Unstaged checkout or no generated config/paths.json: fall back to $DSH_HOME default.
   }
-  return defaultSocketPath();
+  return {path: defaultSocketPath(), named: false};
+}
+
+/** The DSH profile this host booted (desktop, web, ...), or undefined when the host does not say. */
+export function hostProfile(ctx) {
+  try {
+    const name = ctx.get?.('profileContext')?.name;
+    return typeof name === 'string' && name ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Bind the bridge socket. Two DSH hosts can run at once (the desktop app and `dsh web`): the second finds the
+ * default socket answered and binds `dsh-bridge-<profile>.sock` beside it. A socket that was named is never
+ * replaced by another. Resolves the path that was bound.
+ */
+export async function bindBridgeSocket(server, {path, named}, profile) {
+  try {
+    await bindSocket(server, path);
+    return path;
+  } catch (error) {
+    if (named || error?.message !== 'bridge_already_running') throw error;
+  }
+  const secondary = secondarySocketPath(path, profile);
+  await bindSocket(server, secondary);
+  return secondary;
 }
 
 function bridgeError(code, message, meta) {
@@ -375,7 +406,9 @@ export async function handleBridgeRequest(ctx, req, emit, signal) {
   }
 
   if (req.action === 'health') {
-    emit({type: 'result', ok: true, version: PROTOCOL_VERSION, delivery: 'dsh-host', actions: ACTIONS});
+    const profile = hostProfile(ctx);
+    emit({type: 'result', ok: true, version: PROTOCOL_VERSION, delivery: 'dsh-host', actions: ACTIONS,
+      ...(profile ? {profile} : {})});
     return;
   }
 
@@ -873,7 +906,7 @@ export async function registerSessionDnsTools(ctx, config, run = runSessionDns, 
 }
 
 export async function apply(ctx, config) {
-  const socketPath = readConfiguredSocket();
+  const configured = readConfiguredSocket(config);
   // The tools need DSH's tool registry; the bridge itself does not, so a host without one still gets the socket.
   if (config?.tools !== false && typeof ctx.inject === 'function') {
     ctx.inject(['tools'], async inner => {
@@ -885,7 +918,10 @@ export async function apply(ctx, config) {
   }
   await ctx.effect(async () => {
     const server = createBridgeServer(ctx);
-    await bindSocket(server, socketPath);
+    const socketPath = await bindBridgeSocket(server, configured, hostProfile(ctx));
+    if (socketPath !== configured.path) {
+      ctx.logger?.info?.(`dsh-bridge: another DSH host has ${configured.path}; this one listens on ${socketPath}`);
+    }
     return () => new Promise(resolveClose => {
       server.abortAll();
       server.close(() => {

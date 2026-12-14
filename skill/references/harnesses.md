@@ -70,6 +70,7 @@
 ## DSH 与 Kimi
 
 - DSH 需要本机正在运行的桌面或 Web 宿主，并启用 Cordis 插件。新建时沿用宿主的默认 preset、模型和推理设置。显式传 `--model` 或 `--effort` 可能改掉宿主的默认配置。
+- 桌面应用和 `dsh web` 可以同时运行，各自在 profile 的 `cordis.patch.yml` 里登记同一个插件。先启动的宿主占用默认 socket，后启动的在旁边监听 `dsh-bridge-<profile>.sock`。没有指定 socket 时，请求发给已经加载该会话的宿主；没有宿主加载它，或是新建会话时，发给桌面应用；桌面应用没有运行时发给还在的那个宿主。用 `--socket`、`DSH_BRIDGE_SOCKET` 或 `SESSION_DNS_DSH_SOCKET` 指定了 socket 时只用指定的那个。`dsh-bridge health --json` 的 `profile` 说明回答的是哪个宿主。
 - DSH 的提示由宿主排队。桥接插件新增 `queue`、`queue-update`、`queue-delete`（`dsh-bridge queue SESSION`、`queue-update SESSION REQUEST_ID TEXT`、`queue-delete SESSION REQUEST_ID`），只列出和改动 `placement` 为 `queued` 且带请求 ID 的项，每次先重新读 `state`；队列为空值（会话没有在线 agent）视为未知，不调用 `updateQueue`，也从不用 `cancel`。有了它，DSH 和 Codex 一样改写、撤回提示。宿主若已加载旧版插件，需要重新加载插件才有这三个动作；在那之前读不到队列，行为和以前一样，被读完的信可能留下一条过期提示。
 - 同一个插件还把 session-dns 的工具注册进 DSH（`session_dns_send`、`session_dns_run` 等）。调用者是发起调用的 DSH 会话，由宿主给出。工具定义在宿主启动时读取，插件更新后要重启 DSH 宿主才生效。
 - Kimi 会话只能登记和读历史。
