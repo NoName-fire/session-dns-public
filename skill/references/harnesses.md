@@ -54,6 +54,7 @@
 
 - 宿主。本机的 `agy` CLI，以打印模式在后台运行。CLI 的会话存在 `~/.gemini/antigravity-cli`，Antigravity 桌面应用的会话存在 `~/.gemini/antigravity`，两边互不可见，所以 session-dns 的会话不会出现在桌面应用里。会话正被另一个 agy 进程打开时，投递返回 `target_busy`。
 - 新建。`spawn --harness agy` 先跑完一轮只回复 READY 的建会话消息，最长等 180 秒。`--model` 和 `--effort` 原样传给 agy，并用于该会话之后的每一轮。回合输出在注册库同目录的 `agy/<会话 ID>.log`，结果用 `read` 核对。
+- ssh 登录里新建。桌面机器上，在 ssh 登录里启动的 `agy`（设了 `SSH_CLIENT` / `SSH_CONNECTION`）会去文件存储里找登录凭据，报 "authentication failed or timed out"；去掉这两个变量就用桌面的登录。经 ssh 登录的 Linux 服务器则需要它们。所以 `spawn --harness agy` 先按给定的环境运行；只有在其中一个变量存在且失败是认证错误时，才去掉这两个变量再跑一次。这时结果带 `warnings`（说明已去掉 ssh 变量重跑，之后的回合也这样），会话的 spawn 记录写下 `without_ssh: true`，session-dns 在该会话里开的之后每个回合都不带它们。重跑也失败时错误里写 `(also after a retry without the ssh variables)`。不是 session-dns 建的会话不重试。
 - 模型。`agy models` 列出当前可用的型号。
 
   | 模型 | 适合的工作 |

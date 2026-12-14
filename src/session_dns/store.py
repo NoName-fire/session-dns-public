@@ -458,7 +458,8 @@ class Store:
                         break
                     except BlockingIOError as exc:
                         if time.monotonic() >= deadline:
-                            raise Error("routing_busy", "Timed out waiting for active deliveries to finish.") from exc
+                            raise Error("routing_busy", f"Timed out after {timeout:g} s waiting for active "
+                                        "deliveries to finish. Retry the edit.") from exc
                         time.sleep(0.02)
             else:
                 fcntl.flock(fd, mode)

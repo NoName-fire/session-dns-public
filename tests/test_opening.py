@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from session_dns import cli
 from session_dns.config import Config
 from session_dns.hosts.herdr import HerdrHost
 from session_dns.models import Error
-from session_dns.opening import CLAUDE_BUNDLE, CODEX_BUNDLE, Opening
+from session_dns.opening import CLAUDE_BUNDLE, CODEX_BUNDLE, Opening, _run_git
 from session_dns.service import Service
 
 CLI_ID = "11111111-2222-4333-8444-555555555555"
@@ -22,6 +23,24 @@ LOCAL = "local_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 THREAD = "01a00000-0000-7000-8000-000000000001"
 # The Codex Desktop bundle is named ChatGPT; its plans still say Codex.
 APPS = {CLAUDE_BUNDLE: "Claude", CODEX_BUNDLE: "ChatGPT"}
+# git as the tests run it: no configuration of the machine's, a fixed author.
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Test",
+           "GIT_AUTHOR_EMAIL": "test@example.invalid", "GIT_COMMITTER_NAME": "Test",
+           "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+
+
+def git(folder, *args):
+    """Run git in folder for a test; its output."""
+    return subprocess.run(["git", "-C", str(folder), *args], env={**os.environ, **GIT_ENV}, check=True,
+                          capture_output=True, encoding="utf-8").stdout.strip()
+
+
+def repository(folder):
+    """A git repository at folder with one commit on main."""
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    git(folder, "init", "-q", "-b", "main")
+    git(folder, "commit", "-q", "--allow-empty", "-m", "start")
+    return Path(folder)
 
 
 class FakeGit:
@@ -88,7 +107,8 @@ class OpeningTests(Scratch):
         git = FakeGit(out=f"feature/x\n{self.work}\n")
         opening = self.opening(git=git)
         self.assertEqual(opening.project(str(self.work)), {"cwd": str(self.work), "branch": "feature/x", "repo": "work",
-                                                           "home": str(self.work), "home_repo": "work"})
+                                                           "worktree": None, "home": str(self.work),
+                                                           "home_repo": "work"})
         opening.project(str(self.work))
         self.assertEqual(len(git.calls), 1)
         self.assertEqual(git.calls[0][:3], ["git", "-C", str(self.work)])
@@ -97,13 +117,49 @@ class OpeningTests(Scratch):
 
     def test_project_without_git_answer_or_on_detached_head(self):
         self.assertEqual(self.opening(git=FakeGit(status=128, out="")).project(str(self.work)),
-                         {"cwd": str(self.work), "branch": None, "repo": None, "home": str(self.work), "home_repo": None})
+                         {"cwd": str(self.work), "branch": None, "repo": None, "worktree": None, "home": str(self.work),
+                          "home_repo": None})
         self.assertEqual(self.opening(git=FakeGit(out=f"HEAD\n{self.work}\n")).project(str(self.work))["branch"], None)
         missing = str(self.path / "gone")
         git = FakeGit()
         self.assertEqual(self.opening(git=git).project(missing),
-                         {"cwd": missing, "branch": None, "repo": None, "home": missing, "home_repo": None})
+                         {"cwd": missing, "branch": None, "repo": None, "worktree": None, "home": missing,
+                          "home_repo": None})
         self.assertEqual(git.calls, [])
+
+    def test_every_worktree_of_a_repository_has_its_name(self):
+        linked = self.path / "work.worktrees" / "room-be"
+        linked.mkdir(parents=True)
+        fake = FakeGit(folders={
+            str(self.work): (0, f"main\n{self.work}\n.git\n.git\n"),
+            str(linked): (0, f"room/be\n{linked}\n{self.work}/.git\n{self.work}/.git/worktrees/room-be\n")})
+        opening = self.opening(git=fake)
+        self.assertEqual(opening.project(str(linked), str(self.work)),
+                         {"cwd": str(linked), "branch": "room/be", "repo": "work", "worktree": True,
+                          "home": str(self.work), "home_repo": "work"})
+        self.assertEqual(opening.project(str(self.work))["worktree"], False)
+        self.assertEqual(fake.calls[0][3:], ["rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel",
+                                            "--git-common-dir", "--git-dir"])
+        # The same with git itself, from a subfolder, where it prints the common folder relative to it.
+        real = repository(self.path / "real")
+        (real / "sub").mkdir()
+        git(real, "worktree", "add", "-q", "-b", "topic", str(self.path / "elsewhere" / "copy"))
+        opening = self.opening(git=_run_git)
+        self.assertEqual(opening.project(str(real / "sub"))["repo"], "real")
+        copy = opening.project(str(self.path / "elsewhere" / "copy"))
+        self.assertEqual((copy["repo"], copy["worktree"], copy["branch"]), ("real", True, "topic"))
+        self.assertEqual(opening.project(str(real))["worktree"], False)
+
+    def test_a_repository_with_its_git_folder_elsewhere_has_one_name(self):
+        store = self.path / "store"
+        store.mkdir()
+        git(self.path, "init", "-q", "-b", "main", "--separate-git-dir", str(store / "proj.git"), "main-tree")
+        git(self.path / "main-tree", "commit", "-q", "--allow-empty", "-m", "start")
+        git(self.path / "main-tree", "worktree", "add", "-q", "-b", "topic", str(self.path / "linked"))
+        opening = self.opening(git=_run_git)
+        main, linked = (opening.project(str(self.path / name)) for name in ("main-tree", "linked"))
+        self.assertEqual((main["repo"], main["worktree"]), ("proj", False))
+        self.assertEqual((linked["repo"], linked["worktree"]), ("proj", True))
 
     def test_project_home_is_the_start_folder_with_its_own_repository(self):
         clone = self.work / "temp" / "clone"
@@ -114,8 +170,8 @@ class OpeningTests(Scratch):
                                str(outside): (128, "")})
         opening = self.opening(git=git)
         self.assertEqual(opening.project(str(clone), str(self.work)),
-                         {"cwd": str(clone), "branch": "topic", "repo": "clone", "home": str(self.work),
-                          "home_repo": "work"})
+                         {"cwd": str(clone), "branch": "topic", "repo": "clone", "worktree": None,
+                          "home": str(self.work), "home_repo": "work"})
         # The same folders again cost no git call; a start folder outside a repository has no home_repo.
         opening.project(str(self.work), str(self.work))
         opening.project(str(clone), str(self.work))
@@ -256,7 +312,8 @@ class ServiceOpenTests(Scratch):
 
     def test_tree_live_adds_project_and_open(self):
         roots = {node["ref"]: node for node in self.service.tree(live=True)["roots"]}
-        project = {"cwd": str(self.work), "branch": "main", "repo": "work", "home": str(self.work), "home_repo": "work"}
+        project = {"cwd": str(self.work), "branch": "main", "repo": "work", "worktree": None, "home": str(self.work),
+                   "home_repo": "work"}
         self.assertEqual(roots["a/desk"]["project"], project)
         self.assertEqual(roots["a/desk"]["open"]["url"], f"claude://claude.ai/epitaxy/{LOCAL}")
         self.assertEqual(roots["a/thread"]["project"], project)
@@ -282,9 +339,9 @@ class ServiceOpenTests(Scratch):
                                                "last_time": None}
         roots = {node["ref"]: node for node in self.service.tree(live=True)["roots"]}
         self.assertEqual(roots["a/desk"]["project"], {"cwd": str(clone), "branch": "topic", "repo": "clone",
-                                                      "home": str(self.work), "home_repo": "work"})
+                                                      "worktree": None, "home": str(self.work), "home_repo": "work"})
         self.assertEqual(roots["a/thread"]["project"], {"cwd": str(clone), "branch": "topic", "repo": "clone",
-                                                        "home": str(start), "home_repo": "start"})
+                                                        "worktree": None, "home": str(start), "home_repo": "start"})
         self.assertEqual(roots["a/thread"]["open"]["app"], "Codex")
         # open --json gives the same project.
         self.assertEqual(self.service.open_session("a/desk", print_only=True)["project"], roots["a/desk"]["project"])

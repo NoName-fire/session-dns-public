@@ -14,9 +14,9 @@ from .identity import APP
 from .models import Error
 
 _READONLY_OPERATIONS = frozenset({
-    "group_list", "group_show", "resolve", "check_scope",
+    "group_list", "group_show", "resolve", "check_scope", "charter",
     "read", "search", "dispatches", "suggest", "wait", "inbox", "tree", "version", "machine_list", "on",
-    "mark_read", "open_session",
+    "mark_read", "open_session", "digest",
 })
 _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 
@@ -24,11 +24,12 @@ _OPTIONAL_CACHE_OPERATIONS = frozenset({"whoami", "status", "check", "outbox"})
 # The commands an agent uses every day, listed first in --help and alone when no command is given.
 EVERYDAY = ("send", "ask", "check", "reply", "spawn", "report", "wait", "read", "whoami")
 _TOPICS = (
-    ("rooms and members", ("group", "join", "parent", "leave", "suggest", "checkin")),
-    ("status and reading", ("status", "resolve", "search", "tree", "open", "inbox", "dispatches")),
+    ("rooms and members", ("group", "join", "parent", "leave", "suggest", "checkin", "charter")),
+    ("status and reading", ("status", "resolve", "search", "tree", "digest", "open", "inbox", "dispatches")),
     ("scope", ("check-scope",)),
     ("delivery", ("nudge", "mark-read", "spawn-cancel", "hook")),
     ("other machines", ("machine", "sync", "on", "outbox", "version")),
+    ("teams", ("staff", "audit")),
 )
 _EXAMPLES = {
     "send": """\
@@ -36,7 +37,7 @@ examples:
   session-dns send room/reviewer 'Review the diff on this branch.'
   session-dns send codex:<UUID> --task-file task.md --wait
   session-dns send room/lead 'Which branch should the fix go to?' --kind question
-  session-dns send room/lead 'Main is merged; no answer needed.' --kind note""",
+  session-dns send @room 'Main is merged; no answer needed.'""",
     "ask": """\
 examples:
   session-dns ask room/lead 'Which branch should the fix go to?' --json
@@ -45,7 +46,8 @@ examples:
     "check": """\
 examples:
   session-dns check
-  session-dns check --peek --json""",
+  session-dns check --brief
+  session-dns check --id <ID>""",
     "reply": """\
 examples:
   session-dns reply <ID> 'The migration scripts are in scripts/migrate/.'
@@ -53,10 +55,31 @@ examples:
   session-dns reply <ID> 'Run the tests first.' --no-notify""",
     "spawn": """\
 examples:
-  session-dns spawn room/reviewer --cwd . --role reviewer --task-file review.md
+  session-dns spawn room/be --cwd . --role worker --worktree --base main --task-file be.md
   session-dns spawn room/ui --model gpt-6.1-terra --effort medium --prompt 'Check the screenshots in docs/.'
   session-dns spawn room/helper --harness agy --prompt 'Summarize the open issues.' --wait
   session-dns spawn room/pair --harness claude --front herdr --prompt 'Fix the failing test.'""",
+    "staff": """\
+A manifest names the room and its members; staffing creates what is missing, level by level, and never
+removes or rebinds anyone. Start from --template, check with --dry-run.
+
+examples:
+  session-dns staff --template > team.json
+  session-dns staff team.json --dry-run
+  session-dns staff team.json --jobs 4 --json""",
+    "charter": """\
+examples:
+  session-dns charter
+  session-dns charter room/lead
+  session-dns charter --list""",
+    "audit": """\
+One audit cycle: an evidence pack under the room's reports directory, then a fresh secretary session with
+the task to write report.md beside it. Scheduling audits is left to you.
+
+examples:
+  session-dns audit shop --dry-run
+  session-dns audit shop --wait
+  session-dns audit shop --harness agy --model gemini-4-hydrogen-medium --effort medium --lang zh""",
     "report": """\
 examples:
   session-dns report --done 'The interface is changed and the unit tests pass.' --handoff 'Run the regression suite.'
@@ -233,6 +256,15 @@ def _build_parser():
                        help="Herdr session for --front herdr (default: the caller's, else Herdr's default)")
     spawn.add_argument("--herdr-workspace", metavar="LABEL",
                        help="Herdr workspace label for --front herdr (default: the room name)")
+    spawn.add_argument("--worktree", nargs="?", const=True, default=False, metavar="PATH",
+                       help="work in a git worktree of the repository at --cwd, on branch ROOM/ALIAS "
+                            "(default path: <repository>.worktrees/ROOM-ALIAS)")
+    spawn.add_argument("--base", metavar="REF", help="where the --worktree branch starts (default: HEAD)")
+    charter = spawn.add_mutually_exclusive_group()
+    charter.add_argument("--charter", metavar="NAME",
+                         help="built-in charter to put before the first task (default: the one --role names; "
+                              "none for no charter)")
+    charter.add_argument("--charter-file", metavar="FILE", help="your own charter, from a UTF-8 file")
     spawn.add_argument("--idempotency-key", metavar="KEY",
                        help="for MACHINE:GROUP/ALIAS: retrying with the same key creates the session there once")
     # Plumbing that another machine's session-dns uses to spawn for one of its sessions.
@@ -241,9 +273,34 @@ def _build_parser():
     spawn.add_argument("--from-label", help=argparse.SUPPRESS)
     spawn.add_argument("--from-dispatch", help=argparse.SUPPRESS)
 
+    staff = command(commands, "staff", "Create a room and its members from a manifest", "staff")
+    staff.add_argument("manifest", nargs="?", metavar="MANIFEST|-", help="JSON manifest file, or '-' to read stdin")
+    staff.add_argument("--template", action="store_true", help="print an example manifest")
+    staff.add_argument("--dry-run", action="store_true", help="print the plan; create nothing")
+    staff.add_argument("--jobs", type=int, default=3, metavar="N",
+                       help="members created at the same time within a level (default: 3)")
+
+    audit = command(commands, "audit", "Audit a room with a fresh secretary session and its report", "audit")
+    audit.add_argument("room", metavar="ROOM")
+    audit.add_argument("--harness", help="the secretary's harness (default: from the team file)")
+    audit.add_argument("--model", help="the secretary's model (default: from the team file)")
+    audit.add_argument("--effort", help="the secretary's effort (default: from the team file)")
+    audit.add_argument("--to", metavar="REF", help="the secretary's parent, outside the room (default: the team's under)")
+    audit.add_argument("--out", metavar="DIR", help="reports directory (default: the team file's, else .team/reports in the room's first scope)")
+    audit.add_argument("--contract", metavar="FILE", help="acceptance contract (default: the team file's, else .team/CONTRACT.md in the room's first scope)")
+    audit.add_argument("--lang", help="language of the report (default: the team file's lang, else English)")
+    audit.add_argument("--wait", action="store_true", help="wait for the secretary, then print the verdict line")
+    audit.add_argument("--timeout", type=float, default=1800.0, metavar="SECONDS",
+                       help="--wait deadline in seconds (default: 1800)")
+    audit.add_argument("--dry-run", action="store_true", help="print the task and the spawn; write and start nothing")
+
     spawn_cancel = command(commands, "spawn-cancel", "Release an interrupted spawn reservation", "spawn_cancel")
     spawn_cancel.add_argument("ref", metavar="GROUP/ALIAS")
     spawn_cancel.add_argument("--token", required=True, help="reservation token from group show")
+
+    charter_command = command(commands, "charter", "Print the standing instruction of the caller's role", "charter")
+    charter_command.add_argument("ref", nargs="?", metavar="REF", help="another member (default: the caller)")
+    charter_command.add_argument("--list", dest="listing", action="store_true", help="list the built-in charters")
 
     whoami = command(commands, "whoami", "Show caller identity and nearby groups", "whoami")
     whoami.add_argument("--live", action="store_true", help="probe the harness for live state")
@@ -288,7 +345,8 @@ def _build_parser():
     paging(search)
 
     send = command(commands, "send", "Queue a message at a turn boundary", "send")
-    send.add_argument("ref", help="member alias, group/alias, or a native HARNESS:ID reference")
+    send.add_argument("ref", help="member alias, group/alias, a native HARNESS:ID reference, or @ROOM[:ROLE] for "
+                                  "one letter to each member of a room (or each with that role)")
     message = send.add_mutually_exclusive_group(required=True)
     message.add_argument("text", nargs="?", metavar="TEXT|-", help="message text, or '-' to read stdin")
     message.add_argument("--task", help="message text")
@@ -301,7 +359,8 @@ def _build_parser():
     send.add_argument("--form", choices=("auto", "inline", "wake"), default="auto",
                       help="inline queues the whole text; wake stores it and queues a one-line notice (default: auto)")
     send.add_argument("--kind", choices=("task", "note", "question", "reply", "done", "failed", "settled"),
-                      default="task", metavar="{task,note,question}", help="message kind (default: task)")
+                      default=None, metavar="{task,note,question}",
+                      help="message kind (default: task; note for @ROOM, where a task must be asked for)")
     send.add_argument("--rewake", action="store_true", help="deliver a notice even if an earlier one is still unread")
     send.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
                       help="tell the caller when the target stops (default: on for another machine, else off)")
@@ -334,6 +393,10 @@ def _build_parser():
 
     check = command(commands, "check", "Read the caller's new mail and mark it read", "check")
     check.add_argument("--peek", action="store_true", help="show new mail without marking it read")
+    check.add_argument("--brief", action="store_true",
+                       help="one line per unread message (id, sender, kind, age, first line, length); marks nothing")
+    check.add_argument("--id", dest="message_id", metavar="ID",
+                       help="show this one message whole and mark only it read")
 
     inbox = command(commands, "inbox", "List the caller's mail without marking it", "inbox")
     inbox.add_argument("--sent", action="store_true", help="list messages the caller sent")
@@ -351,12 +414,15 @@ def _build_parser():
                        help="tell the caller when the answered session stops (default: on when answering a "
                             "question, settled or done from a session the caller spawned)")
 
-    report = command(commands, "report", "Report the caller's result to its spawner", "report")
+    report = command(commands, "report", "Report the caller's result to whoever gave it the work", "report")
     outcome = report.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--done", metavar="SUMMARY", help="the work is finished")
     outcome.add_argument("--failed", metavar="SUMMARY", help="the work could not be finished")
     report.add_argument("--handoff", metavar="TEXT", help="next step for whoever continues")
-    report.add_argument("--to", metavar="REF", help="recipient instead of the spawner")
+    report.add_argument("--to", metavar="REF",
+                        help="recipient instead of the default (the sender of the newest open task, else of the "
+                             "newest unanswered question, else the parent); 'parent' names the caller's parent. "
+                             "The report closes that recipient's newest open task, if it has one")
 
     tree = command(commands, "tree", "Show active members by who spawned them", "tree")
     tree.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="subtree root or group")
@@ -365,6 +431,21 @@ def _build_parser():
                       help="also list each member's subagents from its harness's records (read-only)")
     tree.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS",
                       help="redraw every SECONDS (default: 3) until interrupted")
+
+    digest = command(commands, "digest", "Summarize a member's subtree or a room as evidence for an audit "
+                                         "(read-only)", "digest")
+    digest.add_argument("target", metavar="REF|@GROUP", help="subtree root or group")
+    digest.add_argument("--since", metavar="TIME", help="ISO time (local without an offset) or a duration such "
+                                                        "as 2h; closed work and reports before it are left out")
+    digest.add_argument("--stale-after", metavar="DURATION", default="30m",
+                        help="quiet time with open work after which a member is stalled (default: 30m)")
+    digest.add_argument("--no-git", dest="git", action="store_false", help="skip the git facts")
+    digest.add_argument("--no-live", dest="live", action="store_false", help="skip the live probe of each member")
+    digest.add_argument("--out", metavar="FILE", help="also write the pack to FILE (text when it ends in .md or "
+                                                      ".txt, else JSON)")
+    digest.add_argument("--file", metavar="KIND", help="print one team file of the room instead: contract, board, "
+                                                       "log or report (the newest audit report)")
+    digest.add_argument("--at", metavar="TIMESTAMP", help="with --file report: the audit of that time (its `at`)")
 
     opener = command(commands, "open", "Bring a session in front of you in its app or terminal", "open_session")
     opener.add_argument("ref", metavar="REF", help="member reference or harness:id")
@@ -458,6 +539,18 @@ def _prepare_arguments(parser, args):
         parser.error("spawn --wait requires --prompt or --task-file")
     if args.operation == "spawn" and args.front is None and (args.herdr_session or args.herdr_workspace):
         parser.error("--herdr-session and --herdr-workspace need --front herdr")
+    if args.operation == "spawn" and args.base is not None and not args.worktree:
+        parser.error("--base needs --worktree")
+    if args.operation == "charter" and args.listing and args.ref is not None:
+        parser.error("charter --list takes no member")
+
+    if args.operation == "audit" and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        parser.error("--timeout must be a positive finite number")
+    if args.operation == "staff":
+        if args.template == (args.manifest is not None):
+            parser.error("staff needs a manifest file, '-', or --template")
+        if args.jobs < 1:
+            parser.error("--jobs must be a positive integer")
 
     if args.operation == "check_scope":
         if args.paths is None and args.text is None:
@@ -640,6 +733,8 @@ def _whoami(result):
     lines = [f"Self: {_binding_line(member)}" if member else "Self: unregistered"]
     if member and member.get("state"):
         lines[0] += f" | {_state_text(member)}"
+    if member and member.get("charter"):
+        lines[0] += f" | charter {member['charter']}"
     if member and member.get("status_note"):
         lines.append(f"  Status: {_one_line(member['status_note'])}")
     if member and member.get("handoff_note"):
@@ -856,6 +951,24 @@ def _receipt(result, next_line=True):
     return f"{line}\n{following}" if following else line
 
 
+def _send_result(result):
+    if "broadcast" not in result:
+        return _receipt(result)
+    # One line per member: who, then its receipt or its error.
+    lines = []
+    for entry in result["results"]:
+        if entry.get("error"):
+            lines.append(f"{entry['to']} | {entry['error']['code']}: {_one_line(entry['error']['message'])}")
+        else:
+            lines.append(f"{entry['to']} | {_receipt(entry['dispatch'], next_line=False)}")
+    summary = f"{result['sent']} of {len(result['results'])} sent to {result['broadcast']} as {result['kind']}"
+    lines.append(summary + (f", {len(result['errors'])} failed." if result["errors"] else "."))
+    if result["kind"] in ("task", "question") and result["sent"]:
+        lines.append(f"Next: session-dns wait @{result['room']}, or carry on: answers arrive as mail "
+                     "(session-dns check).")
+    return "\n".join(lines)
+
+
 def _watch_line(watch):
     # A remote dispatch is watched by the follower of its machine, a local one by its own supervisor.
     name = "follower" if watch.get("machine") else "supervisor"
@@ -896,8 +1009,27 @@ def _message_text(message, sent=False, full=True):
     return "\n".join(lines)
 
 
+def _age(seconds):
+    if seconds is None:
+        return "?"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{max(seconds, 0)}s"
+
+
 def _check_result(result):
     messages = result["messages"]
+    if result.get("brief"):
+        if not messages:
+            return f"No new messages for {result['self']}."
+        lines = [f"{len(messages)} unread message(s) for {result['self']}, oldest first; none marked read. "
+                 "Open one: session-dns check --id ID"]
+        lines += [f"{m['id']} | {m['kind']} | from {m['from'] or 'terminal'} | {_age(m['age_seconds'])} ago | "
+                  f"{m['body_length']} chars | {_one_line(m['first_line'])}" for m in messages]
+        return "\n".join(lines)
+    if result.get("opened"):
+        return "\n\n".join([_message_text(messages[0]), f"{result['unread']} unread message(s) left."])
     if not messages:
         return f"No new messages for {result['self']}."
     header = f"{len(messages)} new message(s) for {result['self']}."
@@ -936,7 +1068,21 @@ def _nudge_result(result):
 
 def _report_result(result):
     lines = [_checkin_result(result["member"])] if result.get("member") else []
+    if result.get("hint"):
+        # Nobody received it: the ledger row is no delivery, so only the hint is shown.
+        lines.append(f"{result['dispatch']['dispatch_id']} | recorded, nobody notified")
+        lines.append(result["hint"])
+        return "\n".join(lines)
     lines.append(_receipt(result["dispatch"]))
+    question = result.get("unanswered")
+    if question:
+        lines.append(f"Question {question['id']} from {question['from'] or 'terminal'} is still unanswered: "
+                     f"session-dns reply {question['id']} '...'")
+    copy = result.get("parent_copy")
+    if copy and copy.get("error"):
+        lines.append(f"parent copy failed: {copy['error']['code']}: {_one_line(copy['error']['message'])}")
+    elif copy:
+        lines.append(f"parent told in a note: {copy['target_harness']}:{copy['target_native_id']}")
     return "\n".join(lines)
 
 
@@ -971,13 +1117,19 @@ def _tree_result(result):
 
 
 def _subagent_lines(node, depth):
-    """One line per subagent under its member, marked so it is not taken for a member."""
+    """One line per subagent under its member, marked so it is not taken for a member, indented by its depth
+    below the member. A row whose parent is not listed names it."""
     rows = node.get("subagents") or []
+    listed = {row.get("id") for row in rows}
     lines = []
     for row in rows:
+        level = row.get("depth")
+        level = level if isinstance(level, int) and not isinstance(level, bool) and level >= 1 else 1
+        parent = row.get("parent")
         parts = [row.get("name") or row["id"], row.get("type"), row.get("model"), row.get("state"),
-                 row.get("summary")]
-        line = "  " * depth + "~ subagent " + " | ".join(_one_line(part) for part in parts if part)
+                 f"under {parent}" if parent and parent not in listed else None, row.get("summary")]
+        line = "  " * (depth + level - 1) + "~ subagent " + " | ".join(
+            _one_line(part) for part in parts if part)
         lines.append(line if len(line) <= 160 else line[:159] + "\u2026")
     more = (node.get("subagents_total") or 0) - len(rows)
     if more > 0:
@@ -1090,6 +1242,7 @@ def _spawn_result(result):
     if result.get("spawn") == "reused":
         return lines[0] + " | reused, nothing sent"
     ref = _member_ref(result["member"]) or _native_ref(result["member"])
+    lines.extend(_spawn_extras(result))
     if result.get("front"):
         front = result["front"]
         lines.append(f"Herdr session {front['session']} | pane {front['pane_id']} | agent {front['agent']}")
@@ -1107,6 +1260,26 @@ def _spawn_result(result):
     return "\n".join(lines)
 
 
+def _spawn_extras(result):
+    lines = []
+    worktree = result.get("worktree")
+    if worktree:
+        lines.append(f"Worktree {worktree['path']} | branch {worktree['branch']} | "
+                     + (f"created from {worktree['base']}" if worktree.get("created") else "reused"))
+    if result.get("charter"):
+        lines.append(f"Charter {result['charter']} (session-dns charter {_member_ref(result['member'])})")
+    lines.extend(f"warning: {warning}" for warning in result.get("warnings") or ())
+    return lines
+
+
+def _charter_result(result):
+    if "charters" in result:
+        return "\n".join(f"{item['name']} | {item['summary']}" for item in result["charters"]) or "No charters"
+    if not result.get("text"):
+        return f"{result['ref']} has no charter."
+    return result["text"]
+
+
 def _remote_spawn_result(result):
     """A session another machine created: its reference there, then the first task as a remote dispatch."""
     member = result["member"]
@@ -1120,6 +1293,11 @@ def _remote_spawn_result(result):
         front = result["front"]
         lines.append(f"Herdr session {front['session']} | pane {front['pane_id']} | agent {front['agent']} "
                      f"| on {result['machine']}")
+    if result.get("worktree"):
+        worktree = result["worktree"]
+        lines.append(f"Worktree {worktree['path']} | branch {worktree['branch']} | on {result['machine']}")
+    if result.get("charter"):
+        lines.append(f"Charter {result['charter']}")
     if result.get("dispatch"):
         lines.append(_receipt(result["dispatch"], next_line=False))
     if result.get("watch"):
@@ -1131,6 +1309,11 @@ def _remote_spawn_result(result):
 
 def _spawn_cancel_result(result):
     return f"{result['released']} | reservation released"
+
+
+def _digest_result(result):
+    from .digest import render
+    return render(result)
 
 
 def _dispatches(result):
@@ -1173,6 +1356,28 @@ def _sync_result(result):
     return "\n".join(lines) or "No machines to fetch from"
 
 
+def _staff_result(result):
+    from .staffing import render
+    return render(result)
+
+
+def _audit_result(result):
+    from .audit import render
+    return render(result)
+
+
+def _call(service, operation, arguments):
+    if operation == "audit":
+        from .audit import audit
+        return audit(service, **arguments)
+    if operation == "staff":
+        from . import staffing
+        manifest, base = staffing.load(arguments.pop("manifest"))
+        arguments.pop("template")
+        return staffing.staff(service, manifest, base_dir=base, **arguments)
+    return getattr(service, operation)(**arguments)
+
+
 def _json(value, indent=None):
     return json.dumps(value, ensure_ascii=False, indent=indent)
 
@@ -1190,6 +1395,9 @@ _FORMATTERS = {
     "suggest": _suggest_result,
     "spawn": _spawn_result,
     "spawn_cancel": _spawn_cancel_result,
+    "staff": _staff_result,
+    "audit": _audit_result,
+    "charter": _charter_result,
     "whoami": _whoami,
     "status": _status,
     "check_scope": _scope_result,
@@ -1197,13 +1405,14 @@ _FORMATTERS = {
     "resolve": _binding_result,
     "read": _read_result,
     "search": _search_result,
-    "send": _receipt,
+    "send": _send_result,
     "nudge": _nudge_result,
     "check": _check_result,
     "inbox": _inbox_result,
     "reply": _receipt,
     "report": _report_result,
     "tree": _tree_result,
+    "digest": _digest_result,
     "open_session": _open_result,
     "wait": _wait_result,
     "mark_read": _mark_read_result,
@@ -1304,6 +1513,10 @@ def main(argv=None):
         arguments.pop(key, None)
     if operation == "on":
         arguments["json_output"] = json_output
+    if operation == "staff" and arguments["template"]:
+        from .staffing import TEMPLATE
+        print(_json(TEMPLATE, indent=2))
+        return 0
     watch = arguments.pop("watch", None)
     full = arguments.pop("full", False)
     if watch is not None:
@@ -1319,10 +1532,10 @@ def main(argv=None):
         config = Config.from_env(db=db, host=host)
         readonly = operation in _READONLY_OPERATIONS or (
             operation in _OPTIONAL_CACHE_OPERATIONS and not Path(config.db).expanduser().exists()
-        )
+        ) or (operation in ("staff", "audit") and arguments["dry_run"])
         service = Service(config, self_ref=self_ref, readonly=readonly)
         try:
-            result = getattr(service, operation)(**arguments)
+            result = _call(service, operation, arguments)
         finally:
             # A harness service the command used and that needs attention (an out-of-date Codex App Server)
             # is named even when the command failed: the failure may be its symptom.
@@ -1348,6 +1561,9 @@ def main(argv=None):
         format_result = _FORMATTERS.get(operation)
         if operation == "inbox":
             print(_inbox_result(result, full=full))
+        elif operation == "digest" and "schema_version" not in result:
+            # One team file (--file): its text exactly as it is, nothing added.
+            sys.stdout.write(result["text"])
         else:
             print(format_result(result) if format_result else _json(result, indent=2))
         for line in advice:
@@ -1355,6 +1571,9 @@ def main(argv=None):
 
     if operation == "ask":
         return ASK_EXIT[result["status"]]
+    if operation == "staff":
+        from .staffing import exit_status
+        return exit_status(result)
     receipt = result.get("dispatch", result)
     failed_delivery = bool(receipt and receipt.get("delivery_status") in {"pending", "unknown", "failed"})
     wait_timed_out = bool(result.get("timed_out") or (result.get("wait") or {}).get("timed_out"))

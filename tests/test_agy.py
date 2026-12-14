@@ -31,6 +31,13 @@ started = time.time()
 if os.environ.get("FAKE_AGY_FAIL"):
     print(json.dumps({"status": "ERROR", "error": "fake agy failure"}))
     sys.exit(1)
+over_ssh = bool(os.environ.get("SSH_CLIENT") or os.environ.get("SSH_CONNECTION"))
+# "ssh": a desktop machine, where agy inside an ssh login cannot find its sign-in; "always": no sign-in at all.
+if os.environ.get("FAKE_AGY_AUTH") == "always" or (os.environ.get("FAKE_AGY_AUTH") == "ssh" and over_ssh):
+    with (root / "auth-failures").open("a") as failures:
+        print(json.dumps({"ssh": over_ssh}), file=failures)
+    print(json.dumps({"status": "ERROR", "error": "authentication failed or timed out"}))
+    sys.exit(1)
 if conversation and not (root / "known" / conversation).exists():
     print(json.dumps({"status": "ERROR", "error": 'conversation "%s" not found' % conversation}))
     sys.exit(1)
@@ -40,7 +47,7 @@ conversation = conversation or str(uuid.uuid4())
 time.sleep(float(os.environ.get("FAKE_AGY_SLEEP") or 0))
 with (root / "calls.jsonl").open("a") as calls:
     print(json.dumps({"argv": args, "cwd": os.getcwd(), "prompt": prompt, "start": started,
-                      "end": time.time()}), file=calls)
+                      "end": time.time(), "ssh": over_ssh}), file=calls)
 print("progress line that is not JSON")
 print(json.dumps({"conversation_id": conversation, "status": "SUCCESS", "response": "reply to " + prompt[0]}))
 '''
@@ -66,8 +73,8 @@ class AgyCase(unittest.TestCase):
         env = patch.dict(os.environ, {"HOME": str(self.root / "home"), "FAKE_AGY_ROOT": str(self.fake)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FAKE_AGY_FAIL", "FAKE_AGY_SLEEP", "SESSION_DNS_AGY", "ANTIGRAVITY_LS_ADDRESS",
-                     "ANTIGRAVITY_CSRF_TOKEN"):
+        for name in ("FAKE_AGY_FAIL", "FAKE_AGY_SLEEP", "FAKE_AGY_AUTH", "SESSION_DNS_AGY", "ANTIGRAVITY_LS_ADDRESS",
+                     "ANTIGRAVITY_CSRF_TOKEN", *agy.SSH_VARIABLES):
             os.environ.pop(name, None)
 
     def calls(self):
@@ -230,6 +237,50 @@ class AgyAdapterTests(AgyCase):
         self.adapter = self.build(self.root / "missing-agy")
         self.assertEqual(self.error("bridge_unavailable", self.spawn).message, "Could not execute agy.")
         self.assertEqual(len(self.calls()), 1)
+
+    def auth_failures(self):
+        path = self.fake / "auth-failures"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_over_ssh_on_a_desktop_agy_is_retried_once_without_the_ssh_variables(self):
+        os.environ.update({"SSH_CLIENT": "192.0.2.1 50000 22", "SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22",
+                           "FAKE_AGY_AUTH": "ssh"})
+        receipt = self.spawn()
+        native = receipt["threadId"]
+        warning, = receipt["warnings"]
+        self.assertIn("authentication failed or timed out", warning)
+        self.assertIn("run again without them", warning)
+        self.assertEqual(self.auth_failures(), [{"ssh": True}])
+        self.assertEqual([call["ssh"] for call in self.calls()], [False])
+        self.assertTrue(json.loads((self.state / f"{native}.json").read_text())["without_ssh"])
+        # Later turns of that conversation run without them too.
+        self.adapter.send(native, "next turn")
+        deadline = time.monotonic() + 60
+        while len(self.calls()) < 2:
+            self.assertLess(time.monotonic(), deadline, "the turn did not run")
+            time.sleep(0.05)
+        self.settle(native)
+        self.assertEqual([call["ssh"] for call in self.calls()], [False, False])
+        self.assertEqual(len(self.auth_failures()), 1)
+
+    def test_a_server_over_ssh_keeps_the_ssh_variables(self):
+        os.environ["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
+        receipt = self.spawn()
+        self.assertNotIn("warnings", receipt)
+        self.assertEqual([call["ssh"] for call in self.calls()], [True])
+        self.assertNotIn("without_ssh", json.loads((self.state / f"{receipt['threadId']}.json").read_text()))
+
+    def test_an_authentication_failure_is_retried_only_over_ssh_and_only_once(self):
+        os.environ["FAKE_AGY_AUTH"] = "always"
+        failure = self.error("bridge_failed", self.spawn)
+        self.assertEqual((failure.message, failure.details), ("authentication failed or timed out", {}))
+        self.assertEqual(self.auth_failures(), [{"ssh": False}])
+        os.environ["SSH_CLIENT"] = "192.0.2.1 50000 22"
+        failure = self.error("bridge_failed", self.spawn)
+        self.assertTrue(failure.message.endswith("(also after a retry without the ssh variables)"), failure.message)
+        self.assertEqual(len(failure.details["warnings"]), 1)
+        self.assertEqual(self.auth_failures()[1:], [{"ssh": True}, {"ssh": False}])
+        self.assertEqual(self.calls(), [])
 
     def test_spawn_timeout_is_unconfirmed(self):
         os.environ["FAKE_AGY_SLEEP"] = "5"

@@ -15,6 +15,7 @@ from pathlib import Path
 from test_adapters import (THREAD_ID, FakeReadState, frame, read_frame, read_request, response, turn, unix_server,
                            websocket_upgrade)
 from test_claude import write_dialogue, write_fixture
+from test_opening import repository  # noqa: E402
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -520,6 +521,44 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("Next:", _wait_result(blocked))
         self.assertNotIn("Next:", _wait_result({**settled, "members": [{**member, "state": "mailbox"}]}))
 
+    def test_a_report_nobody_receives_succeeds_and_says_how_to_send_it(self):
+        # The help names the order report follows.
+        help_text = " ".join(self.cli("report", "--help").stdout.split())
+        self.assertIn("the sender of the newest open task, else of the newest unanswered question, else the parent",
+                      help_text)
+        self.create_room_and_join()
+        lines = self.cli("report", "--done", "built it").stdout.splitlines()
+        self.assertTrue(lines[-2].endswith(" | recorded, nobody notified"), lines)
+        self.assertTrue(lines[-1].startswith("Nobody was notified: "), lines)
+        self.assertIn("session-dns report --done '<summary>' --to REF", lines[-1])
+        self.assertEqual(self.result("report", "--failed", "no luck")["dispatch"]["delivery_status"], "recorded")
+        self.assertEqual(self.result("report", "--done", "x", "--to", "parent", expected=1)["error"]["code"],
+                         "no_parent")
+
+    def test_a_letter_to_a_room_lists_each_member(self):
+        self.create_room_and_join()
+        self.result("join", "room/worker", OTHER, "--role", "Reviewer")
+        self.result("join", "room/ui", "app:hud")
+        lines = self.cli("send", "@room", "pull main").stdout.splitlines()
+        self.assertEqual([line.split(" | ")[0] for line in lines[:-1]], ["room/ui", "room/worker"])
+        self.assertTrue(all("kind=note" in line for line in lines[:-1]), lines)
+        self.assertEqual(lines[-1], "2 of 2 sent to @room as note.")
+        task = self.result("send", "@room:reviewer", "review it", "--kind", "task")
+        self.assertEqual(([e["to"] for e in task["results"]], task["kind"]), (["room/worker"], "task"))
+        self.assertEqual(self.result("send", "@room:nobody", "x", expected=1)["error"]["code"], "no_recipients")
+
+    def test_check_lists_headers_and_opens_one_message(self):
+        self.create_room_and_join()
+        self.result("join", "room/ui", "app:hud")
+        sent = self.result("send", "ui", "first line\nsecond line")
+        lines = self.cli("check", "--brief", "--self", "app:hud").stdout.splitlines()
+        self.assertTrue(lines[0].startswith("1 unread message(s) for room/ui, oldest first; none marked read."))
+        self.assertRegex(lines[1], rf"^{sent['dispatch_id']} \| task \| from room/lead \| \d+s ago \| 22 chars \| "
+                                   r"first line$")
+        opened = self.cli("check", "--id", sent["dispatch_id"], "--self", "app:hud").stdout
+        self.assertIn("first line\nsecond line", opened)
+        self.assertTrue(opened.endswith("0 unread message(s) left.\n"), opened)
+
     def test_an_application_sends_and_reads_its_mailbox(self):
         self.create_room_and_join()
         self.result("join", "room/worker", OTHER)
@@ -956,6 +995,8 @@ print(json.dumps({"candidates": [{"harness":"codex", "session":stage, "cwd":cwd,
         self.assertNotIn("--socket", managed)
 
     def test_bridge_pins_route_after_caller_process_dies(self):
+        # Membership changes would wait for the delivery the helper still holds; here they fail at once.
+        self.env["SESSION_DNS_ROUTING_WAIT"] = "0"
         self.create_room_and_join()
         self.result("join", "room/helper", OTHER)
         self.result("group", "create", "next", "--scope", self.other_scope)
@@ -1055,6 +1096,24 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         calls = self.read_log("bridge-calls.jsonl")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["argv"][3:5], ["--name", "自定 标题"])
+
+    def test_spawn_worktree_and_charter_in_text(self):
+        repository(self.scope)
+        self.create_room_and_join()
+        place = self.root / "repo.worktrees" / "room-worker"
+        shown = self.cli("spawn", "room/worker", "--role", "worker", "--worktree", "--prompt", "Go", "--no-notify")
+        self.assertIn(f"\nWorktree {place} | branch room/worker | created from HEAD\n", shown.stdout)
+        self.assertIn("\nCharter worker (session-dns charter room/worker)\n", shown.stdout)
+        new, send = self.read_log("bridge-calls.jsonl")
+        self.assertEqual(new["argv"][1:3], ["--cwd", str(place)])
+        self.assertIn("\nRe-read this any time with: session-dns charter\n\nGo", send["text"])
+        self.assertIn("| charter worker", self.cli("whoami", "--self", f"codex:{SPAWNED}").stdout.splitlines()[0])
+        self.assertTrue(self.cli("charter", "room/worker").stdout.startswith("You are a worker in this room."))
+        listed = self.cli("charter", "--list").stdout.splitlines()
+        self.assertEqual([line.split(" | ")[0] for line in listed], ["principal", "reviewer", "secretary", "worker"])
+        self.assertEqual(self.cli("charter", "room/lead").stdout, "room/lead has no charter.\n")
+        self.cli("charter", "room/lead", "--list", expected=2)
+        self.cli("spawn", "room/x", "--charter", "worker", "--charter-file", "f", expected=2)
 
     def test_cli_wait_and_spawn_send_wait_flags(self):
         self.create_room_and_join()

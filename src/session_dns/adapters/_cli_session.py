@@ -14,7 +14,7 @@ import uuid
 
 from ..models import Error
 from . import _cli_turn
-from .base import HarnessAdapter
+from .base import HarnessAdapter, child_environment
 
 
 REPORT_TIMEOUT = 5
@@ -73,8 +73,12 @@ class DetachedTurns(HarnessAdapter):
         raise NotImplementedError
 
     def _environment(self):
-        """The environment of the runner and the turn, or None to inherit this process's."""
-        return None
+        """The environment of the runner and the turn: this process's, without the caller's session."""
+        return child_environment()
+
+    def _turn_environment(self, record):
+        """The environment of one turn of a session, given what spawn recorded about it."""
+        return self._environment()
 
     def _check(self, session):
         """Raise when session cannot take a turn now."""
@@ -145,7 +149,7 @@ class DetachedTurns(HarnessAdapter):
                 [sys.executable, "-I", "-B", str(Path(_cli_turn.__file__).resolve()), str(self._states()), session,
                  *extra],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                pass_fds=(notice,) if notice is not None else (), env=self._environment(),
+                pass_fds=(notice,) if notice is not None else (), env=self._turn_environment(record),
             )
         except OSError as exc:
             raise Error("bridge_unavailable", f"Could not start the {self.label} turn runner.") from exc
@@ -182,11 +186,11 @@ class DetachedTurns(HarnessAdapter):
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         return self.state
 
-    def _run_once(self, argv, cwd, timeout, what):
-        """Run one CLI call to the end (spawn's first turn), in the turns' environment. Raises bridge_unavailable
-        when it cannot start; subprocess.TimeoutExpired is the caller's to report."""
+    def _run_once(self, argv, cwd, timeout, what, env=None):
+        """Run one CLI call to the end (spawn's first turn), in the turns' environment unless env is given.
+        Raises bridge_unavailable when it cannot start; subprocess.TimeoutExpired is the caller's to report."""
         try:
             return subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                                  timeout=timeout, check=False, env=self._environment())
+                                  timeout=timeout, check=False, env=self._environment() if env is None else env)
         except (OSError, ValueError) as exc:
             raise Error("bridge_unavailable", f"Could not execute {what}.") from exc

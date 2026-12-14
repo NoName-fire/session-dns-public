@@ -185,8 +185,10 @@ class ServiceTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(4))
                 self.error("dispatch_already_attempted", self.service.send, "worker", "go", "key")
-                self.error("routing_busy", self.service.join, "b/moved", "codex:worker", move=True)
-                self.error("routing_busy", self.service.group_archive, "a")
+                # A membership change waits for the delivery, here only briefly.
+                with patch.dict(os.environ, {"SESSION_DNS_ROUTING_WAIT": "0.1"}):
+                    self.error("routing_busy", self.service.join, "b/moved", "codex:worker", move=True)
+                    self.error("routing_busy", self.service.group_archive, "a")
                 self.assertEqual(self.service.checkin("in progress")["status_note"], "in progress")
             finally:
                 release.set()
@@ -194,6 +196,74 @@ class ServiceTests(unittest.TestCase):
         self.service.join("b/moved", "codex:worker", move=True)
         self.assertEqual(receipt["to_member_id"], self.worker["id"])
         self.assertInline(self.bridge.send, "worker", "go", receipt["dispatch_id"], "a/lead")
+
+    def test_membership_changes_wait_for_deliveries_in_progress(self):
+        def hold(seconds):
+            other = Service(self.config, self_ref="agy:lead")
+            try:
+                with other.store.routing():
+                    held.set()
+                    time.sleep(seconds)
+            finally:
+                other.close()
+        for change in (lambda: self.service.join("a/extra", "codex:extra"),
+                       lambda: self.service.set_parent("extra", "lead"),
+                       lambda: self.service.leave("extra")):
+            held = Event()
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(hold, 0.4)
+                self.assertTrue(held.wait(4))
+                started = time.monotonic()
+                change()
+                self.assertGreater(time.monotonic() - started, 0.2)
+        # The wait is bounded; 0 fails at once, as before.
+        for wait in ("0.1", "0"):
+            held = Event()
+            with ThreadPoolExecutor(1) as pool, patch.dict(os.environ, {"SESSION_DNS_ROUTING_WAIT": wait}):
+                pool.submit(hold, 0.6)
+                self.assertTrue(held.wait(4))
+                started = time.monotonic()
+                self.error("routing_busy", self.service.join, "a/extra", "codex:extra")
+                self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_a_spawn_that_cannot_register_says_how_to_claim_the_session(self):
+        held, release = Event(), Event()
+        def busy():
+            other = Service(self.config, self_ref="agy:lead")
+            try:
+                with other.store.routing():
+                    held.set()
+                    release.wait(10)
+            finally:
+                other.close()
+        with ThreadPoolExecutor(1) as pool, patch.dict(os.environ, {"SESSION_DNS_ROUTING_WAIT": "0.1"}):
+            pool.submit(busy)
+            self.assertTrue(held.wait(4))
+            try:
+                failure = self.error("spawn_registration_failed", self.service.spawn, "a/new", role="Fixer",
+                                     model="m1", prompt="go", notify=False)
+            finally:
+                release.set()
+        join = f"session-dns join a/new codex:new-id --role Fixer --model m1 --parent a/lead"
+        self.assertEqual(failure["claim"], [join])
+        self.bridge.send.assert_not_called()
+        # The reservation is released, so the one command is enough.
+        self.assertEqual(self.service.group_show("a")["reservations"], [])
+        claimed = self.service.join("a/new", "codex:new-id", role="Fixer", model="m1", parent="a/lead")
+        self.assertEqual(claimed["spawned_by"], self.lead["id"])
+        # A parent in another room is claimed with --cross-group.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "other-id"}
+        held.clear()
+        release.clear()
+        with ThreadPoolExecutor(1) as pool, patch.dict(os.environ, {"SESSION_DNS_ROUTING_WAIT": "0"}):
+            pool.submit(busy)
+            self.assertTrue(held.wait(4))
+            try:
+                failure = self.error("spawn_registration_failed", self.service.spawn, "b/new", parent="a/lead",
+                                     cross_group=True, notify=False)
+            finally:
+                release.set()
+        self.assertEqual(failure["claim"], ["session-dns join b/new codex:other-id --parent a/lead --cross-group"])
 
     def test_uncertain_dispatch_preserves_ids(self):
         self.bridge.send.side_effect = Error("timeout", "no ack", unconfirmed=True, receipt={"clientUserMessageId": "m"})

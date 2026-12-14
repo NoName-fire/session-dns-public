@@ -1,12 +1,15 @@
 """Where a session works and how to bring it back in front of the person.
 
-`tree --live` gives each local member a `project` ({cwd, branch, repo, home, home_repo}) and an `open` plan
+`tree --live` gives each local member a `project` ({cwd, branch, repo, worktree, home, home_repo}) and an `open` plan
 ({kind, app, url, reason}); `session-dns open REF` carries the plan out. Everything here is read-only
 except that one final step: it reads the registry, the harness's own session records and one local
 `git rev-parse` per folder, and never runs a network command.
 
 cwd is the latest folder the session's record shows; home is the folder it was started in, which does not move
-when the session changes directory, so a consumer can group sessions by home_repo:
+when the session changes directory, so a consumer can group sessions by home_repo. repo is the name of the
+repository's main working tree, the same in each of its linked worktrees (for a repository whose git folder is
+elsewhere, the git folder's name without .git); worktree says whether cwd is in a linked one (spawn --worktree
+makes them):
 - a session session-dns spawned: the folder spawn recorded (--cwd);
 - Claude Code: the desktop app's record of the session (its cwd), else the first cwd in the first 64 KiB of the
   transcript;
@@ -107,30 +110,45 @@ class Opening:
     # Project
 
     def project(self, cwd, home=None):
-        """{cwd, branch, repo, home, home_repo} for an absolute folder, or None. One git call per folder per run.
+        """{cwd, branch, repo, worktree, home, home_repo} for an absolute folder, or None. One git call per folder
+        per run.
 
         home is the folder the session started in; when it is not a known absolute folder it is cwd."""
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             return None
-        branch, repo = self._git_answer(cwd)
+        branch, repo, linked = self._git_answer(cwd)
         if not isinstance(home, str) or not os.path.isabs(home):
             home = cwd
-        return {"cwd": cwd, "branch": branch, "repo": repo, "home": home,
+        return {"cwd": cwd, "branch": branch, "repo": repo, "worktree": linked, "home": home,
                 "home_repo": repo if home == cwd else self._git_answer(home)[1]}
 
     def _git_answer(self, folder):
-        """(branch, repo) of a folder, each None when git cannot say."""
+        """(branch, repo, worktree) of a folder: each None when git cannot say, worktree True in a linked
+        worktree."""
         if folder not in self._branches:
-            branch = repo = None
+            branch = repo = linked = None
             if os.path.isdir(folder):
-                status, out = self.git(["git", "-C", folder, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel"],
-                                       GIT_TIMEOUT)
+                status, out = self.git(["git", "-C", folder, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel",
+                                        "--git-common-dir", "--git-dir"], GIT_TIMEOUT)
                 lines = out.splitlines() if status == 0 else []
                 if len(lines) >= 2:
                     # A detached HEAD has no branch.
                     branch = lines[0].strip() if lines[0].strip() not in ("", "HEAD") else None
-                    repo = os.path.basename(lines[1].strip().rstrip("/")) or None
-            self._branches[folder] = (branch, repo)
+                    top = lines[1].strip().rstrip("/")
+                    repo = os.path.basename(top) or None
+                if len(lines) >= 4 and repo:
+                    # Relative to folder when git prints them relative.
+                    common, own = (os.path.realpath(os.path.join(folder, line.strip())) for line in lines[2:4])
+                    linked = common != own
+                    name = os.path.basename(common)
+                    if name == ".git":
+                        # Every worktree names the repository after its main working tree.
+                        repo = os.path.basename(os.path.dirname(common)) or repo
+                    elif name:
+                        # The git folder is elsewhere (git init --separate-git-dir, a bare repository): no folder
+                        # records the main working tree, so every worktree takes the git folder's name.
+                        repo = (name[:-4] if name.endswith(".git") and len(name) > 4 else name) or repo
+            self._branches[folder] = (branch, repo, linked)
         return self._branches[folder]
 
     def first_cwd(self, path):

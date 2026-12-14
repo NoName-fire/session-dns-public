@@ -16,6 +16,7 @@ import uuid
 
 from ..models import Error
 from ._cli_session import DetachedTurns, result as _result
+from .base import child_environment
 
 
 DEFAULT_BUDGET = 5000
@@ -52,22 +53,21 @@ MAX_PROCESSES = 4096
 # values are Claude Code's own, unpublished: anything else, and a session no live process has open, says nothing.
 PROCESS_SOURCE = "claude-code.process"
 _PROCESS_STATES = {"busy": "live:running", "idle": "live:idle", "waiting": "live:blocked"}
-# Variables that tell a process which session runs it. A turn session-dns starts is a session of its own: it
-# must not inherit the caller's identity, or the identity, entry point and host connection (messaging socket and
-# its token, the desktop app's host session) of a Claude Code session that runs session-dns. CLAUDE_CODE_*
-# variables the owner set in settings.json come back from settings in the new session.
-_IDENTITY = frozenset(("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_PID",
-                       "CLAUDE_EFFORT"))
-_HOST_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_")
-
-
-def _child_environment(env):
-    return {key: value for key, value in env.items()
-            if key not in _IDENTITY and not key.startswith(_HOST_PREFIXES)}
-
-
 def _options(model, effort):
     return [*(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
+
+
+def _charter(record):
+    """The option that appends the member's charter to the system prompt, while its copy is there."""
+    path = record.get("charter")
+    return ["--append-system-prompt-file", path] if isinstance(path, str) and os.path.isfile(path) else []
+
+
+def _remove(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 class ClaudeAdapter(DetachedTurns):
@@ -78,6 +78,9 @@ class ClaudeAdapter(DetachedTurns):
     harness = "claude"
     label = "Claude Code"
     supports_spawn = True
+    # spawn takes the member's charter and every turn appends it to the system prompt (--append-system-prompt-file),
+    # so it survives compaction.
+    durable_charter = True
     # A turn's processes do not inherit the lock: hooks and MCP servers may leave daemons that outlive the turn.
     share_lock = False
 
@@ -126,7 +129,8 @@ class ClaudeAdapter(DetachedTurns):
         return {"state": state, "source": PROCESS_SOURCE, "reason": reason + "."}
 
     def spawn(
-        self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None
+        self, cwd: str, model: Optional[str] = None, effort: Optional[str] = None, *, name: Optional[str] = None,
+        charter: Optional[str] = None,
     ) -> dict:
         executable = self._executable()
         # The ID is chosen here, so a spawn that times out still names the session it may have created.
@@ -134,9 +138,20 @@ class ClaudeAdapter(DetachedTurns):
         named = f' as "{name}"' if name else ""
         prompt = (f"This session was created by session-dns{named}. "
                   "Its task arrives in the next message; reply READY only.")
-        argv = [executable, "-p", "--session-id", session, *_options(model, effort), *(["-n", name] if name else []),
-                "--output-format", "json", "--", prompt]
         record = {"cwd": cwd, "model": model, "effort": effort}
+        if charter:
+            # The session's own copy: turns read it from here whatever happens to the file spawn was given.
+            try:
+                path = self._states() / f"{session}.charter.md"
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with open(descriptor, "w", encoding="utf-8") as file:
+                    file.write(charter.rstrip("\n") + "\n")
+            except OSError as exc:
+                raise Error("bridge_unavailable", f"Could not write the session's charter beside the registry: "
+                            f"{exc.strerror or exc}. No session was created.") from exc
+            record["charter"] = str(path)
+        argv = [executable, "-p", "--session-id", session, *_options(model, effort), *(["-n", name] if name else []),
+                *_charter(record), "--output-format", "json", "--", prompt]
         try:
             done = self._run_once(argv, cwd, SPAWN_TIMEOUT, "claude")
         except subprocess.TimeoutExpired as exc:
@@ -151,6 +166,8 @@ class ClaudeAdapter(DetachedTurns):
             created = _exists(session)
             if created:
                 self._write_record(session, record)
+            elif charter:
+                _remove(record["charter"])
             raise Error("bridge_failed", str(message), **({"receipt": {"threadId": session}} if created else {}))
         # Later turns run with the directory, model and effort the session was created with.
         self._write_record(session, record)
@@ -176,10 +193,10 @@ class ClaudeAdapter(DetachedTurns):
 
     def _turn(self, session, record):
         return [self._executable(), "-p", "--resume", session, *_options(record.get("model"), record.get("effort")),
-                "--output-format", "json", "--", ""]
+                *_charter(record), "--output-format", "json", "--", ""]
 
     def _environment(self):
-        return _child_environment(os.environ)
+        return child_environment()
 
     def _check(self, session):
         self._executable()

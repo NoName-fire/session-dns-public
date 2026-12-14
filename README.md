@@ -61,9 +61,9 @@ session-dns dispatches
 - **自动选择**：`send` 默认 `--form auto`。目标支持排队、正文不超过 4000 个字符且没有未读的 `wake` 信件时用 `inline`，否则用 `wake`。不能排队的目标（如 Claude Code）只要有宿主能定位，`task` 也能经宿主送达；既不能排队也没有宿主可以唤醒时，`task` 仍报 `unsupported_send`，可显式加 `--form wake` 留信；`question` 和系统生成的回复、汇报直接留信。
 - **安静的便条**：`--kind note` 从不提示、从不开启回合，总是存为 `form=wake`、`stored`，计入 `unread`，收件人下次 `check` 时读到。不需要对方处理的近况用 `note`，需要回答或处理的用 `question` 或 `task`。
 - **合并提示**：目标已有提示送达但仍未读的信件时，新的 `wake` 信件只入库不再提示，加 `--rewake` 强制再提示一次。`nudge REF` 为有未读信件的目标补发提示。
-- **收信与回复**：`check` 返回调用者未读的 `wake` 信件并标为已读，`--peek` 只看不标。每条信件附带回复命令。`reply ID TEXT` 把回复发给原发件人，不需要 `--cross-group`。`inbox` 列出收件或 `--sent` 发件，不改变已读状态。
+- **收信与回复**：`check` 返回调用者未读的 `wake` 信件并标为已读，`--peek` 只看不标；`check --brief` 每封一行只列信头，`check --id ID` 只读并标记那一封。`send @ROOM` 或 `send @ROOM:ROLE` 给房间（或某个角色）每人一封便条，任务和问题须显式写 `--kind`。每条信件附带回复命令。`reply ID TEXT` 把回复发给原发件人，不需要 `--cross-group`。`inbox` 列出收件或 `--sent` 发件，不改变已读状态。
 - **派生关系**：`spawn` 记录由哪个成员拉起，`tree` 按这一关系显示活动成员的树。
-- **完工通知**：子会话用 `report --done '<摘要>'` 或 `--failed` 签到并通知交给它工作的会话：拉起之后有别的会话发来任务或问题时发给最新那条的发件人，否则发给拉起者。有身份的会话发出的 `inline` 任务（包括 `spawn` 的首条任务）开头带一行说明消息 ID、发件人、回复命令和汇报命令。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启，`reply` 回答自己拉起的会话的问题或汇报时默认开启：命令返回后由一个脱离终端的监督进程等待目标停下，若目标没有用 `report` 汇报或回复这条消息，就给发件人留一封 `settled` 信件，写明谁停了、观察到的状态、消息是否仍未读和最后一条可见消息（无论由 harness 还是前端判定结束）。harness 不能报告实时状态时（如 Claude Code），监督进程改为通过显示该会话的 Herdr 窗格或 Orca 终端观察。无法观察时只发一封信说明无法观察、不会再有停下通知以及如何自己查看；目标停在审批或问题时发一封提醒后继续观察。投递结果不明时监督进程照样启动；`--wait` 只在真正看到结束时才不再启动监督进程。监督进程的日志在注册库同目录的 `watch/` 下。
+- **完工通知**：子会话用 `report --done '<摘要>'` 或 `--failed` 签到并通知交给它工作的会话：依次是 `--to`（或 `--to parent`）、最新一条还没汇报过的任务的发件人（spawn 的首条任务有上级时算上级的）、最新一条没回答的问题的发件人、上级；收件人不是上级时上级另收到一行便条，谁都没有时汇报只记下、不算失败。有身份的会话发出的 `inline` 任务（包括 `spawn` 的首条任务）开头带一行说明消息 ID、发件人、回复命令和汇报命令。`spawn` 在调用者有身份时默认 `--notify`，`send --notify` 需显式开启，`reply` 回答自己拉起的会话的问题或汇报时默认开启：命令返回后由一个脱离终端的监督进程等待目标停下，若目标没有用 `report` 汇报或回复这条消息，就给发件人留一封 `settled` 信件，写明谁停了、观察到的状态、消息是否仍未读和最后一条可见消息（无论由 harness 还是前端判定结束）。harness 不能报告实时状态时（如 Claude Code），监督进程改为通过显示该会话的 Herdr 窗格或 Orca 终端观察。无法观察时只发一封信说明无法观察、不会再有停下通知以及如何自己查看；目标停在审批或问题时发一封提醒后继续观察。投递结果不明时监督进程照样启动；`--wait` 只在真正看到结束时才不再启动监督进程。监督进程的日志在注册库同目录的 `watch/` 下。
 
 - **Codex 未读标记**：session-dns 开启的回合正常结束后，经 Codex App Server 把线程标为已读；主人开启的、失败的、仍在运行或等待回答的回合保持未读。`wait` 和监督进程自己标记，其余投递由每个目标一个的后台进程跟到回合结束再标（日志 `watch/read-*.log`）。`mark-read REF` 手动按同样规则标记，`SESSION_DNS_MARK_READ=0` 全部关闭。细节见 [宿主与模型](skill/references/harnesses.md)。
 
@@ -92,7 +92,11 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 `tree` 的每个节点显示 `shown`（前端名加窗格或终端）和未读数，末行提示用 `session-dns read <ref> --outline` 看某个节点的提纲，再用 `--first N` 或 `--from INDEX` 读。`tree --watch [SECONDS]`（默认 3 秒）原地重绘直到按 Ctrl-C，不经过分页器，可在普通终端或弹出窗格中使用，也可与 `--live` 合用。
 
-`tree --subagents` 在每个本机成员下列出它拉起的子代理（Claude Code 的 `subagents/agent-*.jsonl`，Codex 状态库里的派生线程），只读宿主自己的记录：名称、类型、模型、`running`/`done`/`unknown` 状态和最后一段文字，最多 20 个。子代理不是成员，不能发消息。不加这个选项时不读任何额外记录。
+`tree --subagents` 在每个本机成员下列出它拉起的子代理以及子代理再拉起的子代理（Claude Code 的 `subagents/agent-*.jsonl`，Codex 状态库里的派生线程，agy 会话摘要库里的子会话），只读宿主自己的记录：名称、类型、模型、`running`/`done`/`unknown` 状态、层数和最后一段文字，最多 20 个。子代理不是成员，不能发消息。不加这个选项时不读任何额外记录。
+
+## 团队
+
+`spawn --worktree` 让成员在自己的 git worktree 和分支（`<room>/<alias>`）里工作；`--role worker|principal|secretary|reviewer` 自动附上该角色的章程，`session-dns charter` 随时重读。`staff MANIFEST` 按一份 JSON 清单一次建好多层团队（principal、各 harness 的 worker、独立的 secretary），可重复运行；`digest @ROOM` 给出只读的证据包（谁在等谁、谁停滞、哪些汇报有可核对的文件或提交）；`audit ROOM` 写下证据包，在秘书别名上新开一个会话按合约审计并写 `report.md`。何时审计由你安排。做法见 [团队](skill/references/teams.md)。
 
 ## 其他机器
 
@@ -121,10 +125,11 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 身份与状态 | `whoami [--live]`、`status [REF\|@GROUP] [--live]`、`checkin NOTE [--handoff TEXT]` |
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
 | 查阅 | `resolve REF`、`read REF [--outline\|--compactions\|--first N\|--from INDEX [--count N]\|--last N] [--pages K] [--budget-chars N]`、`search REF QUERY`、`search @GROUP QUERY`。`REF` 可写成 `MACHINE:REF` 读其他机器上的会话。截断页末行是 `Next: session-dns read …`，原样运行即得下一页 |
-| 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE]` |
-| 投递 | `send REF TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
-| 信箱 | `check [--peek]`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
-| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`open REF [--print]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF]`、`spawn ... [--notify\|--no-notify]` |
+| 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy\|claude] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE] [--worktree [PATH] [--base REV]] [--charter NAME\|none\|--charter-file FILE]` |
+| 团队 | `staff MANIFEST\|- [--dry-run] [--jobs N]`、`staff --template`、`digest REF\|@GROUP [--since TIME] [--out FILE]`、`audit GROUP [--wait] [--dry-run]`、`charter [REF]` |
+| 投递 | `send REF TEXT`、`send @GROUP[:ROLE] TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
+| 信箱 | `check [--peek]`、`check --brief`、`check --id ID`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
+| 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`open REF [--print]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF\|parent]`、`spawn ... [--notify\|--no-notify]` |
 | 等待 | `wait REF [REF ...] [--all\|--any]`、`wait @GROUP`。支持原生 ID |
 | 已读 | `mark-read REF [REF ...]`、`mark-read @GROUP`：session-dns 开启的未读回合都已完成时把 Codex 线程标为已读 |
 | 对账 | `dispatches`、`group show NAME`、`spawn-cancel GROUP/ALIAS --token TOKEN` |

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude import write_dialogue  # noqa: E402
 from test_hosts import FAKE_HERDR, agent  # noqa: E402
 from test_herdr_front import FAKE_HERDR as FRONT_HERDR  # noqa: E402
+from test_opening import git, repository  # noqa: E402
 
 CLI = [sys.executable, str(ROOT / "bin/session-dns")]
 IDENTITY = ("CODEX_THREAD_ID", "DSH_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
@@ -383,7 +384,12 @@ class MailTests(RemoteCase):
         self.assertEqual(as_json["roots"][0]["ref"], "room/worker")
         missing = self.alpha_cli("on", "beta", "--", "resolve", "room/nobody", expected=1)
         self.assertIn("member_not_found", missing.stderr)
-        for args in (["send", "room/worker", "x"], ["machine", "list"], ["check"], []):
+        # The read-only team commands run there too; a digest's --out would write there, so it is refused.
+        self.assertIn("room/worker has no charter.", self.alpha_cli("on", "beta", "--", "charter", "room/worker").stdout)
+        pack = json.loads(self.alpha_cli("on", "beta", "--", "digest", "@room", "--no-live", "--json").stdout)
+        self.assertEqual(pack["members"][0]["ref"], "room/worker")
+        for args in (["send", "room/worker", "x"], ["machine", "list"], ["check"], [],
+                     ["digest", "@room", "--out", "/tmp/x.md"], ["digest", "@room", "--out=x.json"]):
             refused = self.alpha_cli("--json", "on", "beta", "--", *args, expected=1)
             self.assertEqual(json.loads(refused.stdout)["error"]["code"], "not_remote_readable")
         self.assertIn("not_remote_readable", self.alpha_cli("on", "beta", "--", "join", "x/y", expected=1).stderr)
@@ -503,6 +509,64 @@ class RemoteSpawnTests(RemoteCase):
         self.error("invalid_argument", self.lead.spawn, "home/x", harness="dsh", prompt="x", idempotency_key="k")
         self.beta("spawn", "room/x", "--harness", "dsh", "--prompt", "x", "--from-host", "beta-host", expected=1)
 
+    def test_worktree_and_charter_are_made_there(self):
+        repository(self.path / "work")
+        self.ssh_calls()
+        result, _ = self.spawn(role="worker", worktree=True, base="main", charter="reviewer", notify=False)
+        call = self.ssh_calls()[-1][-1]
+        for part in ("--role=worker", "--base=main", "--charter=reviewer", "--worktree "):
+            self.assertIn(part, call)
+        place = self.path / "work.worktrees" / "room-helper"
+        self.assertEqual((result["worktree"]["path"], result["worktree"]["branch"], result["worktree"]["created"]),
+                         (str(place), "room/helper", True))
+        self.assertEqual(result["charter"], "reviewer")
+        self.assertEqual(git(place, "rev-parse", "--abbrev-ref", "HEAD"), "room/helper")
+        given = self.beta("charter", "room/helper")
+        self.assertEqual((given["charter"], given["source"]), ("reviewer", "spawn"))
+        # A path travels as a path there; a charter file here does not travel.
+        self.spawn("beta:room/other", worktree=str(self.path / "there"), notify=False)
+        self.assertIn(f"--worktree={self.path / 'there'}", self.ssh_calls()[-1][-1])
+        refused = self.error("invalid_argument", self.lead.spawn, "beta:room/x", harness="dsh", prompt="x",
+                             charter_file=str(self.path / "own.md"))
+        self.assertIn("run the spawn on beta itself", refused.message)
+        self.assertNotIn("session-dns on", refused.message)
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_the_warnings_of_a_spawn_there_reach_the_caller(self):
+        # That machine cannot keep the charter copy beside its registry: the spawn succeeds with a warning.
+        (self.path / "members").write_text("not a folder", encoding="utf-8")
+        result, _ = self.spawn(role="worker", notify=False)
+        self.assertEqual(result["spawn"], "created")
+        warning, = result["warnings"]
+        self.assertIn("The charter copy for session-dns charter was not kept", warning)
+
+    def test_a_same_key_replay_returns_the_warnings_of_the_first_result(self):
+        (self.path / "members").write_text("not a folder", encoding="utf-8")
+        first, _ = self.spawn(role="worker", idempotency_key="w1", notify=False)
+        warning, = first["warnings"]
+        # Answered here without asking again.
+        self.ssh_calls()
+        again, _ = self.spawn(role="worker", idempotency_key="w1", notify=False)
+        self.assertEqual((again["spawn"], again["warnings"]), ("deduplicated", [warning]))
+        self.assertEqual(self.ssh_calls(), [])
+        # Here the answer was lost, so the retry asks there: that machine's replay carries them too.
+        with sqlite3.connect(self.path / "alpha.sqlite3") as db:
+            db.execute("UPDATE dispatches SET delivery_status='unknown' WHERE idempotency_key='w1'")
+        (self.path / "spawn-warnings").rename(self.path / "kept-elsewhere")
+        (self.path / "spawn-warnings").mkdir()
+        for kept in (self.path / "kept-elsewhere").iterdir():
+            if json.loads(kept.read_text(encoding="utf-8"))["key"] != "w1":
+                kept.rename(self.path / "spawn-warnings" / kept.name)
+        third, _ = self.spawn(role="worker", idempotency_key="w1", notify=False)
+        self.assertEqual(len(self.ssh_calls()), 1)
+        self.assertEqual((third["spawn"], third["warnings"]), ("deduplicated", [warning]))
+        self.assertEqual(self.created(), 1)
+        # A replay of a spawn that had none carries none.
+        (self.path / "members").unlink()
+        clean, _ = self.spawn("beta:room/other", idempotency_key="w2", notify=False)
+        self.assertNotIn("warnings", clean)
+        self.assertNotIn("warnings", self.spawn("beta:room/other", idempotency_key="w2", notify=False)[0])
+
     def test_an_older_session_dns_there_is_named_not_a_traceback(self):
         old = self.executable("old-session-dns", "import json, sys\nif any(a.startswith('--from-host') for a in "
                                                   "sys.argv):\n    print(json.dumps({'error': {'code': 'usage_error', "
@@ -513,6 +577,23 @@ class RemoteSpawnTests(RemoteCase):
                            prompt="x", notify=False)
         self.assertIn("old runs a session-dns that cannot create sessions for another machine", error.message)
         self.assertEqual(self.lead.dispatches()["dispatches"], [])
+
+    def test_team_options_need_the_teams_feature_there(self):
+        # A build with remote spawn but from before this round: its version lacks teams.
+        older = self.executable("older-session-dns", "import json, sys\nif sys.argv[1:2] == ['version']:\n"
+                                "    print(json.dumps({'host': 'beta-host', 'schema': 4, 'features': ['mailbox', "
+                                "'remote-send', 'outbox', 'remote-spawn']}))\nelse:\n    sys.exit(9)\n")
+        self.lead.machine_add("older", "beta-dest", older)
+        self.ssh_calls()
+        for options in ({"worktree": True}, {"worktree": "/srv/x", "base": "main"}, {"charter": "worker"}):
+            error = self.error("remote_spawn_unsupported", self.lead.spawn, "older:room/helper", harness="dsh",
+                               prompt="x", notify=False, **options)
+            self.assertIn("older runs a session-dns without the teams feature", error.message)
+            self.assertIn("--worktree" if "worktree" in options else "--charter", error.message)
+        # Only the version was asked; nothing was spawned or recorded.
+        self.assertEqual([call[-1].split()[-2:] for call in self.ssh_calls()], [["version", "--json"]] * 3)
+        self.assertEqual(self.lead.dispatches()["dispatches"], [])
+        self.assertIn("teams", self.lead.version()["features"])
 
     def test_front_herdr_is_asked_of_the_herdr_there(self):
         self.beta_env.update(SESSION_DNS_HOSTS="herdr", SESSION_DNS_HERDR=self.executable("herdr", FRONT_HERDR),
@@ -621,8 +702,9 @@ class FollowTests(RemoteCase):
         self.assertEqual([(e["dispatch_id"], e["state"]) for e in result["ended"]],
                          [(added[0]["dispatch_id"], "idle")])
         self.assertEqual(self.lead._open_remote("beta"), [])
+        # The report names the sender of the open task, so it is bound to that task.
         self.assertEqual([m["reply_to"] for m in self.lead.check()["messages"]],
-                         [None, added[0]["dispatch_id"]])
+                         [first["dispatch_id"], added[0]["dispatch_id"]])
         self.assertNotEqual(first["dispatch_id"], added[0]["dispatch_id"])
 
     def downgrade(self):

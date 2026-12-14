@@ -113,19 +113,34 @@ def start(host, session, group, alias, cwd, harness="claude", model=None, effort
         try:
             created = adapter.create(cwd, model=model, effort=effort, name=name or f"{group}/{alias}")
         except Error as exc:
-            raise failed("front_failed", f"Codex could not create the thread ({exc.code}): {exc.message} "
-                         "Nothing was opened or registered.") from exc
+            # The bridge may have created the thread and then failed a later step (naming it, or confirming): the
+            # start receipt goes on, so spawn keeps what the thread works in and says how to claim it.
+            receipt = exc.details.get("receipt") if isinstance(exc.details.get("receipt"), dict) else {}
+            started = {key: exc.details[key] for key in ("receipt", "unconfirmed") if key in exc.details}
+            if receipt.get("threadId"):
+                started["native"] = f"{harness}:{receipt['threadId']}"
+            outcome = (f"The thread {receipt['threadId']} was created; no pane was opened and nothing was registered."
+                       if receipt.get("threadId") else
+                       "The thread may exist; no pane was opened and nothing was registered."
+                       if exc.details.get("unconfirmed") else "Nothing was opened or registered.")
+            raise failed("front_failed", f"Codex could not create the thread ({exc.code}): {exc.message} {outcome}",
+                         **started) from exc
         thread = created["threadId"]
+        # The thread exists from here on: a later failure names it, so spawn keeps what the thread works in and
+        # says how to claim the thread.
+        made = {"native": f"{harness}:{thread}"}
+        kept = f" The Codex thread {thread} was created and is kept."
         native_args = ["resume", thread, "--no-daemon", *(["-m", model] if model else []),
                        *(["-c", f"model_reasoning_effort={effort}"] if effort else [])]
     else:
         thread = str(uuid.uuid4())
+        made, kept = {}, ""
         native_args = ["--session-id", thread, *(["--model", model] if model else []),
                        *(["--effort", effort] if effort else []), "-n", name or f"{group}/{alias}"]
     env = [item for variable in _IDENTITY for item in ("--env", f"{variable}=")]
     status, listing, code = herdr("workspace", "list")
     if status != 0:
-        raise failed("front_failed", f"herdr workspace list failed ({code or status}).")
+        raise failed("front_failed", f"herdr workspace list failed ({code or status}).{kept}", **made)
     found = next((item for item in listing.get("workspaces") or []
                   if isinstance(item, dict) and item.get("label") == label), None)
     if found:
@@ -137,7 +152,7 @@ def start(host, session, group, alias, cwd, harness="claude", model=None, effort
     tab = (created.get("tab") or {}).get("tab_id")
     if status != 0 or not pane:
         raise failed("front_failed", f"Herdr could not create a {'tab' if found else 'workspace'} for "
-                     f"{group}/{alias} ({code or status}).")
+                     f"{group}/{alias} ({code or status}).{kept}", **made)
     if not found and tab:
         # A new workspace comes with one tab: name it after the member, as later tabs are.
         herdr("tab", "rename", tab, alias)
@@ -164,7 +179,7 @@ def start(host, session, group, alias, cwd, harness="claude", model=None, effort
     if code == "agent_not_ready":
         raise failed("front_not_ready", f"{harness} in the new Herdr pane is waiting at a prompt during startup, "
                      f"for example folder trust. session-dns answers no prompts and registered nothing. {look} "
-                     f"Once it is ready, register it with session-dns join {group}/{alias} {native}.",
+                     "Once it is ready, register it with the commands that follow.",
                      pane_id=pane, agent=agent, native=native)
     if status is None:
         raise failed("front_failed", f"{harness} did not become ready in the new Herdr pane in time; nothing "
@@ -173,7 +188,7 @@ def start(host, session, group, alias, cwd, harness="claude", model=None, effort
         # The shell never reached its prompt: the pane shows nothing worth keeping.
         herdr("tab", "close", tab)
         raise failed("front_failed", "The new Herdr pane's shell did not reach its prompt; its tab was closed and "
-                     "nothing was registered.", agent=agent)
+                     f"nothing was registered.{kept}", agent=agent, **made)
     raise failed("front_failed", f"herdr agent start failed ({code or status}); nothing was registered. {look}",
                  pane_id=pane, agent=agent, native=native)
 

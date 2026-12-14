@@ -1,6 +1,7 @@
 import http.client
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 
 from ..models import Error
 from ._cli_session import DetachedTurns, locked as _locked, result as _result
+from .base import child_environment
 
 
 CONVERSATION_PATH = "/product.v1.ConversationService/GetConversation"
@@ -21,6 +23,10 @@ CONVERSATIONS = ".gemini/antigravity-cli/conversations"
 PRESENCE = ".gemini/antigravity-cli/presence"
 SPAWN_TIMEOUT = 180
 _CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+# Inside an ssh login agy on a desktop machine looks for its sign-in in a file store and fails; without these
+# variables it uses the desktop's own. A server needs them, so they are dropped only after such a failure.
+SSH_VARIABLES = ("SSH_CLIENT", "SSH_CONNECTION")
+_AUTHENTICATION = re.compile(r"authenticat", re.IGNORECASE)
 
 
 def _conversation_id(value):
@@ -51,6 +57,14 @@ def _loopback_addresses(address):
     if not host.is_loopback:
         raise ValueError("AGY language-server address must use loopback.")
     return (str(host),), url.port
+
+
+def _without_ssh(env):
+    return {key: value for key, value in env.items() if key not in SSH_VARIABLES}
+
+
+def _one_line(text):
+    return " ".join(str(text).split())[:200]
 
 
 class AgyAdapter(DetachedTurns):
@@ -90,20 +104,46 @@ class AgyAdapter(DetachedTurns):
         named = f' as "{name}"' if name else ""
         prompt = (f"This session was created by session-dns{named}. "
                   "Its task arrives in the next message; reply READY only.")
+        argv = [executable, *arguments(prompt, model, effort)]
+        done, result, conversation, message = self._create(argv, cwd)
+        warnings, without_ssh = [], False
+        if message is not None and _AUTHENTICATION.search(message) and any(v in os.environ for v in SSH_VARIABLES):
+            # Once, and only for this failure: an ssh login on a desktop machine hides the desktop's sign-in.
+            without_ssh = True
+            warnings.append(f"agy failed to authenticate ({_one_line(message)}) with {' and '.join(SSH_VARIABLES)} "
+                            "set, as in an ssh login; it was run again without them, and so are this "
+                            "conversation's later turns.")
+            done, result, conversation, message = self._create(argv, cwd, env=_without_ssh(child_environment()))
+        if message is not None:
+            details = {"receipt": {"threadId": conversation}} if conversation else {}
+            if warnings:
+                message += " (also after a retry without the ssh variables)"
+                details["warnings"] = warnings
+            raise Error("bridge_failed", message, **details)
+        # Later turns run with the directory, model and effort the conversation was created with.
+        record = {"cwd": cwd, "model": model, "effort": effort}
+        if without_ssh:
+            record["without_ssh"] = True
+        self._write_record(conversation, record)
+        return {"status": "created", "threadId": conversation, **({"model": model} if model else {}),
+                **({"warnings": warnings} if warnings else {})}
+
+    def _create(self, argv, cwd, env=None):
+        """Run the creating turn: (process, its JSON result, conversation ID or None, failure message or None)."""
         try:
-            done = self._run_once([executable, *arguments(prompt, model, effort)], cwd, SPAWN_TIMEOUT, "agy")
+            done = self._run_once(argv, cwd, SPAWN_TIMEOUT, "agy", env=env)
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", "agy did not finish creating the conversation.", unconfirmed=True) from exc
         result = _result(done.stdout)
         conversation = _conversation_id(result.get("conversation_id"))
+        message = None
         if done.returncode or result.get("status") != "SUCCESS" or not conversation:
-            message = (result.get("error") or (done.stderr or "").strip()[-300:]
-                       or f"agy exited with status {done.returncode}.")
-            details = {"receipt": {"threadId": conversation}} if conversation else {}
-            raise Error("bridge_failed", str(message), **details)
-        # Later turns run with the directory, model and effort the conversation was created with.
-        self._write_record(conversation, {"cwd": cwd, "model": model, "effort": effort})
-        return {"status": "created", "threadId": conversation, **({"model": model} if model else {})}
+            message = str(result.get("error") or (done.stderr or "").strip()[-300:]
+                          or f"agy exited with status {done.returncode}.")
+        return done, result, conversation, message
+
+    def _turn_environment(self, record):
+        return _without_ssh(child_environment()) if record.get("without_ssh") else self._environment()
 
     def send(self, native_id: str, text: str, *, routing_fd: Optional[int] = None) -> dict:
         conversation = _conversation_id(native_id)

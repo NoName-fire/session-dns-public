@@ -1,6 +1,26 @@
+import os
 from typing import Optional
 
+from .. import identity
 from ..models import Error
+
+# Variables that tell a process which session runs it, or where a front-end shows that session. A harness
+# process session-dns starts (a new session, a later turn, a bridge or app server that may start sessions) is
+# not the caller's session: it inherits none of them, so each session sees only the identity its own harness
+# gives it. CLAUDE_CODE_* also carries a Claude Code session's entry point and host connection (messaging socket
+# and its token, the desktop app's host session); variables the owner set in settings.json come back from
+# settings in a new Claude Code session.
+SESSION_VARIABLES = frozenset((*identity.SELF_VARIABLES, "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT"))
+SESSION_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_")
+
+
+def child_environment(env=None):
+    """env (default: this process's) without the variables that name the caller's session or its location."""
+    from ..hosts import HOSTS
+    env = os.environ if env is None else env
+    located = {variable for host in HOSTS.values() for variable in getattr(host, "ENV", {}).values()}
+    return {key: value for key, value in env.items()
+            if key not in SESSION_VARIABLES and key not in located and not key.startswith(SESSION_PREFIXES)}
 
 
 class HarnessAdapter:

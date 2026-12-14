@@ -4,7 +4,7 @@ from typing import Optional
 
 from ..identity import native
 from ..models import Error
-from .base import HarnessAdapter
+from .base import HarnessAdapter, child_environment
 
 
 _BRIDGE_TIMEOUT = 15
@@ -58,7 +58,7 @@ class DshAdapter(HarnessAdapter):
         try:
             result = subprocess.run(
                 argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                timeout=_PROBE_TIMEOUT + 2, check=False,
+                timeout=_PROBE_TIMEOUT + 2, check=False, env=child_environment(),
             )
         except subprocess.TimeoutExpired:
             return {"state": "unknown", "source": _SOURCE, "reason": "dsh-bridge status probe timed out."}
@@ -92,7 +92,7 @@ class DshAdapter(HarnessAdapter):
             argv.extend(("--socket", self.socket_path))
         try:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                                    timeout=timeout + 2, check=False)
+                                    timeout=timeout + 2, check=False, env=child_environment())
         except (subprocess.TimeoutExpired, OSError, ValueError, UnicodeDecodeError):
             return None
         receipt = _receipt_from(result.stdout) if not result.returncode else None
@@ -205,7 +205,7 @@ class DshAdapter(HarnessAdapter):
             result = subprocess.run(
                 argv, **stdin_options, capture_output=True, encoding="utf-8",
                 pass_fds=() if routing_fd is None else (routing_fd,),
-                timeout=_BRIDGE_TIMEOUT + 5, check=False,
+                timeout=_BRIDGE_TIMEOUT + 5, check=False, env=child_environment(),
             )
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", f"dsh-bridge {args[0]} timed out.", unconfirmed=True) from exc

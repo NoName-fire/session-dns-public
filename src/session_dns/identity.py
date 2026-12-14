@@ -13,6 +13,7 @@ PREFIXES = HARNESSES | {APP}
 # Each harness exports its native session ID to the commands it runs.
 _ENV = {"CODEX_THREAD_ID": "codex", "DSH_SESSION_ID": "dsh",
         "ANTIGRAVITY_CONVERSATION_ID": "agy", "CLAUDE_CODE_SESSION_ID": "claude"}
+SELF_VARIABLES = tuple(_ENV)
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}")
 _UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")

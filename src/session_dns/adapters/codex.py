@@ -12,7 +12,7 @@ from typing import Optional
 
 from ..models import Error
 from ._codex_rpc import AppServerRpc, ProtocolError, RpcError
-from .base import HarnessAdapter
+from .base import HarnessAdapter, child_environment
 
 
 _THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
@@ -336,7 +336,7 @@ def _running(cli, codex_home, env):
     try:
         done = subprocess.run([cli, "app-server", "daemon", "version"], stdin=subprocess.DEVNULL,
                               capture_output=True, encoding="utf-8", timeout=_DAEMON_VERSION_TIMEOUT, check=False,
-                              env={**env, "CODEX_HOME": str(codex_home)})
+                              env={**child_environment(env), "CODEX_HOME": str(codex_home)})
         info = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -433,7 +433,7 @@ def _update_daemon(cli, codex_home, socket_path, before):
     try:
         done = subprocess.run([cli, "app-server", "daemon", "update", "--from-cli", "--yes"],
                               stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                              timeout=_UPDATE_TIMEOUT, check=False)
+                              timeout=_UPDATE_TIMEOUT, check=False, env=child_environment())
     except (OSError, ValueError, subprocess.SubprocessError):
         return "codex app-server daemon update could not run"
     if done.returncode:
@@ -660,7 +660,7 @@ class CodexAdapter(HarnessAdapter):
         try:
             server = subprocess.Popen([cli, "app-server", "--listen", f"unix://{path}"], cwd=cwd,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                      start_new_session=True)
+                                      start_new_session=True, env=child_environment())
         except OSError as exc:
             shutil.rmtree(folder, ignore_errors=True)
             raise Error("bridge_unavailable", "Could not start a private Codex App Server.") from exc
@@ -727,7 +727,7 @@ class CodexAdapter(HarnessAdapter):
             result = subprocess.run(
                 argv, **stdin_options, capture_output=True, encoding="utf-8",
                 pass_fds=() if routing_fd is None else (routing_fd,),
-                timeout=_BRIDGE_TIMEOUT + 5, check=False,
+                timeout=_BRIDGE_TIMEOUT + 5, check=False, env=child_environment(),
             )
         except subprocess.TimeoutExpired as exc:
             raise Error("bridge_timeout", f"codex-bridge {args[0]} timed out.", unconfirmed=True) from exc

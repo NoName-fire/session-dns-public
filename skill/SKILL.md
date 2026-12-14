@@ -24,6 +24,7 @@ session-dns 给每个会话一个地址，把消息送到对方的回合边界�
 | 看对方做了什么 | `session-dns read <地址> --last 3` |
 | 不清楚自己的地址和队友 | `session-dns whoami` |
 | 记录谁向谁汇报，查看整个团队 | `session-dns parent <地址> <上级>`（登记时用 `join --parent`），`session-dns tree [--live]` |
+| 一次编制一个团队（principal、worker、秘书），或给运行中的项目加一个 principal | `session-dns staff <清单> --dry-run`，确认后去掉 `--dry-run`；先读[多级团队](references/teams.md) |
 
 `send` 的三种消息：默认是任务；`--kind question` 要对方答复；`--kind note` 只告知，不提示也不开启回合。文本紧跟地址，选项写在后面；长内容用 `--task-file <文件>`。
 
@@ -41,5 +42,6 @@ session-dns 给每个会话一个地址，把消息送到对方的回合边界�
 |---|---|
 | 一条命令的参数和例子 | `session-dns <命令> --help` |
 | 选宿主和模型；各宿主能做什么、消息怎样到达、未读标记 | [宿主与模型](references/harnesses.md) |
+| 带队或编制团队：角色、清单、成员间怎样说话、worktree、契约与看板、审计与秘书报告 | [多级团队](references/teams.md) |
 | 房间、登记、信箱、其他机器等全部命令 | [命令参考](references/commands.md) |
 | 回执状态、幂等、超时后的核对与恢复 | [投递语义](references/semantics.md) |

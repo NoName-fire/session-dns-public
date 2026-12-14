@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from session_dns.adapters import SessionView, adapters_for, claude
 from session_dns.config import Config
 from session_dns.models import Error
+from test_opening import git, repository  # noqa: E402
 
 
 def write_fixture(projects, session, project="-offline-example"):
@@ -479,6 +480,37 @@ class ClaudeTurnTests(ClaudeTurnCase):
         self.spawn()
         self.assertNotIn("-n", self.calls()[-1]["argv"])
 
+    def test_a_charter_is_appended_to_the_system_prompt_of_every_turn(self):
+        session = self.spawn(charter="Be brief.")["threadId"]
+        path = self.state / f"{session}.charter.md"
+        created, = self.calls()
+        self.assertEqual(created["argv"][created["argv"].index("--append-system-prompt-file") + 1], str(path))
+        self.assertEqual(path.read_text(encoding="utf-8"), "Be brief.\n")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(json.loads((self.state / f"{session}.json").read_text())["charter"], str(path))
+        # Every later turn passes it again: after a compaction the system prompt is rendered anew.
+        self.adapter.send(session, "first")
+        self.until(lambda: len(self.calls()) == 2, "the turn did not run")
+        self.settle(session)
+        self.assertEqual(self.calls()[-1]["argv"], ["-p", "--resume", session, "--append-system-prompt-file",
+                                                    str(path), "--output-format", "json", "--", "first"])
+        # Without its copy a turn still runs, without the option.
+        path.unlink()
+        self.adapter.send(session, "second")
+        self.until(lambda: len(self.calls()) == 3, "the turn did not run")
+        self.settle(session)
+        self.assertNotIn("--append-system-prompt-file", self.calls()[-1]["argv"])
+        # A spawn that created no session leaves no copy behind.
+        os.environ["FAKE_CLAUDE_FAIL_EARLY"] = "1"
+        self.error("bridge_failed", self.spawn, charter="Be brief.")
+        self.assertEqual(sorted(self.state.glob("*.charter.md")), [])
+
+    def test_a_charter_that_cannot_be_written_creates_no_session(self):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text("not a folder", encoding="utf-8")
+        self.assertIn("No session was created", self.error("bridge_unavailable", self.spawn, charter="x").message)
+        self.assertEqual(self.calls(), [])
+
     def test_turns_queue_in_order_with_the_recorded_options(self):
         session = self.spawn(model="haiku")["threadId"]
         os.environ["FAKE_CLAUDE_SLEEP"] = "1"
@@ -739,6 +771,41 @@ class ClaudeCliTests(ClaudeTurnCase):
         self.until(lambda: not (self.state / f"{session}.notice").exists(), "the notice runner did not finish")
         self.until(lambda: "No notice was due" in (self.state / f"{session}.log").read_text(), "no log line")
         self.assertEqual(len(self.calls()), turns)
+
+    def test_spawn_in_a_worktree_with_the_role_charter(self):
+        repository(self.cwd)
+        self.cli("group", "create", "room", "--scope", self.cwd)
+        place = self.root / "project.worktrees" / "room-worker"
+        spawned = self.cli("spawn", "room/worker", "--harness", "claude", "--role", "worker", "--worktree", "--base",
+                           "main", "--prompt", "Check the fixture", "--wait", "--interval", "0.2")
+        session = spawned["member"]["native_id"]
+        self.assertEqual((spawned["worktree"]["path"], spawned["worktree"]["branch"], spawned["worktree"]["created"]),
+                         (str(place), "room/worker", True))
+        self.assertEqual(spawned["charter"], "worker")
+        created, first = self.calls()
+        self.assertEqual((created["cwd"], first["cwd"]), (str(place), str(place)))
+        given = self.cli("charter", "--self", f"claude:{session}")
+        self.assertEqual(given["charter"], "worker")
+        self.assertTrue(given["text"].endswith((ROOT / "src/session_dns/charters/harness/claude.md")
+                                               .read_text(encoding="utf-8").strip()))
+        # In the first task, and appended to the system prompt of every turn.
+        self.assertIn(given["text"] + "\nRe-read this any time with: session-dns charter\n\nCheck the fixture",
+                      first["prompt"])
+        for call in (created, first):
+            copy = call["argv"][call["argv"].index("--append-system-prompt-file") + 1]
+            self.assertEqual(Path(copy).read_text(encoding="utf-8").strip(), given["text"])
+        self.assertEqual(self.cli("whoami", "--self", f"claude:{session}")["self"]["charter"], "worker")
+        self.assertEqual(len(self.cli("charter", "--list")["charters"]), 4)
+        # The worktree is the same project as the repository.
+        node = self.cli("tree", "@room", "--live")["roots"][0]
+        self.assertEqual((node["project"]["repo"], node["project"]["worktree"], node["project"]["branch"]),
+                         ("project", True, "room/worker"))
+        text = subprocess.run([sys.executable, str(ROOT / "bin/session-dns"), "charter", "--self", f"claude:{session}"],
+                              cwd=self.cwd, env={**os.environ, "SESSION_DNS_DB": str(self.registry),
+                                                 "SESSION_DNS_HOST": "fixture-host", "SESSION_DNS_HOSTS": ""},
+                              encoding="utf-8", capture_output=True, timeout=60, check=True).stdout
+        self.assertEqual(text.strip(), given["text"])
+        self.assertEqual(self.cli("spawn", "room/x", "--base", "main", expected=2)["error"]["code"], "usage_error")
 
     def test_a_session_session_dns_did_not_create_keeps_stored_mail(self):
         self.cli("group", "create", "room", "--scope", self.cwd)

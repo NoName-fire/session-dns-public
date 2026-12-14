@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 import os
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +11,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_hosts import HostCase  # noqa: E402
+from test_opening import git, repository  # noqa: E402
 
 from session_dns import cli  # noqa: E402
 from session_dns.config import Config  # noqa: E402
@@ -46,6 +50,8 @@ elif argv == ["api", "snapshot"]:
 elif argv == ["workspace", "list"]:
     out("workspace_list", workspaces=workspaces)
 elif argv[:2] in (["workspace", "create"], ["tab", "create"]):
+    if state.get("create_error"):
+        fail(state["create_error"])
     state["next"] = state.get("next", 0) + 1
     if argv[0] == "workspace":
         workspace = f"w{state['next']}"
@@ -106,6 +112,13 @@ else:
     sys.stdin.read()
     print(json.dumps({"status": "queued", "threadId": argv[1], "queue_id": "q1", "clientUserMessageId": "c1",
                       "delivery": "app-server"}))
+''' % THREAD
+# A fake codex-bridge whose new creates THREAD and then times out naming it.
+FAKE_BRIDGE_NAMING_TIMEOUT = '''
+import json, sys
+print(json.dumps({"threadId": "%s", "status": "timed_out", "delivery": "app-server",
+                  "error": "Timed out waiting for Codex", "unconfirmed": "thread/name/set"}))
+sys.exit(1)
 ''' % THREAD
 # A fake codex CLI whose app-server listens on the unix socket it is given until it is stopped.
 FAKE_CODEX = '''
@@ -314,6 +327,91 @@ class HerdrFrontTests(HostCase):
         show = self.lead.group_show("room")
         self.assertEqual([m["alias"] for m in show["members"]], ["lead"])
         self.assertFalse(show.get("reservations"))
+
+    def worktree_repository(self):
+        """A repository with a tracked subfolder pkg inside the room's scope; returns its folder."""
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(self.path)
+        root = repository(self.path / "repo")
+        (root / "pkg").mkdir()
+        (root / "pkg" / "x.txt").write_text("x\n", encoding="utf-8")
+        git(root, "add", "pkg")
+        git(root, "commit", "-q", "-m", "pkg")
+        return root
+
+    def claim(self, claim):
+        """Run the commands a failed spawn printed to claim its session, as a shell would."""
+        os.environ.update({"SESSION_DNS_DB": self.config.db, "SESSION_DNS_HOST": "test", "SESSION_DNS_HOSTS": "",
+                           "HOME": str(self.path), "CODEX_HOME": str(self.path / "codex-home")})
+        for command in claim:
+            argv = shlex.split(command)
+            self.assertEqual(argv[0], "session-dns")
+            errors = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                self.assertEqual(cli.main(argv[1:]), 0, errors.getvalue())
+
+    def assert_claimed(self, place):
+        """The thread is the member room/cx, scoped to pkg in its worktree, and the scope check finds it there."""
+        member = next(m for m in self.lead.group_show("room")["members"] if m["alias"] == "cx")
+        self.assertEqual((member["native_id"], member["role"], member["scopes"]),
+                         (THREAD, "worker", [str(place / "pkg")]))
+        claimed = Service(self.config, self_ref=f"codex:{THREAD}")
+        self.addCleanup(claimed.close)
+        self.assertEqual(claimed.check_scope(paths=[str(place / "pkg" / "new.py")])["verdict"], "match")
+
+    def test_a_codex_thread_whose_pane_herdr_cannot_make_keeps_its_worktree_for_join(self):
+        # The thread exists before Herdr makes the pane: it was started, so its worktree and branch stay, named.
+        root = self.worktree_repository()
+        place = self.path / "repo.worktrees" / "room-cx"
+        codex = self.lead.adapters["codex"]
+        codex.create = MagicMock(return_value={"status": "created", "threadId": THREAD})
+        self.lead.join("room/cx", "codex:0190aaaa-bbbb-7ccc-8ddd-000000000000", role="worker")
+        self.update(create_error="workspace_create_failed")
+        with self.assertRaises(Error) as ctx:
+            self.lead.spawn("room/cx", harness="codex", cwd=str(root / "pkg"), scopes=[str(root / "pkg")],
+                            role="worker", worktree=True, replace=True, prompt="x", notify=False, front="herdr")
+        error = ctx.exception
+        self.assertEqual((error.code, error.details["native"]), ("front_failed", f"codex:{THREAD}"))
+        self.assertEqual((error.details["worktree_kept"], error.details["branch_kept"]), (str(place), "room/cx"))
+        self.assertEqual(codex.create.call_args.args[0], str(place / "pkg"))
+        self.assertTrue(place.is_dir())
+        self.assertEqual(git(root, "rev-parse", "refs/heads/room/cx"), git(root, "rev-parse", "HEAD"))
+        self.assertFalse(self.lead.group_show("room").get("reservations"))
+        # The join printed asks for what the spawn asked: role, the scope moved into the worktree, --replace.
+        [join] = error.details["claim"]
+        self.assertIn(join, error.message)
+        self.assertEqual(shlex.split(join), ["session-dns", "join", "room/cx", f"codex:{THREAD}", "--role", "worker",
+                                             "--scope", str(place / "pkg"), "--replace", "--parent", "room/lead"])
+        self.claim(error.details["claim"])
+        self.assert_claimed(place)
+
+    def test_a_codex_thread_the_bridge_made_before_a_step_timed_out_keeps_its_worktree(self):
+        # The bridge returns the thread, then times out naming it: the start receipt is passed on, as without Herdr.
+        os.environ["PATH"] = f"{self.path}{os.pathsep}{os.environ.get('PATH', '')}"
+        self.executable("codex", FAKE_CODEX)
+        codex = self.lead.adapters["codex"]
+        codex.executable = self.executable("codex-bridge", FAKE_BRIDGE_NAMING_TIMEOUT)
+        root = self.worktree_repository()
+        place = self.path / "repo.worktrees" / "room-cx"
+        self.calls("herdr")
+        with self.assertRaises(Error) as ctx:
+            self.lead.spawn("room/cx", harness="codex", cwd=str(root / "pkg"), scopes=[str(root / "pkg")],
+                            role="worker", worktree=True, prompt="x", notify=False, front="herdr")
+        error = ctx.exception
+        self.assertEqual((error.code, error.details["native"], error.details["receipt"]["threadId"]),
+                         ("front_failed", f"codex:{THREAD}", THREAD))
+        self.assertEqual((error.details["worktree_kept"], error.details["branch_kept"]), (str(place), "room/cx"))
+        self.assertTrue(place.is_dir())
+        self.assertEqual(git(root, "rev-parse", "refs/heads/room/cx"), git(root, "rev-parse", "HEAD"))
+        # No pane was opened. The reservation stays, as for an unconfirmed start; the claim releases it first.
+        self.assertFalse(any(argv[2:3] in (["workspace"], ["tab"], ["agent"]) and argv[3] != "list"
+                             for argv in self.calls("herdr")))
+        self.assertEqual([item["alias"] for item in self.lead.group_show("room")["reservations"]], ["cx"])
+        cancel, join = error.details["claim"]
+        self.assertEqual(shlex.split(cancel), ["session-dns", "spawn-cancel", "room/cx", "--token",
+                                               error.details["reservation"]])
+        self.assertIn(f"{cancel} && {join}", error.message)
+        self.claim(error.details["claim"])
+        self.assert_claimed(place)
 
     def test_cli_options(self):
         with patch.object(sys, "stderr"):

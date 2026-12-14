@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from session_dns.adapters import SessionView
 from session_dns.config import Config
 from session_dns.models import Error, Native
 from session_dns.service import Service, _ANOTHER, _helper
+from test_opening import git, repository  # noqa: E402
 
 CLAUDE = "claude:02345678-1234-1234-1234-123456789abc"
 LOCATION_VARIABLES = ("HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_SESSION",
@@ -270,7 +272,8 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(report["dispatch"]["body"], "built\n\nHandoff: run the tests")
         lead = next(node for node in self.lead.tree()["roots"] if node["ref"] == "a/lead")
         self.assertEqual(lead["children"][0]["status_note"], "Done: built")
-        self.error("no_parent", self.worker.report, "nothing")
+        # No work from a session and no parent: the outcome is recorded and nobody is told.
+        self.assertIsNone(self.worker.report("nothing")["notified"])
         failed = self.worker.report("blocked", failed=True, to="lead")
         self.assertEqual(failed["dispatch"]["kind"], "failed")
         # The spawner still receives a report after it left its room.
@@ -302,7 +305,9 @@ class MailboxTests(unittest.TestCase):
         answer = child.reply(first, "built")
         self.assertEqual((answer["kind"], answer["reply_to"], answer["target_native_id"], answer["delivery_status"]),
                          ("reply", first, "hud", "stored"))
-        self.assertEqual(node()["in_flight"], [])
+        # A reply is shown on the task, which stays in flight until the report bound to it.
+        item, = node()["in_flight"]
+        self.assertEqual((item["dispatch_id"], item["replied"], item["reply_id"]), (first, True, answer["dispatch_id"]))
         self.assertEqual([(m["kind"], m["reply_to"]) for m in app.inbox()["messages"]], [("reply", first)])
         # One message, listed once wherever it appears.
         sent, = app.inbox(sent=True)["messages"]
@@ -310,6 +315,7 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual([d["dispatch_id"] for d in self.lead.dispatches()["dispatches"]
                           if d["target_native_id"] == "child"], [first])
         self.assertEqual(child.report("all built")["dispatch"]["target_native_id"], "hud")
+        self.assertEqual(node()["in_flight"], [])
 
         # --no-preamble leaves out the room, not the header.
         self.bridge.spawn.return_value = {"status": "created", "threadId": "bare"}
@@ -426,6 +432,362 @@ class MailboxTests(unittest.TestCase):
             self.assertEqual(details["differs"], differs)
         self.error("invalid_argument", self.lead.spawn, "a/helper", if_absent=True, replace=True)
         self.error("alias_exists", self.lead.spawn, "a/helper")
+
+    def worktree_room(self):
+        """Room a's folder as a repository with a tracked subfolder pkg; returns its HEAD commit."""
+        # Never the repository the tests run in, whatever folder holds the scratch space.
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(self.path)
+        os.environ.pop("SESSION_DNS_WORKTREE_ROOT", None)
+        root = self.path / "a"
+        (root / "pkg").mkdir()
+        (root / "pkg" / "x.txt").write_text("x\n", encoding="utf-8")
+        repository(root)
+        git(root, "add", "pkg")
+        git(root, "commit", "-q", "-m", "pkg")
+        return git(root, "rev-parse", "HEAD")
+
+    def spawn_quietly(self, ref, **options):
+        with patch.object(Service, "_start_supervisor"):
+            return self.lead.spawn(ref, **options)
+
+    def test_spawn_worktree_gives_a_member_its_own_branch(self):
+        head = self.worktree_room()
+        root, place = self.path / "a", self.path / "a.worktrees" / "a-be"
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be"}
+        made = self.spawn_quietly("a/be", cwd=root / "pkg", worktree=True, scopes=[root / "pkg"], prompt="go")
+        self.assertEqual(made["worktree"], {"path": str(place), "branch": "a/be", "base": "HEAD", "created": True,
+                                            "base_commit": head})
+        # The session works in the same subfolder of the worktree, and its scopes moved there with it.
+        self.assertEqual(self.bridge.spawn.call_args.args[0], str(place / "pkg"))
+        self.assertEqual(made["member"]["scopes"], [str(place / "pkg")])
+        self.assertEqual(git(place, "rev-parse", "--abbrev-ref", "HEAD"), "a/be")
+        # The room covers the worktree, so check-scope matches there.
+        self.assertEqual(self.lead.group_show("a")["group"]["scopes"], [str(root), str(place)])
+        self.assertEqual(self.open("codex:be").check_scope(paths=[str(place / "pkg" / "new.py")])["verdict"], "match")
+        self.assertIn(f"Scopes: {place / 'pkg'}.", self.bridge.send.call_args.args[1])
+
+        # Again for the same alias: the worktree is found, not made.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be2"}
+        again = self.spawn_quietly("a/be", worktree=True, replace=True)
+        self.assertEqual(again["worktree"], {"path": str(place), "branch": "a/be", "base": "HEAD", "created": False})
+        self.assertEqual(self.bridge.spawn.call_args.args[0], str(place))
+        self.assertEqual(self.lead.group_show("a")["group"]["scopes"], [str(root), str(place)])
+        # A branch left without its worktree is attached again, with its commits.
+        git(root, "worktree", "remove", str(place))
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be3"}
+        attached = self.spawn_quietly("a/be", worktree=True, replace=True)["worktree"]
+        self.assertEqual((attached["created"], attached["branch"], "base_commit" in attached), (True, "a/be", False))
+
+        # SESSION_DNS_WORKTREE_ROOT is the parent folder; an explicit path wins; base starts the branch.
+        os.environ["SESSION_DNS_WORKTREE_ROOT"] = str(self.path / "trees")
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "ui"}
+        self.assertEqual(self.spawn_quietly("a/ui", worktree=True, base="main")["worktree"]["path"],
+                         str(self.path / "trees" / "a-ui"))
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "db"}
+        self.assertEqual(self.spawn_quietly("a/db", worktree=str(self.path / "mine"))["worktree"]["path"],
+                         str(self.path / "mine"))
+
+        def reservations():
+            return self.lead.group_show("a")["reservations"] + self.lead.group_show("b")["reservations"]
+
+        # Refusals release the alias and create nothing.
+        spawned = self.bridge.spawn.call_count
+        self.error("not_a_repository", self.spawn_quietly, "b/x", cwd=self.path / "b", worktree=True,
+                   cross_group=True)
+        self.error("invalid_base", self.spawn_quietly, "a/x", worktree=True, base="no-such-ref")
+        (self.path / "full").mkdir()
+        (self.path / "full" / "file").write_text("", encoding="utf-8")
+        self.error("worktree_conflict", self.spawn_quietly, "a/x", worktree=str(self.path / "full"))
+        self.error("worktree_conflict", self.spawn_quietly, "a/x", worktree=str(place))
+        self.error("invalid_argument", self.spawn_quietly, "a/x", base="main")
+        self.assertEqual((reservations(), self.bridge.spawn.call_count), ([], spawned))
+        self.assertEqual(git(root, "branch", "--list", "a/x"), "")
+
+        # A session that could not be created takes back the worktree and branch made for it ...
+        self.bridge.spawn.side_effect = Error("bridge_failed", "no session")
+        details = self.error("bridge_failed", self.spawn_quietly, "a/gone", worktree=True)
+        self.assertNotIn("worktree_kept", details)
+        self.assertFalse((self.path / "trees" / "a-gone").exists())
+        self.assertEqual(git(root, "branch", "--list", "a/gone"), "")
+        # ... unless something was written there.
+        def write_then_fail(directory, **options):
+            Path(directory, "draft.txt").write_text("work\n", encoding="utf-8")
+            raise Error("bridge_failed", "no session")
+        self.bridge.spawn.side_effect = write_then_fail
+        details = self.error("bridge_failed", self.spawn_quietly, "a/kept", worktree=True)
+        self.assertEqual(details["worktree_kept"], str(self.path / "trees" / "a-kept"))
+        self.assertTrue((self.path / "trees" / "a-kept" / "draft.txt").exists())
+        self.assertEqual(reservations(), [])
+        self.bridge.spawn.side_effect = None
+
+    def reservations(self):
+        return [row for room in ("a", "b") for row in self.lead.group_show(room)["reservations"]]
+
+    def test_a_failed_spawn_cleans_up_under_its_reservation_and_only_what_it_made(self):
+        from session_dns import worktrees
+        self.worktree_room()
+        root, trees = self.path / "a", self.path / "a.worktrees"
+        # A second spawn of the alias while the first takes its worktree back finds the alias reserved.
+        real_discard, raced = worktrees.discard, []
+
+        def discard_with_a_second_spawn(prepared, locks):
+            self.bridge.spawn.side_effect = None
+            raced.append(self.error("spawn_reserved", self.spawn_quietly, "a/be", worktree=True))
+            return real_discard(prepared, locks)
+        self.bridge.spawn.side_effect = Error("bridge_failed", "no session")
+        with patch.object(worktrees, "discard", side_effect=discard_with_a_second_spawn):
+            self.error("bridge_failed", self.spawn_quietly, "a/be", worktree=True)
+        self.assertEqual(len(raced), 1)
+        self.assertFalse((trees / "a-be").exists())
+        self.assertEqual((git(root, "branch", "--list", "a/be"), self.reservations()), ("", []))
+
+        # The branch goes only while its tip is where spawn made it, checked as it is deleted.
+        real_git = worktrees._git
+
+        def advance_before_delete(args, cwd):
+            if args[0] in ("update-ref", "branch") and "a/moved" in " ".join(args):
+                tree = git(root, "rev-parse", "HEAD^{tree}")
+                commit = git(root, "commit-tree", tree, "-p", "a/moved", "-m", "late work")
+                git(root, "update-ref", "refs/heads/a/moved", commit)
+            return real_git(args, cwd)
+        self.bridge.spawn.side_effect = Error("bridge_failed", "no session")
+        with patch.object(worktrees, "_git", side_effect=advance_before_delete):
+            details = self.error("bridge_failed", self.spawn_quietly, "a/moved", worktree=True)
+        self.assertEqual(details["branch_kept"], "a/moved")
+        self.assertEqual(git(root, "log", "-1", "--format=%s", "a/moved"), "late work")
+
+        # Ignored files are content: the worktree that holds one stays.
+        (root / ".gitignore").write_text("*.cache\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "commit", "-q", "-m", "ignore caches")
+
+        def cache_then_fail(directory, **options):
+            Path(directory, "precious.cache").write_text("keep\n", encoding="utf-8")
+            raise Error("bridge_failed", "no session")
+        self.bridge.spawn.side_effect = cache_then_fail
+        details = self.error("bridge_failed", self.spawn_quietly, "a/cache", worktree=True)
+        self.assertEqual((details["worktree_kept"], details["branch_kept"]), (str(trees / "a-cache"), "a/cache"))
+        self.assertTrue((trees / "a-cache" / "precious.cache").is_file())
+        # A folder that was there before, even empty, is never removed.
+        empty = self.path / "empty"
+        empty.mkdir()
+        self.bridge.spawn.side_effect = Error("bridge_failed", "no session")
+        details = self.error("bridge_failed", self.spawn_quietly, "a/given", worktree=str(empty))
+        self.assertEqual(details["worktree_kept"], str(empty))
+        self.assertTrue(empty.is_dir())
+        self.assertEqual(self.reservations(), [])
+
+    def test_a_spawn_that_fails_unexpectedly_releases_the_alias_and_names_what_is_left(self):
+        self.worktree_room()
+        root, place = self.path / "a", self.path / "a.worktrees" / "a-be"
+        self.bridge.spawn.side_effect = FileExistsError(17, "File exists")
+        details = self.error("spawn_failed", self.spawn_quietly, "a/be", worktree=True)
+        self.assertEqual((details["worktree_kept"], details["branch_kept"], details["worktree"]["path"]),
+                         (str(place), "a/be", str(place)))
+        self.assertEqual(self.reservations(), [])
+        # Retrying reuses what was left.
+        self.bridge.spawn.side_effect = None
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be"}
+        self.assertEqual(self.spawn_quietly("a/be", worktree=True)["worktree"]["created"], False)
+        # git worktree add that fails after it made the worktree and branch (a failing hook) removes nothing it
+        # cannot tell it made, and names both.
+        self.post_checkout("exit 1")
+        details = self.error("worktree_failed", self.spawn_quietly, "a/hooked", worktree=True)
+        hooked = self.path / "a.worktrees" / "a-hooked"
+        self.assertEqual((details["worktree_kept"], details["branch_kept"]), (str(hooked), "a/hooked"))
+        self.assertTrue(hooked.is_dir())
+        self.assertEqual((git(root, "branch", "--list", "a/hooked").strip("* +"), self.reservations()),
+                         ("a/hooked", []))
+
+    def post_checkout(self, body):
+        """A post-checkout hook in room a's repository."""
+        root = self.path / "a"
+        hook = Path(git(root, "rev-parse", "--git-path", "hooks/post-checkout"))
+        if not hook.is_absolute():
+            hook = root / hook
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+    def test_a_failed_add_takes_back_nothing_another_spawn_made(self):
+        from session_dns import worktrees
+        self.worktree_room()
+        root, shared = self.path / "a", self.path / "shared"
+        real_git = worktrees._git
+        raced = []
+
+        def second_spawn_first(args, cwd):
+            # Another spawn for another alias, at the same path, while this one is about to add its worktree.
+            if args[:2] == ["worktree", "add"] and not raced:
+                raced.append(self.error("worktree_conflict", self.open("agy:lead").spawn, "a/other",
+                                        worktree=str(shared)))
+            return real_git(args, cwd)
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "first"}
+        with patch.object(worktrees, "_git", side_effect=second_spawn_first), patch.object(Service,
+                                                                                          "_start_supervisor"):
+            made = self.lead.spawn("a/first", worktree=str(shared))
+        self.assertEqual((len(raced), made["worktree"]["created"]), (1, True))
+        self.assertEqual(git(shared, "rev-parse", "--abbrev-ref", "HEAD"), "a/first")
+        self.assertEqual(self.reservations(), [])
+
+        # A branch of the same name and commit made elsewhere just before this add is not this spawn's to delete.
+        def branch_made_elsewhere(args, cwd):
+            if args[:3] == ["worktree", "add", "-b"] and args[3] == "a/late":
+                git(root, "worktree", "add", "-q", "-b", "a/late", str(self.path / "elsewhere"), args[5])
+            return real_git(args, cwd)
+        with patch.object(worktrees, "_git", side_effect=branch_made_elsewhere):
+            self.error("worktree_failed", self.spawn_quietly, "a/late", worktree=True)
+        self.assertFalse((self.path / "a.worktrees" / "a-late").exists())
+        self.assertEqual(git(self.path / "elsewhere", "rev-parse", "--abbrev-ref", "HEAD"), "a/late")
+        self.assertEqual(self.reservations(), [])
+
+    def test_an_add_cut_off_by_the_timeout_names_what_it_left(self):
+        from session_dns import worktrees
+        self.worktree_room()
+        root = self.path / "a"
+        self.post_checkout("sleep 2")
+        with patch.object(worktrees, "TIMEOUT", 0.5):
+            details = self.error("worktree_failed", self.spawn_quietly, "a/slow", worktree=True)
+        slow = self.path / "a.worktrees" / "a-slow"
+        self.assertEqual((details["worktree_kept"], details["branch_kept"]), (str(slow), "a/slow"))
+        self.assertIn("a/slow", git(root, "branch", "--list", "a/slow"))
+        self.assertEqual(self.reservations(), [])
+
+    def test_a_start_that_may_still_come_up_keeps_its_worktree(self):
+        self.worktree_room()
+        root, place = self.path / "a", self.path / "a.worktrees" / "a-pane"
+        self.bridge.spawn.side_effect = Error("front_not_ready", "Waiting at a prompt. Once it is ready, register "
+                                              "it with session-dns join a/pane codex:pane.", pane_id="w1:p1",
+                                              native="codex:pane")
+        details = self.error("front_not_ready", self.spawn_quietly, "a/pane", worktree=True)
+        self.assertEqual((details["worktree_kept"], details["branch_kept"]), (str(place), "a/pane"))
+        self.assertTrue(place.is_dir())
+        self.assertIn("a/pane", git(root, "branch", "--list", "a/pane"))
+        # The reservation is released, so the join the error describes works.
+        self.assertEqual(self.reservations(), [])
+        self.lead.join("a/pane", "codex:pane")
+
+    def test_spawn_checks_the_worktree_it_reuses_and_the_folder_it_starts_in(self):
+        self.worktree_room()
+        root, place = self.path / "a", self.path / "a.worktrees" / "a-be"
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be"}
+        self.spawn_quietly("a/be", worktree=True)
+        # git still lists the worktree, but the folder there is another one.
+        place.rename(self.path / "moved-away")
+        place.mkdir()
+        (place / "unrelated.txt").write_text("x\n", encoding="utf-8")
+        spawned = self.bridge.spawn.call_count
+        with self.assertRaises(Error) as caught:
+            self.spawn_quietly("a/be", worktree=True, replace=True)
+        self.assertEqual(caught.exception.code, "worktree_conflict")
+        self.assertIn("worktree prune", caught.exception.message)
+        self.assertEqual((caught.exception.details["path"], self.bridge.spawn.call_count, self.reservations()),
+                         (str(place), spawned, []))
+        # A spawn folder that is a link out of the worktree at the base is refused, and nothing is left.
+        outside = self.path / "outside"
+        outside.mkdir()
+        git(root, "checkout", "-q", "-b", "linky")
+        git(root, "rm", "-q", "-r", "pkg")
+        os.symlink(outside, root / "pkg")
+        git(root, "add", "pkg")
+        git(root, "commit", "-q", "-m", "pkg is a link")
+        git(root, "checkout", "-q", "main")
+        self.error("invalid_cwd", self.spawn_quietly, "a/linked", cwd=root / "pkg", worktree=True, base="linky")
+        self.assertFalse((self.path / "a.worktrees" / "a-linked").exists())
+        self.assertEqual((git(root, "branch", "--list", "a/linked"), self.reservations()), ("", []))
+        self.assertEqual(self.bridge.spawn.call_count, spawned)
+
+    def test_spawn_if_absent_in_a_worktree_is_idempotent(self):
+        self.worktree_room()
+        root = self.path / "a"
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be"}
+        options = dict(cwd=root / "pkg", scopes=[root / "pkg"], worktree=True, if_absent=True, role="worker")
+        self.assertEqual(self.spawn_quietly("a/be", **options)["spawn"], "created")
+        self.assertEqual(self.spawn_quietly("a/be", **options)["spawn"], "reused")
+        self.assertEqual(self.bridge.spawn.call_count, 1)
+
+    def test_a_spawn_that_could_not_register_is_claimed_as_printed(self):
+        self.worktree_room()
+        root, place = self.path / "a", self.path / "a.worktrees" / "a-be"
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "be"}
+        with patch.object(Service, "_membership", side_effect=Error("routing_busy", "Routing is busy.")):
+            details = self.error("spawn_registration_failed", self.spawn_quietly, "a/be", cwd=root / "pkg",
+                                 scopes=[root / "pkg"], worktree=True, role="worker", charter="reviewer",
+                                 prompt="go")
+        join = shlex.split(details["claim"][-1])
+        self.assertEqual(join[:4], ["session-dns", "join", "a/be", "codex:be"])
+        options, rest = {}, join[4:]
+        while rest:
+            flag, value = rest.pop(0), (rest.pop(0) if rest and not rest[0].startswith("--") else True)
+            options.setdefault(flag, []).append(value)
+        member = self.lead.join("a/be", "codex:be", role=options["--role"][0], scopes=options["--scope"],
+                                parent=options["--parent"][0])
+        self.assertEqual(member["scopes"], [str(place / "pkg")])
+        claimed = self.open("codex:be")
+        self.assertEqual(claimed.check_scope(paths=[str(place / "pkg" / "new.py")])["verdict"], "match")
+        self.assertEqual((claimed.charter()["charter"], claimed.charter()["source"]), ("reviewer", "spawn"))
+
+    def test_spawn_puts_the_role_charter_before_the_first_task(self):
+        from session_dns import charter as charters
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "child"}
+        made = self.spawn_quietly("a/child", role="worker", prompt="build it")
+        self.assertEqual(made["charter"], "worker")
+        shown = self.bridge.send.call_args.args[1]
+        worker = (ROOT / "src/session_dns/charters/worker.md").read_text(encoding="utf-8").strip()
+        notes = (ROOT / "src/session_dns/charters/harness/codex.md").read_text(encoding="utf-8").strip()
+        # After the room lines and before the task, the charter with this harness's notes, then how to re-read it.
+        self.assertIn("When a [session-dns] notice line arrives, run session-dns check.\n\n"
+                      f"{worker}\n\n{notes}\nRe-read this any time with: session-dns charter\n\nbuild it", shown)
+        child = self.open("codex:child")
+        given = child.charter()
+        self.assertEqual((given["ref"], given["charter"], given["source"]), ("a/child", "worker", "spawn"))
+        self.assertEqual(given["text"], f"{worker}\n\n{notes}")
+        self.assertEqual(child.whoami()["self"]["charter"], "worker")
+        self.assertEqual(self.lead.charter("a/child")["charter"], "worker")
+        self.assertEqual(sorted(item["name"] for item in self.lead.charter(listing=True)["charters"]),
+                         ["principal", "reviewer", "secretary", "worker"])
+
+        # --charter names another built-in; only the worker charter carries harness notes.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "rev"}
+        self.spawn_quietly("a/rev", role="worker", charter="reviewer", prompt="look")
+        reviewer = (ROOT / "src/session_dns/charters/reviewer.md").read_text(encoding="utf-8").strip()
+        self.assertIn(f"\n\n{reviewer}\nRe-read this any time with: session-dns charter\n\nlook",
+                      self.bridge.send.call_args.args[1])
+        # --charter none, and a role without a built-in charter, give none.
+        for alias, options in (("plain", {"role": "worker", "charter": "none"}), ("helper", {"role": "helper"})):
+            self.bridge.spawn.return_value = {"status": "created", "threadId": alias}
+            made = self.spawn_quietly(f"a/{alias}", prompt="go", **options)
+            self.assertIsNone(made["charter"])
+            self.assertNotIn("Re-read this", self.bridge.send.call_args.args[1])
+            self.assertEqual(self.open(f"codex:{alias}").charter()["charter"], None)
+            self.assertIsNone(self.open(f"codex:{alias}").whoami()["self"]["charter"])
+        # A charter file is kept beside the registry: it can be read again after the file is gone.
+        own = self.path / "own.md"
+        own.write_text("You are the scribe.\n", encoding="utf-8")
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "scribe"}
+        made = self.spawn_quietly("a/scribe", role="worker", charter_file=str(own), prompt="note it")
+        self.assertEqual(made["charter"], str(own))
+        self.assertIn("You are the scribe.\nRe-read this any time with: session-dns charter\n\nnote it",
+                      self.bridge.send.call_args.args[1])
+        own.unlink()
+        self.assertEqual(self.open("codex:scribe").charter()["text"], "You are the scribe.")
+        # A member that joined with a built-in role reads that charter too.
+        self.lead.join("a/boss", "codex:boss", role="principal")
+        self.assertEqual(self.open("codex:boss").charter()["source"], "role")
+        self.assertEqual(self.open("codex:boss").whoami()["self"]["charter"], "principal")
+        # Refused before anything is created.
+        calls = self.bridge.spawn.call_count
+        self.error("charter_not_found", self.spawn_quietly, "a/x", charter="nosuch", prompt="go")
+        self.error("charter_unreadable", self.spawn_quietly, "a/x", charter_file=str(own), prompt="go")
+        self.error("invalid_argument", self.spawn_quietly, "a/x", charter="worker", charter_file=str(own))
+        self.assertEqual(self.bridge.spawn.call_count, calls)
+        # --if-absent reports the charter of the member it keeps.
+        self.assertEqual(self.lead.spawn("a/child", role="worker", if_absent=True)["charter"], "worker")
+        # A kept copy names its session: a file left from another registry is not read as this member's.
+        record = charters._path(self.config.db, "codex:child")
+        self.assertTrue(record.is_file())
+        record.write_text(json.dumps({"session": "codex:other", "charter": "x", "text": "y"}), encoding="utf-8")
+        self.assertEqual(charters.kept(self.config.db, self.open("codex:child").whoami()["self"]), None)
 
     def test_tree_reports_work_in_flight_and_why_a_member_is_stuck(self):
         self.bridge.supports_turn_status = True
@@ -1475,14 +1837,304 @@ class MailboxTests(unittest.TestCase):
         report = child.report("second part done")["dispatch"]
         self.assertEqual((report["target_native_id"], report["reply_to"]), ("foreign", task["dispatch_id"]))
         # A session nobody spawned reports to the sender of the newest task or question.
-        self.error("no_parent", self.worker.report, "nothing")
+        self.assertIsNone(self.worker.report("nothing")["notified"])
         asked = self.lead.send("worker", "is it safe?", kind="question", form="wake")
         report = self.worker.report("yes, safe")["dispatch"]
         self.assertEqual((report["target_native_id"], report["reply_to"]), ("lead", asked["dispatch_id"]))
-        with self.assertRaises(Error) as ctx:
-            self.open(CLAUDE).report("alone")
-        self.assertIn("session-dns inbox", ctx.exception.message)
-        self.assertIn("--to REF", ctx.exception.message)
+        # With nobody to tell, the report says so and how to send it.
+        alone = self.open(CLAUDE).report("alone")
+        self.assertEqual((alone["notified"], alone["dispatch"]["delivery_status"]), (None, "recorded"))
+        self.assertIn("--to REF", alone["hint"])
+
+    def test_a_report_with_nobody_to_tell_is_recorded(self):
+        failed = self.worker.report("stuck", failed=True, handoff="needs a key")
+        record = failed["dispatch"]
+        self.assertEqual((failed["notified"], record["kind"], record["form"], record["delivery_status"]),
+                         (None, "failed", "record", "recorded"))
+        self.assertEqual(record["body"], "stuck\n\nHandoff: needs a key")
+        self.assertIn("session-dns report --failed '<summary>' --to REF", failed["hint"])
+        self.assertEqual(failed["member"]["status_note"], "Failed: stuck")
+        # It is the worker's own record, not mail: no mailbox lists it and nothing announces it.
+        self.assertEqual((self.worker.inbox()["messages"], self.worker.check()["messages"]), ([], []))
+        self.error("not_addressee", self.worker.reply, record["dispatch_id"], "answer")
+        node = self.lead.tree("worker")["roots"][0]
+        self.assertEqual((node["last_report"]["kind"], node["last_report"]["id"]), ("failed", record["dispatch_id"]))
+        self.assertIsNone(node["last_dispatch"])
+        # A session spawned from a terminal with no parent: its report reaches nobody and is bound to nothing,
+        # so its first task stays in flight until the turn that carries it ends.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "orphan"}
+        terminal = self.anonymous()
+        terminal.adapters["codex"] = self.bridge
+        orphan_task = terminal.spawn("a/orphan", prompt="alone")["dispatch"]["dispatch_id"]
+        self.assertEqual(len(self.lead.tree("orphan")["roots"][0]["in_flight"]), 1)
+        self.assertEqual(self.open("codex:orphan").report("done alone")["dispatch"]["form"], "record")
+        node = self.lead.tree("orphan")["roots"][0]
+        self.assertEqual(([item["dispatch_id"] for item in node["in_flight"]], node["status_note"],
+                          node["last_report"]["kind"]), ([orphan_task], "Done: done alone", "done"))
+        with self.lead.store.write() as db:
+            db.execute("UPDATE dispatches SET closed_at=updated_at WHERE dispatch_id=?", (orphan_task,))
+        self.assertEqual(self.lead.tree("orphan")["roots"][0]["in_flight"], [])
+        # A session spawned by an unregistered caller with an identity reports to that caller.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "kid"}
+        loner = self.open("codex:loner")
+        with patch.object(Service, "_start_supervisor"):
+            first = loner.spawn("a/kid", prompt="do it")["dispatch"]["dispatch_id"]
+        report = self.open("codex:kid").report("did it")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("loner", first))
+
+    def test_an_open_task_draws_the_report_before_a_newer_question(self):
+        from session_dns.cli import _report_result
+        with patch.object(Service, "_start_supervisor"):
+            first = self.lead.spawn("a/child", prompt="build it", notify=False)["dispatch"]["dispatch_id"]
+        child = self.open("codex:child")
+        # A peer asks something later; the lead's task is still open.
+        asked = self.worker.send("child", "which port?", kind="question", form="wake")
+        report = child.report("built")
+        self.assertEqual((report["dispatch"]["target_native_id"], report["dispatch"]["reply_to"]), ("lead", first))
+        self.assertEqual(report["unanswered"], {"id": asked["dispatch_id"], "from": "a/worker",
+                                                "reply_command": f"session-dns reply {asked['dispatch_id']} '<text>'"})
+        self.assertNotIn("parent_copy", report)
+        self.assertEqual(_report_result(report).splitlines()[-1],
+                         f"Question {asked['dispatch_id']} from a/worker is still unanswered: "
+                         f"session-dns reply {asked['dispatch_id']} '...'")
+        self.assertEqual([m["kind"] for m in self.worker.inbox()["messages"]], [])
+        # That task is closed now: the next report answers the question, then the parent has it.
+        again = child.report("port 8080")
+        self.assertEqual((again["dispatch"]["target_native_id"], again["dispatch"]["reply_to"]),
+                         ("worker", asked["dispatch_id"]))
+        self.assertNotIn("unanswered", again)
+        self.assertEqual(again["parent_copy"]["target_native_id"], "lead")
+        self.assertEqual(child.report("all done")["dispatch"]["target_native_id"], "lead")
+        # A task sent later, not by spawn, beats an older question too; a reply does not close it.
+        task = self.lead.send("child", "next part", form="wake")
+        question = self.worker.send("child", "still 8080?", kind="question", form="wake")
+        child.reply(task["dispatch_id"], "on it")
+        report = child.report("next part done")
+        self.assertEqual((report["dispatch"]["target_native_id"], report["dispatch"]["reply_to"]),
+                         ("lead", task["dispatch_id"]))
+        self.assertEqual(report["unanswered"]["id"], question["dispatch_id"])
+
+    def test_only_letters_the_member_received_choose_its_report(self):
+        from session_dns.remote import Reply
+        task = self.lead.send("worker", "build it")
+        # A newer task whose delivery the harness refused never reached the worker.
+        self.bridge.send.side_effect = Error("bridge_failed", "refused")
+        claude = self.open(CLAUDE)
+        refused = self.error("bridge_failed", claude.send, "worker", "and this")["dispatch"]
+        self.bridge.send.side_effect = None
+        self.error("not_addressee", self.worker.check, message_id=refused["dispatch_id"])
+        report = self.worker.report("built")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("lead", task["dispatch_id"]))
+        # A letter for a session on another machine with the same native ID is this machine's outbound copy.
+        self.lead.machine_add("beta", "beta-host")
+        answer = Reply(0, json.dumps({"dispatch_id": "far", "delivery_status": "queued"}), "")
+        with patch("session_dns.service.remote.run", return_value=answer):
+            away = claude.send("beta:codex:worker", "remote work", notify=False)
+        self.assertEqual((away["form"], away["target_native_id"]), ("remote", "worker"))
+        self.error("not_addressee", self.worker.check, message_id=away["dispatch_id"])
+        self.assertNotIn(away["dispatch_id"], [m["id"] for m in self.worker.inbox(all=True)["messages"]])
+        self.assertIsNone(self.worker.report("nothing else")["notified"])
+
+    def test_a_report_the_recipient_refused_leaves_the_task_open(self):
+        from session_dns.remote import Reply
+        self.lead.machine_add("beta", "beta-host")
+        self.worker.set_parent("self", "lead")
+        task = self.lead.send("worker", "build there", from_host="beta", from_ref="dsh:boss", from_label="room/boss",
+                              from_dispatch="far-1", form="wake")
+        refusal = Reply(1, json.dumps({"error": {"code": "target_busy", "message": "not now"}}), "")
+        with patch("session_dns.service.remote.run", return_value=refusal):
+            self.error("target_busy", self.worker.report, "built")
+        accepted = Reply(0, json.dumps({"dispatch_id": "far-2", "delivery_status": "queued"}), "")
+        with patch("session_dns.service.remote.run", return_value=accepted) as run:
+            report = self.worker.report("built")["dispatch"]
+        self.assertEqual((report["form"], report["target_machine"], report["reply_to"]),
+                         ("remote", "beta", task["dispatch_id"]))
+        args = run.call_args.args[2]
+        self.assertEqual(args[args.index("--reply-to") + 1], "far-1")
+        # Now it is closed: the next report goes to the parent.
+        self.assertEqual(self.worker.report("more")["dispatch"]["target_native_id"], "lead")
+
+    def test_a_key_that_looks_like_a_first_task_is_refused(self):
+        sub = self.open("codex:sub")
+        sub.join("a/sub")
+        self.worker.set_parent("self", "lead")
+        for send in (lambda: sub.send("worker", "qa", idempotency_key="spawn-qa"),
+                     lambda: sub.send("@a", "qa", idempotency_key="spawn-qa"),
+                     lambda: sub.ask("worker", "qa?", idempotency_key="spawn-qa"),
+                     lambda: self.lead.send("worker", "qa", idempotency_key="spawn-qa", from_host="beta",
+                                            from_ref="dsh:boss"),
+                     # Either prefix, in any case, on every entry that takes a key, spawn included.
+                     lambda: sub.send("worker", "qa", idempotency_key="SPAWN-qa"),
+                     lambda: sub.send("worker", "qa", idempotency_key="staff-first:qa"),
+                     lambda: sub.send("@a", "qa", idempotency_key="Staff-First:a/worker:x"),
+                     lambda: sub.ask("worker", "qa?", idempotency_key="STAFF-FIRST:qa"),
+                     lambda: sub.spawn("a/new", prompt="go", idempotency_key="spawn-qa"),
+                     lambda: sub.spawn("beta:a/new", prompt="go", idempotency_key="Spawn-qa"),
+                     lambda: sub.spawn("beta:a/new", prompt="go", idempotency_key="staff-first:a/new:x"),
+                     lambda: self.lead.spawn("a/new", prompt="go", idempotency_key="staff-first:x", from_host="beta",
+                                             from_ref="dsh:boss"),
+                     # Exactly the bare words too: a broadcast appends ":<recipient>" to its key.
+                     lambda: sub.send("@a", "qa", idempotency_key="staff-first"),
+                     lambda: sub.send("@a", "qa", idempotency_key="Staff-First"),
+                     lambda: sub.send("worker", "qa", idempotency_key="SPAWN"),
+                     lambda: sub.ask("worker", "qa?", idempotency_key="spawn")):
+            with self.assertRaises(Error) as ctx:
+                send()
+            self.assertEqual(ctx.exception.code, "reserved_key")
+            self.assertIn("reserved for the first task of a spawn", ctx.exception.message)
+        # An ordinary key: the task is the sub's, and so is the report.
+        task = sub.send("worker", "qa", idempotency_key="qa-1")
+        report = self.worker.report("checked")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("sub", task["dispatch_id"]))
+
+    def test_a_report_to_a_named_recipient_closes_its_task(self):
+        with patch.object(Service, "_start_supervisor"):
+            first = self.lead.spawn("a/child", prompt="build it", notify=False)["dispatch"]["dispatch_id"]
+        child = self.open("codex:child")
+        # --to parent: the parent stands for the spawn's first task, which the report closes.
+        report = child.report("built", to="parent")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("lead", first))
+        self.assertIsNone(child.report("again")["dispatch"]["reply_to"])
+        # A named sender of an open task: bound to the newest one of that sender.
+        older = self.lead.send("child", "part one", form="wake")
+        newer = self.lead.send("child", "part two", form="wake")
+        peer = self.worker.send("child", "help me", form="wake")
+        report = child.report("part two done", to="a/lead")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), ("lead", newer["dispatch_id"]))
+        # Someone who gave no open task: unbound, and the tasks stay open.
+        report = child.report("fyi", to="a/claude")["dispatch"]
+        self.assertEqual((report["target_native_id"], report["reply_to"]), (CLAUDE.split(":", 1)[1], None))
+        self.assertEqual(child.report("helped")["dispatch"]["reply_to"], peer["dispatch_id"])
+        self.assertEqual(child.report("part one done", to="lead")["dispatch"]["reply_to"], older["dispatch_id"])
+
+    def test_a_first_note_starts_a_turn_where_a_note_would_not(self):
+        # Over the queue's limit: stored, with the one-line notice.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "standby"}
+        long = "x" * 5000
+        first = self.lead.spawn("a/standby", prompt=long, first_kind="note", notify=False)["dispatch"]
+        self.assertEqual((first["kind"], first["form"], first["wake_count"]), ("note", "wake", 1))
+        self.assertFalse(first["notice"].get("quiet"))
+        self.assertEqual(self.bridge.send.call_args.args, ("standby", NOTICE.format(count=1, sender="a/lead")))
+        # A session that only a front-end shows: the notice goes there.
+        host = FakeHost(located={CLAUDE})
+        self.lead.hosts = [host]
+        shown = self.lead._send(CLAUDE, "stand by", "staff-first:a/claude:x", True, None, kind="note",
+                                starts_turn=True)
+        self.assertEqual((shown["kind"], shown["form"], shown["delivery_status"]), ("note", "wake", "queued"))
+        (woken, text), = host.woken
+        self.assertEqual(woken, CLAUDE)
+        self.assertIn("1 new message(s) from a/lead", text)
+        # A notice asked for later (an agy or Claude Code runner, the Stop hook) still counts it as due.
+        self.assertIn("new message(s)", Service.late_notice(self.config, CLAUDE))
+        # An ordinary note still never prompts, and only a first message may.
+        self.bridge.send.reset_mock()
+        quiet = self.lead.send("worker", "fyi", kind="note")
+        self.assertTrue(quiet["notice"]["quiet"])
+        self.bridge.send.assert_not_called()
+        self.assertIsNone(Service.late_notice(self.config, "codex:worker"))
+        self.error("invalid_argument", self.lead._send, "worker", "x", "plain", True, None, kind="note",
+                   starts_turn=True)
+
+    def test_report_to_the_parent_and_a_copy_for_it(self):
+        sub = self.open("codex:sub")
+        sub.join("a/sub")
+        self.worker.set_parent("self", "sub")
+        # Work from another session: the report answers it, and the parent hears of it in one line.
+        task = self.lead.send("worker", "fix the build", form="wake")
+        report = self.worker.report("fixed the build\nand more")
+        self.assertEqual((report["dispatch"]["target_native_id"], report["dispatch"]["reply_to"]),
+                         ("lead", task["dispatch_id"]))
+        copy = report["parent_copy"]
+        self.assertEqual((copy["kind"], copy["target_native_id"]), ("note", "sub"))
+        note, = sub.inbox()["messages"]
+        self.assertEqual(note["body"], f"a/worker reported done to a/lead (message {report['dispatch']['dispatch_id']}): "
+                                       "fixed the build")
+        # --to parent names the parent; nothing is copied to the recipient itself.
+        to_parent = self.worker.report("for you", to="parent")
+        self.assertEqual(to_parent["dispatch"]["target_native_id"], "sub")
+        self.assertNotIn("parent_copy", to_parent)
+        # Any other explicit recipient is copied too.
+        self.assertEqual(self.worker.report("told", to="lead")["parent_copy"]["target_native_id"], "sub")
+        self.assertEqual([m["kind"] for m in sub.inbox()["messages"]], ["note", "done", "note"])
+        # Without a parent, --to parent is refused.
+        self.error("no_parent", self.open(CLAUDE).report, "x", to="parent")
+
+    def test_a_letter_to_a_room_or_a_role_goes_to_each_member(self):
+        sent = self.lead.send("@a", "pull main first")
+        self.assertEqual((sent["broadcast"], sent["room"], sent["role"], sent["kind"], sent["sent"], sent["errors"]),
+                         ("@a", "a", None, "note", 2, []))
+        # Never to the sender; one note per member, each its own message.
+        self.assertEqual([entry["to"] for entry in sent["results"]], ["a/claude", "a/worker"])
+        self.assertEqual({(e["dispatch"]["kind"], e["dispatch"]["form"]) for e in sent["results"]}, {("note", "wake")})
+        self.assertEqual(len({e["dispatch"]["dispatch_id"] for e in sent["results"]}), 2)
+        self.bridge.send.assert_not_called()
+        self.assertEqual([m["body"] for m in self.worker.check()["messages"]], ["pull main first"])
+        # A key is derived per member, so the same broadcast again sends nothing new.
+        keyed = self.lead.send("@a", "once", idempotency_key="k")
+        self.assertEqual([e["dispatch"]["idempotency_key"] for e in keyed["results"]], [f"k:{CLAUDE}", "k:codex:worker"])
+        again = self.lead.send("@a", "once", idempotency_key="k")
+        self.assertTrue(all(e["dispatch"].get("deduplicated") for e in again["results"]))
+        # @room:role picks members by role, without case; a task there is asked for explicitly.
+        self.lead.join("a/rev", "codex:rev", role="Reviewer")
+        task = self.lead.send("@a:reviewer", "review the diff", kind="task")
+        entry, = task["results"]
+        self.assertEqual((entry["to"], entry["dispatch"]["kind"], entry["dispatch"]["form"]), ("a/rev", "task", "inline"))
+        self.assertEqual(self.bridge.send.call_args.args[0], "rev")
+        self.error("no_recipients", self.lead.send, "@a:nobody", "hello")
+        # A task to every member: one that cannot take it fails alone.
+        everyone = self.lead.send("@a", "build", kind="task")
+        self.assertEqual((everyone["sent"], [e["to"] for e in everyone["errors"]]), (2, ["a/claude"]))
+        self.assertEqual(everyone["errors"][0]["code"], "unsupported_send")
+        # Another room needs the same confirmation as a single message; one recipient options are refused.
+        self.error("cross_group", self.lead.send, "@b", "hello")
+        self.assertEqual(self.lead.send("@b", "hello", cross_group=True)["results"][0]["to"], "b/foreign")
+        self.error("invalid_argument", self.lead.send, "@a", "hello", wait=True)
+        self.error("invalid_argument", self.lead.send, "@a", "hello", notify=True)
+        self.error("invalid_form", self.lead.send, "@a", "hello", form="inline")
+        self.error("group_not_found", self.lead.send, "@missing", "hello")
+        # A terminal is no member, so it writes to all of them.
+        self.assertEqual(self.anonymous().send("@b", "from outside")["sent"], 1)
+
+    def test_a_manager_lists_mail_as_headers_and_opens_one_letter(self):
+        first = self.lead.send("worker", "\nplan the release\nwith details", form="wake")
+        long = self.lead.send("worker", "y" * 300, kind="question", form="wake")
+        note = self.lead.send("worker", "fyi", kind="note")
+        brief = self.worker.check(brief=True)
+        self.assertTrue(brief["brief"])
+        self.assertEqual([(m["id"], m["kind"], m["from"]) for m in brief["messages"]],
+                         [(first["dispatch_id"], "task", "a/lead"), (long["dispatch_id"], "question", "a/lead"),
+                          (note["dispatch_id"], "note", "a/lead")])
+        head = brief["messages"][0]
+        self.assertEqual((head["first_line"], head["body_length"], head["from_ref"]),
+                         ("plan the release", len("\nplan the release\nwith details"), "a/lead"))
+        self.assertNotIn("body", head)
+        self.assertGreaterEqual(head["age_seconds"], 0)
+        self.assertEqual(brief["messages"][1]["first_line"], "y" * 99 + "…")
+        # Listing marks nothing.
+        self.assertEqual(self.worker.inbox()["unread"], 3)
+        # Opening one returns it whole and marks only it read; peeking marks nothing.
+        peeked = self.worker.check(message_id=long["dispatch_id"], peek=True)
+        self.assertEqual((peeked["unread"], peeked["messages"][0]["read_at"]), (3, None))
+        opened = self.worker.check(message_id=long["dispatch_id"])
+        self.assertEqual((opened["opened"], opened["messages"][0]["body"], opened["unread"]),
+                         (long["dispatch_id"], "y" * 300, 2))
+        self.assertIsNotNone(opened["messages"][0]["read_at"])
+        self.assertEqual([m["id"] for m in self.worker.check(brief=True)["messages"]],
+                         [first["dispatch_id"], note["dispatch_id"]])
+        # Opening it again shows it; check reads only what is left.
+        self.assertEqual(self.worker.check(message_id=long["dispatch_id"])["unread"], 2)
+        self.assertEqual([m["id"] for m in self.worker.check()["messages"]], [first["dispatch_id"], note["dispatch_id"]])
+        self.assertEqual(self.worker.check(brief=True)["messages"], [])
+        self.error("not_addressee", self.open(CLAUDE).check, message_id=first["dispatch_id"])
+        self.error("dispatch_not_found", self.worker.check, message_id="missing")
+        self.error("invalid_argument", self.worker.check, brief=True, message_id=first["dispatch_id"])
+
+    def test_spawn_passes_on_the_harness_warnings(self):
+        from session_dns.cli import _spawn_result
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "warned", "warnings": ["ran again"]}
+        result = self.lead.spawn("a/warned")
+        self.assertEqual(result["warnings"], ["ran again"])
+        self.assertEqual(_spawn_result(result).splitlines()[1], "warning: ran again")
 
     def test_watchers_are_named_and_poll_as_the_job_says(self):
         from session_dns.cli import _watch_line
