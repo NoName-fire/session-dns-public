@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -103,18 +104,32 @@ def qualified(name, room):
     return name if not isinstance(name, str) or "/" in name or ":" in name else f"{room}/{name}"
 
 
+def room_lock_path(config, room):
+    """The room's run-lock file, beside its team file."""
+    return team_path(config, room).with_name(f"{room}.run.lock")
+
+
 @contextmanager
-def room_lock(config, room, what):
-    """Hold the room's run lock for one staff or audit run; a second run fails at once instead of interleaving."""
-    path = team_path(config, room).with_name(f"{room}.run.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+def room_lock(config, room, what, wait=0, create=True):
+    """Hold the room's run lock for one staff, audit or parent @ROOM run; a second run waits up to `wait` seconds
+    (none for staff and audit), then fails instead of interleaving. create=False takes the lock only if its file
+    exists (FileNotFoundError if not) and creates nothing."""
+    path = room_lock_path(config, room)
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.open(str(path), (os.O_CREAT if create else 0) | os.O_RDWR, 0o600)
     try:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise Error("room_busy", f"Another staff or audit run for room {room} is in progress, so this {what} "
-                        "did not start. Run it again when that one has finished.", room=room, lock=str(path)) from exc
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise Error("room_busy", f"Another staff, audit or parent @{room} run for room {room} is in "
+                                f"progress, so this {what} did not start and nothing changed. Run it again when "
+                                "that one has finished.", room=room, lock=str(path)) from exc
+                time.sleep(0.05)
         yield
     finally:
         os.close(handle)
@@ -423,8 +438,17 @@ def _ref(member):
 
 def subtree(service, room):
     """References of the room's active members and of everyone below them, in any room."""
+    return {_ref(m) for m in _subtree_members(service, room).values()}
+
+
+def subtree_ids(service, room):
+    """Registry ids of the members subtree names."""
+    return set(_subtree_members(service, room))
+
+
+def _subtree_members(service, room):
     if getattr(service, "store", None) is None:
-        return set()
+        return {}
     with service.store.snapshot():
         everyone = [m for group in service.store.groups() for m in service.store.members(group["id"])]
     children = {}
@@ -436,7 +460,7 @@ def subtree(service, room):
         if member["id"] not in chosen:
             chosen[member["id"]] = member
             pending.extend(children.get(member["id"], []))
-    return {_ref(m) for m in chosen.values()}
+    return chosen
 
 
 def _native(member):
@@ -1035,6 +1059,32 @@ def _remember(config, settings, entries):
         os.close(lock)
 
 
+@contextmanager
+def team_locked(config, room):
+    """Hold the team file's lock, the one _remember and record_native take, and yield the file's path."""
+    path = team_path(config, room)
+    lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield path
+    finally:
+        os.close(lock)
+
+
+def write_team(path, team):
+    """Write a team file whole, as _remember does: a temporary file beside it, then a rename."""
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(team, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def record_native(config, room, alias, native):
     """Point the team file's record of alias at the session now bound to it (audit's new secretary)."""
     path = team_path(config, room)
@@ -1098,6 +1148,9 @@ def render(result):
         lines.append("room: differs (" + "; ".join(
             f"{f['field']}: team {f['team'] or 'none'}, manifest {f['manifest']}"
             for f in result["room_settings"]["fields"]) + "); the team file keeps what it was created with")
+        under = next((f for f in result["room_settings"]["fields"] if f["field"] == "under"), None)
+        if under is not None:
+            lines[-1] += f"; session-dns parent @{room} {under['manifest']} changes under"
     if result.get("files"):
         lines.append(f"contract: {result['files']['contract']} | audit reports: {result['files']['reports']}")
     lines.append(", ".join(f"{status} {count}" for status, count in result["counts"].items()))

@@ -12,12 +12,15 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import time
 
 from . import scope
 from .models import Error
 
 
 TIMEOUT = 60
+# How long a spawn waits for another one making a worktree in the same repository.
+LOCK_WAIT = 600
 ROOT_VARIABLE = "SESSION_DNS_WORKTREE_ROOT"
 
 
@@ -97,6 +100,44 @@ def _is_checkout(target, common, ref):
 
 
 @contextmanager
+def _repository_locked(locks, common):
+    """Hold the lock of one repository (its common git folder) while git changes its worktrees. git is not safe
+    for two `git worktree add` in one repository at once: one can read the other's half-made
+    .git/worktrees/<name> and fail (cannot read .../commondir). The claim on a path does not cover this, since two
+    members of one repository have two paths. The lock file sits in the locks folder beside the registry, never in
+    the repository, and is named by what the git folder is (device and inode), not how its path is spelled: two
+    spellings on a case-insensitive file system are one repository. flock serializes threads (each opens its own
+    descriptor) and processes alike. Only this process holds it: git and what git starts do not inherit it."""
+    folder = Path(locks)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(folder / f"repository-{_repository_key(common)}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise Error("worktree_failed", f"Another spawn kept the worktrees of {common} locked for "
+                                f"{LOCK_WAIT} seconds; spawn again when it has finished.") from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _repository_key(common):
+    """The lock name of the repository whose common git folder is common."""
+    try:
+        status = os.stat(common)
+    except OSError:
+        # Not there (yet): its resolved path stands in.
+        return hashlib.sha256(os.path.realpath(common).encode("utf-8")).hexdigest()[:40]
+    return f"{status.st_dev}-{status.st_ino}"
+
+
+@contextmanager
 def _claimed(locks, target):
     """Hold the claim on one resolved worktree path, or refuse at once: two spawns that would make a worktree at
     the same place (two aliases can resolve to one default path) never interleave."""
@@ -119,7 +160,7 @@ def prepare(planned, locks):
     """Make or find the planned worktree, holding the claim on its path (locks: a folder for the claim files).
     Returns {path, branch, base, created, repository} plus the facts discard goes by: added (this call's
     git worktree add succeeded), directory_created (this call made the folder), branch_created (the branch did not
-    exist and this call's add made it), base_commit.
+    exist and this call's add made it), base_commit, common (the repository's git folder, whose lock discard takes).
 
     A failed add removes nothing but the folder this call made, while it is still empty; the worktree or branch it
     may have left is named in the error (worktree_kept, branch_kept)."""
@@ -127,7 +168,9 @@ def prepare(planned, locks):
     ref = f"refs/heads/{branch}"
     result = {"path": target, "branch": branch, "base": planned["base"], "created": False,
               "repository": repository}
-    with _claimed(locks, target):
+    # The claim on the path first, so a spawn for the same path is refused at once; then the repository's lock,
+    # held from listing its worktrees to the add and what a failed add left.
+    with _claimed(locks, target), _repository_locked(locks, planned["common"]):
         checked_out = _worktrees(repository)
         there = checked_out.get(os.path.realpath(target), False)
         if there is not False:
@@ -175,7 +218,8 @@ def prepare(planned, locks):
             raise Error("worktree_failed", f"{what}: {err or f'git exited with status {status}'}", path=target,
                         **left)
         return {**result, "created": True, "added": True, "directory_created": made_folder,
-                "branch_created": not branch_existed, **({"base_commit": commit} if commit else {})}
+                "branch_created": not branch_existed, "common": planned["common"],
+                **({"base_commit": commit} if commit else {})}
 
 
 def _left_after_failed_add(target, branch, made_folder, branch_existed, repository):
@@ -232,7 +276,7 @@ def discard(prepared, locks):
         return {}
     path, branch, repository = prepared["path"], prepared["branch"], prepared["repository"]
     left = {}
-    with _claimed(locks, path):
+    with _claimed(locks, path), _repository_locked(locks, prepared["common"]):
         if not prepared.get("directory_created"):
             left["worktree_kept"] = path
         else:

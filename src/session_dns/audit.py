@@ -159,7 +159,8 @@ def plan(service, room, *, harness=None, model=None, effort=None, to=None, out=N
         if found.get("id") is not None:
             parent = f"{found['group_name']}/{found['alias']}"
         else:
-            warnings.append(f"The team file's under ({recorded}) is no longer a member; it was skipped.")
+            warnings.append(f"The team file's under ({recorded}) is no longer a member; it was skipped. "
+                            f"session-dns parent @{room} PARENT puts the team under another member.")
     if parent is None and to is None:
         # Then the caller, said out loud; never when the caller is part of what is audited.
         caller = _caller_ref(service)

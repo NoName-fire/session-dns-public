@@ -209,11 +209,19 @@ def _build_parser():
                       "and tree shows the session beneath it")
     join.add_argument("--cross-group", action="store_true", help="allow a parent in another group")
 
-    parent = command(commands, "parent", "Put a member under another member", "set_parent")
-    parent.add_argument("ref", metavar="REF", help="the member to place, or self")
+    parent = command(commands, "parent", "Put a member, or a room's team, under another member", "set_parent")
+    parent.add_argument("ref", metavar="REF|@ROOM",
+                        help="the member to place, or self; @ROOM: the room's team (its team file's under and the "
+                             "members at its top level)")
     parent.add_argument("parent", nargs="?", metavar="PARENT", help="the member it works under")
-    parent.add_argument("--none", action="store_true", help="clear the parent")
-    parent.add_argument("--cross-group", action="store_true", help="allow a parent in another group")
+    parent.add_argument("--none", action="store_true",
+                        help="clear the parent (with @ROOM: the team's under and its top level's parents)")
+    parent.add_argument("--cross-group", action="store_true",
+                        help="allow a parent in another group (implied with @ROOM)")
+    parent.add_argument("--from", dest="from_ref", metavar="REF",
+                        help="@ROOM only: the upper level being replaced (default: the team file's under); its "
+                             "members at the team's top level follow the team")
+    parent.add_argument("--dry-run", action="store_true", help="@ROOM only: print what would change; change nothing")
 
     leave = command(commands, "leave", "Retire an active member binding", "leave")
     leave.add_argument("ref", nargs="?", default="self")
@@ -266,7 +274,8 @@ def _build_parser():
                               "none for no charter)")
     charter.add_argument("--charter-file", metavar="FILE", help="your own charter, from a UTF-8 file")
     spawn.add_argument("--idempotency-key", metavar="KEY",
-                       help="for MACHINE:GROUP/ALIAS: retrying with the same key creates the session there once")
+                       help="for MACHINE:GROUP/ALIAS: retrying with the same key creates the session there once; "
+                            "on this machine it is refused, use --if-absent")
     # Plumbing that another machine's session-dns uses to spawn for one of its sessions.
     spawn.add_argument("--from-host", help=argparse.SUPPRESS)
     spawn.add_argument("--from", dest="from_ref", help=argparse.SUPPRESS)
@@ -547,6 +556,8 @@ def _prepare_arguments(parser, args):
         parser.error("--herdr-session and --herdr-workspace need --front herdr")
     if args.operation == "spawn" and args.base is not None and not args.worktree:
         parser.error("--base needs --worktree")
+    if args.operation == "set_parent" and (args.dry_run or args.from_ref is not None) and not args.ref.startswith("@"):
+        parser.error("--dry-run and --from are for parent @ROOM")
     if args.operation == "charter" and args.listing and args.ref is not None:
         parser.error("charter --list takes no member")
 
@@ -711,7 +722,35 @@ def _ask_result(result):
 
 
 def _parent_result(result):
-    return f"{_binding_line(result['member'])} | under {result['parent'] or 'nobody'}"
+    if "room" not in result:
+        return f"{_binding_line(result['member'])} | under {result['parent'] or 'nobody'}"
+    # parent @ROOM: one line per member moved or kept, one for the team file.
+    lines = [f"Plan for room {result['room']} (dry run: nothing changed)"] if result["dry_run"] else []
+    def who(ref, native):
+        # The session too: an alias can be bound to another session than the one meant.
+        return f"{ref} ({native})" if ref and native and ref != native else ref or native
+
+    for member in result["members"]:
+        if member["status"] == "kept":
+            lines.append(f"{member['ref']}: kept under {who(member['parent'], member['parent_native'])}; to move "
+                         f"it: {member['move_with'][0]}, or with the team: {member['move_with'][1]}")
+        else:
+            verb = "would move" if result["dry_run"] else "moved"
+            lines.append(f"{member['ref']}: {verb} from {who(member['from'], member.get('from_native')) or 'nobody'} "
+                         f"to {member['to'] or 'nobody'}")
+    team_file, previous = result["team_file"], result["previous"]
+    after = who(result["under"], result.get("under_native")) or "none"
+    if (previous["under"], previous.get("under_native")) == (result["under"], result.get("under_native")):
+        line = f"team file {team_file['path']}: under {after}, unchanged"
+        if team_file["status"] != "unchanged":
+            line += "; would update its members' parents" if result["dry_run"] else "; its members' parents updated"
+    else:
+        before = who(previous["under"], previous.get("under_native")) or "none"
+        line = f"team file {team_file['path']}: {'would set' if result['dry_run'] else 'under'} {before} -> {after}"
+    if not result["changed"]:
+        line += "; nothing to change"
+    lines.append(line)
+    return "\n".join(lines)
 
 
 def _leave_result(result):
@@ -1563,7 +1602,7 @@ def main(argv=None):
         config = Config.from_env(db=db, host=host)
         readonly = operation in _READONLY_OPERATIONS or (
             operation in _OPTIONAL_CACHE_OPERATIONS and not Path(config.db).expanduser().exists()
-        ) or (operation in ("staff", "audit") and arguments["dry_run"])
+        ) or (operation in ("staff", "audit", "set_parent") and arguments["dry_run"])
         service = Service(config, self_ref=self_ref, readonly=readonly)
         try:
             result = _call(service, operation, arguments)

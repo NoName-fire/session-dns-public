@@ -6,15 +6,16 @@
 
 | 角色 | 做什么 | 不做什么 | 上级 | 合适的宿主和模型 |
 |---|---|---|---|---|
-| root | owner 的会话：确认契约、做决定、读秘书报告 | | 无 | 任意 |
+| `root` | owner 的会话：在一个或多个项目房间之上，只和 principal 说话；确认契约、做决定、跑审计、把秘书的结论原样交给 owner | 不实现、不调试、不改项目文件，不给 worker 派任务，不替 principal 拆分工作 | 无（owner） | 随时收得到信的会话，见下 |
 | `principal` | 拆分工作、写验收契约、派任务、审阅交付、做决定 | 不改项目文件，不跑长探索，不亲手调试 | root | Codex `gpt-6.3-astra` `high`；Claude Code `opus` 或 `fable` `high` |
 | `worker` | 在任务指定的写路径里实现，用宿主子代理扇出，写交接文件后 `report` | 不写别人的路径，不自行改已约定的接口 | 它的 principal | Claude Code `sonnet`；Codex `gpt-6.3-astra`；agy `gemini-4-neon-high` |
 | `reviewer` | 对照验收条目独立检查一份工作，自己跑检查 | 只读，不修 | 它的 principal | 与被审的 worker 不同家族：Claude `opus` 审 Codex，反之亦然 |
 | `secretary` | 独立审计：重跑验证、核对声称与证据、找出停滞，向 owner 报告 | 只读：不派任务、不改契约、不修问题；不听团队成员的指挥 | root，不在它审计的团队里 | agy `gemini-4-hydrogen-medium` `medium`；Claude Code `haiku` |
 
-- 每个角色有一份章程（charter），`spawn --role` 与内置章程同名时（`principal`、`worker`、`reviewer`、`secretary`）自动放在首条任务前面；worker 的章程另附它所在宿主的扇出说明。`--charter none` 不用章程，`--charter-file <文件>` 用自己的；`session-dns charter --list` 列出内置章程。
+- 每个角色有一份章程（charter），`spawn --role` 与内置章程同名时（`root`、`principal`、`worker`、`reviewer`、`secretary`）自动放在首条任务前面（root 用 `--role root`）；worker 的章程另附它所在宿主的扇出说明。`--charter none` 不用章程，`--charter-file <文件>` 用自己的；`session-dns charter --list` 列出内置章程。
 - 章程只有一处一定送到：首条任务。Codex、agy、DSH 成员和 `--front herdr` 的 Claude Code 压缩上下文后就没有它了，要用 `session-dns charter` 重读；session-dns 在后台运行的 Claude Code 成员另在每一轮的系统提示里带着它。给这些成员的任务书里写一句“压缩后先运行 `session-dns charter`”。看某个成员拿到的章程用 `session-dns charter <地址>`；`read <地址> --first 1` 先读到的是建会话时的引导语，不是章程。
 - Codex 成员在它所在机器的托管 daemon 里运行，用的是那台机器上已安装的 `session-dns`。新命令（`charter`、`check --brief`、`check --id`、`send @room` 等）要等新版装到那台机器上才能在 Codex 成员里用；先 `session-dns version --json` 看 `features` 里有没有 `teams`。
+- 谁能当 root：随时收得到信的会话。用 `spawn` 建的会话可以：session-dns 自己在后台运行它，信一到就开始一轮。在开着 Desktop 队列的机器上，Codex Desktop 里建的对话只在 Desktop 应用加载着它时才收信，principal 的汇报和秘书的报告会一直排着；所以 root 用 `spawn` 建，再用 `session-dns parent @<room> <root>` 把团队移到它下面。
 - 管理只设两级：principal 和 worker。一个 principal 的直接 worker 长期超过 6 到 8 个、且能分出互不相交的领域时，才在它下面加一个子 principal。
 - 同一宿主内的并行交给宿主自己的子代理，不用 session-dns 再建成员；子代理不是成员，收不到信。
 
@@ -60,12 +61,12 @@ session-dns staff team.json                  # 建；--jobs N 是每层同时建
 - 上级的默认值：`principal` 和 `secretary` 在 `under` 之下（不写 `under` 时是调用者自己，调用者没登记时没有上级）；其他角色在清单自己的 principal 之下，清单里没有 principal 时在房间里唯一的 principal 之下。有多个或一个都没有时，报错并列出需要写明 `parent` 的成员。`parent` 写别名（清单里的或房间里已有的），或别的房间的 `<room>/<alias>`。
 - 秘书不在它审计的团队里：上级是房间成员、或在任何房间成员之下（包括别的房间里的下属）的秘书被拒绝，包括 principal 自己运行 `staff` 时的默认上级。owner 的根会话要在自己的房间里（例如 `hq`），不要和团队同房间；`under` 写房间外的成员。`under` 不能是秘书，谁也不能在秘书之下。一个房间一个秘书，跨多次 `staff` 也一样：房间已有活跃的秘书时，清单里别名不同的秘书记为 `skipped` 并写明原因，`staff` 从不建第二个秘书。
 - 只增不减：房间不存在就建（需要 `scope`），已存在就不动它。别名上已有成员、宿主和角色都相同时为 `existing`；不同，或别名现在绑定的会话不是团队文件记下的那个时为 `differs`，什么都不改、不发，团队文件也不改。从不退掉、替换或移动成员。重跑同一份清单是安全的：团队文件保留第一次记下的状态和 `spawned`。首条消息是否送到只看账本：`staff` 用 spawn 建出的成员，账本里没有它的首条消息（键 `staff-first:<room>/<alias>:<原生 ID>`）已到达的记录时（投递失败，或那次运行在登记之后、发出之前停了），重跑先以它登记的上级的身份补发，再处理它的下属；上级已不在，或按建成员时的规则已不合格（秘书的上级如今在被审计的团队里）时，它记为 `skipped` 并写明原因，什么都不发。手工 `join` 进来的成员从不收到首条消息。
-- 顺序：先房间，再一层一层建成员，同层的兄弟最多 `--jobs` 个同时建。一个成员失败或 `differs` 时不影响兄弟，它下面的成员记为 `skipped`。有 `failed` 或 `differs` 时退出码非 0。同一个房间同时只能跑一个 `staff` 或 `audit`，第二个立即报 `room_busy`（`--dry-run` 不受限）。
+- 顺序：先房间，再一层一层建成员，同层的兄弟最多 `--jobs` 个同时建。一个成员失败或 `differs` 时不影响兄弟，它下面的成员记为 `skipped`。有 `failed` 或 `differs` 时退出码非 0。同一个房间同时只能跑一个 `staff`、`audit` 或 `parent @<room>`：第二个 `staff`、`audit` 立即报 `room_busy`（它们的 `--dry-run` 不受限），`parent @<room>`（含它的 `--dry-run`）最多等 10 秒再报。
 - 每个成员都收到首条消息：它的任务，或一条待命便条（等上级派任务，不需要汇报或回复，结束本轮）。待命便条照样开启成员的第一轮，所以章程总在它的上下文里；但它是便条，不是任务：没有人等它，汇报不会绑定到它，也不会因它收到停下通知，`digest` 里也不出现。
 - 前言的 `Teammates:` 一行列出房间里已有的成员，再加上这次编制要建的成员（标 `being created`）。principal 比它的下属先建，所以它的名单写着下属“之后才建，建好后 `session-dns whoami` 能看到”。
 - 首条消息以成员的上级为发件人；上级就是运行 `staff` 的会话，或成员没有上级时，由运行 `staff` 的会话自己发出。结果里每个成员的 `sender` 写明发件人。成员对首项任务的 `report` 因此回到上级，回信也是；按汇报的收件顺序（见下），有上级的成员对首条任务的汇报本来也发给上级。
 - 每个 principal 的首条消息末尾先列团队文件的绝对路径：契约（要写在这里）、看板 `.team/BOARD.md`、决策日志 `.team/DECISIONS.md`、交接目录 `.team/handoffs/`，以及秘书的报告目录（团队不写那里）。再附一份名单：这次编制的直接下属，每人一行，写明地址、宿主、型号、有没有 worktree，以及是否已带首项任务（带的话给出任务的第一行）。
-- 清单不写 `contract`、`reports` 时，默认是房间第一个 scope 下的 `.team/CONTRACT.md` 和 `.team/reports`（不按清单自己的 scope）。房间设置（`under`、`contract`、`reports`、`lang`）在团队文件新建时写入，之后的清单改不了它们：给了不同的值时结果列出 `room: differs`，退出码 1，团队文件照旧。要改就直接编辑团队文件。`under` 记成完整地址 `<room>/<alias>`（清单里的短别名按运行 `staff` 的会话所在房间解析），成员的 `parent` 也一样，旁边各记当时的会话。
+- 清单不写 `contract`、`reports` 时，默认是房间第一个 scope 下的 `.team/CONTRACT.md` 和 `.team/reports`（不按清单自己的 scope）。房间设置（`under`、`contract`、`reports`、`lang`）在团队文件新建时写入，之后的清单改不了它们：给了不同的值时结果列出 `room: differs`，退出码 1，团队文件照旧。`under` 用 `session-dns parent @<room> <上级>` 改（见下面「换上级」），其余的要改就直接编辑团队文件。`under` 记成完整地址 `<room>/<alias>`（清单里的短别名按运行 `staff` 的会话所在房间解析），成员的 `parent` 也一样，旁边各记当时的会话。
 - 应用过的清单合并进注册库旁的 `teams/<room>.json`，`digest` 和 `audit` 从这里找契约、报告目录、看板、决策日志、交接目录、语言、秘书和它的型号。这些路径在团队文件新建时记下，之后改房间的 scope 不会移动它们。团队文件还记下房间的注册 ID：房间归档后又建了同名房间时，旧团队文件不算新房间的，新房间要重新 `staff`，旧文件改名为 `teams/<room>.json.room-<旧 ID>` 保留；每个成员另记 spawn 实际给的 worktree 和章程（`spawned`）。失败或跳过的尝试不会覆盖已经建成的成员的记录。
 
 通常只给 principal 写目标，worker 留空待命，由 principal 按名单给每个 worker 写任务书。清单里预先给 worker 写任务，用于 principal 自己运行 `staff` 在自己之下加 worker 的时候。
@@ -88,6 +89,19 @@ session-dns staff team.json                  # 建；--jobs N 是每层同时建
 
 之后房间里有两个 principal，没有自己 principal 的清单要给每个 worker 写 `parent`。
 
+### 换上级
+
+团队整体换到另一个成员之下（例如换了 root）用一条命令，不用手改团队文件：
+
+```sh
+session-dns parent @shop hq/root --dry-run              # 列出会移动和保留的成员、团队文件的改动，不改注册库和团队文件
+session-dns parent @shop hq/root                        # 改团队文件的 under/under_native，团队的顶层随之移到 hq/root 之下
+session-dns parent @shop hq/root --from hq/old          # 指明被换掉的上一级（团队文件没记 under 时，或要带走 kept 的成员）
+session-dns parent @shop --none                         # 清除 under 和随团队的顶层成员的上级
+```
+
+团队的顶层是房间里没有上级、或上级不在团队里的成员；worker 等上级在团队里的成员不动。顶层成员没有上级、上级已退房、或上级正是被换掉的那个会话（`--from`，否则团队文件的 `under_native`）时随团队移动；上级是团队外别的成员（例如清单里另给了 `parent` 的秘书）时保留，输出里记为 `kept` 并给出移动它的命令。团队文件没记 `under` 时（`staff` 由 root 运行、清单没写 `under`），principal 在运行 `staff` 的会话之下，默认保留，加 `--from <那个会话>` 才移动。新上级的规则和 `under` 一样：已登记、不是秘书、不在团队里。命令与同一房间的 `staff`、`audit` 共用运行锁，它们在跑时最多等 10 秒后报 `room_busy`，所以新建的 principal、秘书不会挂到已经换掉的上级之下。之后的 `audit` 让新秘书在新上级之下。再运行一次时什么都不改。单个成员仍用 `session-dns parent <room>/<alias> <上级>`。
+
 ## 成员之间怎样说话
 
 - 任务只由上级派：`session-dns send <worker> --task-file brief.md`（默认就是任务）。`report` 回到派任务的人，别人派任务会把汇报截走（上级只收到一行便条）。
@@ -101,6 +115,7 @@ session-dns staff team.json                  # 建；--jobs N 是每层同时建
 ## 工作区和写路径
 
 - 每个写者一个 worktree 和分支：清单里 `"worktree": true`（或 `spawn --worktree`）在仓库旁的 `<仓库>.worktrees/<room>-<alias>` 建 worktree，分支 `<room>/<alias>`，从 `base`（默认当前 `HEAD`）分出，并把它加进房间的范围。只读的角色（principal、reviewer、秘书）不需要。
+- 同一层的成员并行建，但同一个仓库的 worktree 一个接一个建（注册库旁的锁，跨进程也一样）：git 不能在一个仓库里同时运行两个 `git worktree add`。
 - 写路径写在任务书和看板上。两个任务的写路径有交集时一个接一个做，不并行。跨模块的改动先合入接口和它的测试，再分派实现。
 - 交接文件放在主工作树的 `.team/handoffs/`，在 worker 自己的 worktree 之外；任务书要把它列为可写路径。需要干净环境的检查（例如 QA 从头安装、跑全量测试）可以在临时目录里克隆仓库再跑。
 - principal 的抽查是运行契约里写好的验证命令；新的复现脚本和探查交给 worker 作为任务。

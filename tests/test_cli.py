@@ -1174,7 +1174,7 @@ while time.monotonic() < deadline and not (root / "finish").exists():
         self.assertIn("| charter worker", self.cli("whoami", "--self", f"codex:{SPAWNED}").stdout.splitlines()[0])
         self.assertTrue(self.cli("charter", "room/worker").stdout.startswith("You are a worker in this room."))
         listed = self.cli("charter", "--list").stdout.splitlines()
-        self.assertEqual([line.split(" | ")[0] for line in listed], ["principal", "reviewer", "secretary", "worker"])
+        self.assertEqual([line.split(" | ")[0] for line in listed], ["principal", "reviewer", "root", "secretary", "worker"])
         self.assertEqual(self.cli("charter", "room/lead").stdout, "room/lead has no charter.\n")
         self.cli("charter", "room/lead", "--list", expected=2)
         self.cli("spawn", "room/x", "--charter", "worker", "--charter-file", "f", expected=2)

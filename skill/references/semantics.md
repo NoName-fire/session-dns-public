@@ -80,6 +80,7 @@
   - 宿主没有确认是否收下消息时结果是 `unknown` 加 `delivery-unconfirmed`，用同一个键再看；只有明确拒收才是 `failed`。
   - 别的进程（Desktop 或终端）持有 Codex 会话时，正在跑的回合在记录里显示为被打断且没有结束时间；一天之内的这种回合按进行中处理。
   - 启用 Desktop 队列时，没加载的 Codex 会话分两种：session-dns 自己建的会话由受管 daemon 重新加载并立刻开始回合，其余的只排进队列，等创建它的应用（Desktop）加载后消费。自己建的会话靠建会话时写入的 `threadSource: session-dns` 识别，早先建的按 originator（`waystone-codex-bridge` 或 `session-dns`）识别；daemon 给新会话记的 originator 是它启动后第一个连接的客户端名，所以不能只靠它。
+  - 所以团队的 root 要是随时收得到信的会话：用 `spawn` 建的会话收得到。启用 Desktop 队列时，在 Codex Desktop 里建的对话只在应用加载着它时才收信，发给它的汇报和审计报告会一直等着；root 改用 `spawn` 建，再用 `parent @<room> <root>` 把团队移过去（见 [团队](teams.md)）。
   - `ask` 得出不会再变的结论后，这条消息不再出现在 `tree` 的 `in_flight` 里。
 - 监督进程（其他机器上的目标由跟进进程）最长观察 24 小时。结束后若目标没有能到达发件人的汇报或回复，发件人收到一封 `settled` 信件，写明状态、观察位置、消息是否仍未读和末条可见消息。
 - 无法观察时先等 15 分钟回复或汇报；期间 Stop hook 表明读到这封信的回合已结束时，立即发信说明对方读了信、回合结束而没有回复或汇报。都没有时只发一封信，说明不会再有停下通知。每条消息最多一封 `settled`（幂等键 `settled-<dispatch>`），停在审批时一封提醒（`blocked-<dispatch>`）。
@@ -190,7 +191,7 @@ JSON：`{"member": …, "dispatch": {…, "form": "record", "delivery_status": "
 
 ### 角色章程
 
-- 章程是某个角色的常设指令。内置四份：`worker`、`principal`、`secretary`、`reviewer`（原文在 `src/session_dns/charters/`）。`worker` 章程后面附上该成员 harness 的说明（Claude Code、Codex、agy、DSH 各自怎样扇出子代理），其他章程不附。
+- 章程是某个角色的常设指令。内置五份：`worker`、`principal`、`secretary`、`reviewer`、`root`（原文在 `src/session_dns/charters/`）。`worker` 章程后面附上该成员 harness 的说明（Claude Code、Codex、agy、DSH 各自怎样扇出子代理），其他章程不附。
 - 投递：首条任务的前言里，房间与身份三行之后、任务正文之前，放章程全文，再加一行 `Re-read this any time with: session-dns charter`。所有 harness 都这样投递；首条任务过长改存信时，章程随前言一起存入信件。`--no-preamble` 连章程一起省掉（章程仍记录，`charter` 仍能读出）。不带首条任务的 spawn 不发章程，只记录；`staff` 给每个成员一条首条消息（任务，或开启第一轮的待命便条）正是为此。
 - 持久投递：Claude Code 会话（无界面、由 session-dns 运行回合的那种）另把章程写入 `<注册库目录>/claude/<会话ID>.charter.md`，建会话和之后每个回合都带 `--append-system-prompt-file <该文件>`，因此压缩上下文后章程仍在系统提示里。`--front herdr` 的交互 Claude Code、Codex、agy、DSH 只有首条任务里的那份，压缩后要靠 `session-dns charter` 重读。
 - 副本：spawn 在会话建成时把章程名和全文记在 `<注册库目录>/members/<harness>-<会话身份的哈希>.json`（不改注册库结构），用了 `--worktree` 时也记下 worktree。副本按会话身份对应：登记失败后用 `join` 认领的会话也读得到；文件里写明会话身份，注册库重建后遗留的旧文件不会被当成别的会话的章程。

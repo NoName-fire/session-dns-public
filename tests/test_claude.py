@@ -795,7 +795,7 @@ class ClaudeCliTests(ClaudeTurnCase):
             copy = call["argv"][call["argv"].index("--append-system-prompt-file") + 1]
             self.assertEqual(Path(copy).read_text(encoding="utf-8").strip(), given["text"])
         self.assertEqual(self.cli("whoami", "--self", f"claude:{session}")["self"]["charter"], "worker")
-        self.assertEqual(len(self.cli("charter", "--list")["charters"]), 4)
+        self.assertEqual(len(self.cli("charter", "--list")["charters"]), 5)
         # The worktree is the same project as the repository.
         node = self.cli("tree", "@room", "--live")["roots"][0]
         self.assertEqual((node["project"]["repo"], node["project"]["worktree"], node["project"]["branch"]),

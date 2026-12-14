@@ -96,7 +96,7 @@ session-dns 仍只在回合边界排队，不打断正在运行的回合。
 
 ## 团队
 
-`spawn --worktree` 让成员在自己的 git worktree 和分支（`<room>/<alias>`）里工作；`--role worker|principal|secretary|reviewer` 自动附上该角色的章程，`session-dns charter` 随时重读。`staff MANIFEST` 按一份 JSON 清单一次建好多层团队（principal、各 harness 的 worker、独立的 secretary），可重复运行；`digest @ROOM` 给出只读的证据包（谁在等谁、谁停滞、哪些汇报有可核对的文件或提交）；`audit ROOM` 写下证据包，在秘书别名上新开一个会话按合约审计并写 `report.md`。何时审计由你安排。做法见 [团队](skill/references/teams.md)。
+`spawn --worktree` 让成员在自己的 git worktree 和分支（`<room>/<alias>`）里工作；`--role worker|principal|secretary|reviewer|root` 自动附上该角色的章程，`session-dns charter` 随时重读。`staff MANIFEST` 按一份 JSON 清单一次建好多层团队（principal、各 harness 的 worker、独立的 secretary），可重复运行；`digest @ROOM` 给出只读的证据包（谁在等谁、谁停滞、哪些汇报有可核对的文件或提交）；`audit ROOM` 写下证据包，在秘书别名上新开一个会话按合约审计并写 `report.md`。何时审计由你安排。做法见 [团队](skill/references/teams.md)。
 
 ## 其他机器
 
@@ -126,7 +126,7 @@ session-dns 没有服务器，也没有常驻进程。每台机器保留自己�
 | 核对范围 | `check-scope --path PATH [PATH ...]`、`check-scope --text TEXT`，两种输入可合用 |
 | 查阅 | `resolve REF`、`read REF [--outline\|--compactions\|--first N\|--from INDEX [--count N]\|--last N] [--pages K] [--budget-chars N]`、`search REF QUERY`、`search @GROUP QUERY`。`REF` 可写成 `MACHINE:REF` 读其他机器上的会话。截断页末行是 `Next: session-dns read …`，原样运行即得下一页 |
 | 创建 | `spawn GROUP/ALIAS [--harness codex\|dsh\|agy\|claude] [--name TITLE] [--cwd DIR] [--model MODEL] [--effort LEVEL] [--prompt TEXT\|--task-file FILE] [--worktree [PATH] [--base REV]] [--charter NAME\|none\|--charter-file FILE]` |
-| 团队 | `staff MANIFEST\|- [--dry-run] [--jobs N]`、`staff --template`、`digest REF\|@GROUP [--since TIME] [--out FILE]`、`audit GROUP [--wait] [--dry-run]`、`charter [REF]` |
+| 团队 | `staff MANIFEST\|- [--dry-run] [--jobs N]`、`staff --template`、`digest REF\|@GROUP [--since TIME] [--out FILE]`、`audit GROUP [--wait] [--dry-run]`、`charter [REF]`、`parent REF PARENT\|--none`、`parent @GROUP PARENT\|--none [--from REF] [--dry-run]`（把团队整体换到另一个成员之下） |
 | 投递 | `send REF TEXT`、`send @GROUP[:ROLE] TEXT`、`send REF --task TEXT`、`send REF -` 从 stdin 读、`send REF --task-file FILE`。可加 `--idempotency-key KEY`、`--cross-group`、`--wait`、`--form auto\|inline\|wake`、`--kind task\|note\|question`、`--rewake`、`--notify`；`nudge REF` 补发提示 |
 | 信箱 | `check [--peek]`、`check --brief`、`check --id ID`、`inbox [--sent] [--all] [--limit N]`、`reply ID TEXT\|--task-file FILE\|-` |
 | 派生与汇报 | `tree [REF\|@GROUP] [--live] [--subagents] [--watch [SECONDS]]`、`open REF [--print]`、`report --done\|--failed SUMMARY [--handoff TEXT] [--to REF\|parent]`、`spawn ... [--notify\|--no-notify]` |

@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -48,6 +48,8 @@ _AGY_REQUEST = "<USER_REQUEST>"
 _TREE_SCHEMA = 1
 # `tree` with no REF leaves out a room with no activity for this many days; `tree --all` shows every room.
 TREE_QUIET_DAYS = 7
+# How long parent @ROOM waits for a staff, audit or parent run of the room that holds its run lock.
+TEAM_RUN_WAIT = 10
 _IN_FLIGHT_HOURS = 24
 _IN_FLIGHT_LIMIT = 5
 _QUEUED_GRACE = 60
@@ -764,10 +766,15 @@ class Service:
         self._annotate(native)
         return member
 
-    def set_parent(self, ref="self", parent=None, none=False, cross_group=False):
-        """Put a registered member under another member, or under nobody."""
+    def set_parent(self, ref="self", parent=None, none=False, cross_group=False, dry_run=False, from_ref=None):
+        """Put a registered member under another member, or under nobody. @ROOM moves the room's team
+        (set_team_parent)."""
+        if isinstance(ref, str) and ref.startswith("@"):
+            return self.set_team_parent(ref, parent, none=none, dry_run=dry_run, from_ref=from_ref)
         if (parent is None) == (not none):
             raise Error("invalid_parent", "Name the parent, or pass --none to clear it.")
+        if dry_run or from_ref is not None:
+            raise Error("invalid_argument", "--dry-run and --from are for parent @ROOM.")
         with self._membership(), self.store.write():
             member = self._resolve(ref)
             if member["id"] is None:
@@ -778,6 +785,255 @@ class Service:
             member = self.store.member_by_native(member["harness"], member["native_id"])
         self._annotate(Native(member["harness"], member["native_id"]))
         return {"member": member, "parent": f"{above['group_name']}/{above['alias']}" if above else None}
+
+    def set_team_parent(self, room, parent=None, none=False, dry_run=False, from_ref=None):
+        """Put a room's team under another member (or under nobody).
+
+        The team is the room's active members and everyone below them. Its top level is each active member of the
+        room without a parent, or whose parent is not in the team; a member under someone in the team is never
+        touched. The upper level being replaced is one session: --from REF, else the team file's under_native,
+        else (a file written without under_native) the session at its under now. A top-level member follows the
+        team when it has no parent, when its parent has left, or when its parent is that session; any other is
+        kept and named with the command that moves it.
+
+        Under the room's run lock (the one staff and audit hold from planning to spawning) and the team file's
+        lock: the registry first, then the team file, written from what the registry then holds."""
+        from . import staffing
+        if (parent is None) == (not none):
+            raise Error("invalid_parent", "Name the parent, or pass --none to clear it.")
+        room = identity.slug(room[1:] if isinstance(room, str) and room.startswith("@") else room)
+        for given, what in ((parent, "The parent"), (from_ref, "--from")):
+            if isinstance(given, str) and given.startswith("@"):
+                raise Error("invalid_parent", f"{what} {given} is a room; name one member: <room>/<alias>.")
+        with self.store.snapshot():
+            # The room as found now, by its registry id: the one this command changes once it holds the locks.
+            room_id = self.store.group(room)["id"]
+        # A room without a team file: no_team at once, creating nothing, unless a first staff of the room holds its
+        # run lock and has not written the file yet; then wait for that run as for any other, and look again.
+        staffed = self._team_of(staffing, room, absent_ok=True) is not None
+        if not staffed and not staffing.room_lock_path(self.config, room).exists():
+            self._team_of(staffing, room)
+        with ExitStack() as held:
+            try:
+                held.enter_context(staffing.room_lock(self.config, room, f"parent @{room}", wait=TEAM_RUN_WAIT,
+                                                      create=staffed))
+            except FileNotFoundError:
+                # The run-lock file went away meanwhile: no team file still means no_team.
+                self._team_of(staffing, room)
+                held.enter_context(staffing.room_lock(self.config, room, f"parent @{room}", wait=TEAM_RUN_WAIT))
+            return self._set_team_parent_locked(staffing, room, room_id, parent, none, dry_run, from_ref)
+
+    def _set_team_parent_locked(self, staffing, room, room_id, parent, none, dry_run, from_ref):
+        """set_team_parent under the room's run lock."""
+        self._team_of(staffing, room)
+        with staffing.team_locked(self.config, room) as path:
+            if dry_run or self.readonly:
+                # The same locks as a change, and the registry read only now that they are held: the plan is a
+                # state that existed.
+                self.store.reread()
+                with self.store.snapshot():
+                    team = self._team_of(staffing, room)
+                    planned = self._team_parent_plan(staffing, room, team, parent, none, from_ref, room_id)
+                return self._team_parent_result(planned, room, True)
+            try:
+                with self._membership(), self.store.write():
+                    team = self._team_of(staffing, room)
+                    planned = self._team_parent_plan(staffing, room, team, parent, none, from_ref, room_id)
+                    for move in planned["moves"]:
+                        self.store.db.execute(f"UPDATE members SET spawned_by=?,updated_at=({NOW}) WHERE id=?",
+                                              (planned["target_id"], move["id"]))
+            except sqlite3.Error as exc:
+                raise Error("registry_error", f"The registry could not be written ({exc}). Nothing changed: no "
+                            "member was moved (the registry rolled back) and the team file was not written.",
+                            room=room) from exc
+            result = self._team_parent_result(planned, room, False)
+            if planned["team"] is not None:
+                try:
+                    staffing.write_team(path, planned["team"])
+                except OSError as exc:
+                    moved = [m["ref"] for m in result["members"] if m["status"] == "moved"]
+                    done = (f"The registry has {len(moved)} member(s) moved under {planned['under'] or 'nobody'} "
+                            f"({', '.join(moved)}), but" if moved else "No member needed moving, but")
+                    before = planned["previous"]["under"] or "none"
+                    raise Error("team_write_failed", f"{done} the team file {path} could not be written: "
+                                f"{exc.strerror or exc}. It still records under {before}. "
+                                "Run the same command again to write it.", room=room, moved=moved,
+                                team_file=str(path)) from exc
+        self._annotate(*(Native(*m["native"].split(":", 1)) for m in result["members"] if m["status"] == "moved"))
+        return result
+
+    def _team_of(self, staffing, room, absent_ok=False):
+        """The room's team file, or no_team: missing (None with absent_ok), unreadable, or with fields of the wrong
+        type."""
+        path = staffing.team_path(self.config, room)
+        try:
+            team = staffing.read_team(self.config, room)
+        except (OSError, ValueError) as exc:
+            raise Error("no_team", f"Room {room}'s team file {path} cannot be read: {exc}.", room=room,
+                        team_file=str(path)) from exc
+        if team is None:
+            if absent_ok:
+                return None
+            raise Error("no_team", f"Room {room} has no team file: it was never staffed with session-dns staff. To "
+                        "put one member under another, use session-dns parent REF PARENT.", room=room)
+        problem = None
+        if not isinstance(team, dict):
+            problem = "it is not a JSON object"
+        else:
+            records = team.get("members")
+            problem = next((f"{key} is not a string" for key in ("under", "under_native")
+                            if team.get(key) is not None and not isinstance(team[key], str)), None)
+            if problem is None and records is not None and not isinstance(records, dict):
+                problem = "members is not an object"
+            for alias, record in (records or {}).items() if problem is None else ():
+                if not isinstance(record, dict):
+                    problem = f"members.{alias} is not an object"
+                else:
+                    problem = next((f"members.{alias}.{key} is not a string" for key in ("parent", "parent_native")
+                                    if record.get(key) is not None and not isinstance(record[key], str)), None)
+                if problem:
+                    break
+        if problem:
+            raise Error("no_team", f"Room {room}'s team file {path} cannot be read: {problem}. Fix the file, or move "
+                        "it aside and run session-dns staff again.", room=room, team_file=str(path))
+        return team
+
+    def _member_row(self, member_id):
+        """A member row by id, active or retired, with its room's name and whether it is still active."""
+        row = self.store.db.execute(
+            "SELECT m.id, m.alias, m.harness, m.native_id, m.archived_at, g.name AS group_name, "
+            "g.archived_at AS group_archived_at FROM members m JOIN groups g ON g.id=m.group_id AND g.host=m.host "
+            "WHERE m.id=? AND m.host=?", (member_id, self.config.host)).fetchone()
+        if row is None:
+            return None
+        return {"id": row["id"], "ref": f"{row['group_name']}/{row['alias']}",
+                "native": f"{row['harness']}:{row['native_id']}",
+                "active": row["archived_at"] is None and row["group_archived_at"] is None}
+
+    def _replaced_session(self, staffing, room, team, from_ref, team_ids):
+        """(session, label): the upper level being replaced, as one harness:id, or (None, None)."""
+        if from_ref is not None:
+            found = self._resolve(from_ref)
+            if found.get("id") is None:
+                known = self.store.db.execute("SELECT 1 FROM members WHERE host=? AND harness=? AND native_id=?",
+                                              (self.config.host, found["harness"], found["native_id"])).fetchone()
+                if not known:
+                    raise Error("member_not_found", f"{from_ref} is not a session the registry knows. --from names "
+                                "the upper level being replaced: a member, or the HARNESS:ID of one that left.")
+                native = f"{found['harness']}:{found['native_id']}"
+                return native, native
+            if found["id"] in team_ids:
+                raise Error("invalid_parent", f"{found['group_name']}/{found['alias']} is part of the team of room "
+                            f"{room}: --from names the upper level being replaced, outside the team.")
+            return f"{found['harness']}:{found['native_id']}", f"{found['group_name']}/{found['alias']}"
+        if team.get("under_native"):
+            return team["under_native"], team.get("under") or team["under_native"]
+        if team.get("under"):
+            # Written before under_native was kept: the session at that reference now.
+            try:
+                found = self._resolve(staffing.qualified(team["under"], room))
+            except Error:
+                found = {}
+            if found.get("id") is not None:
+                return f"{found['harness']}:{found['native_id']}", f"{found['group_name']}/{found['alias']}"
+        return None, None
+
+    def _team_parent_plan(self, staffing, room, team, parent, none, from_ref=None, room_id=None):
+        """What parent @ROOM changes, read in the caller's transaction (see set_team_parent). Checks PARENT as
+        staff and audit do, and that the room is still the one found before waiting (room_id): the team file was
+        already checked to be the current room's."""
+        group = self.store.group(room)
+        if room_id is not None and group["id"] != room_id:
+            raise Error("room_replaced", f"Room {room} was archived and another room named {room} was made while "
+                        f"this parent @{room} waited for the room's lock. Nothing changed. Look at the new room "
+                        f"(session-dns group show {room}) and run the command again if it is meant for it.",
+                        room=room)
+        team_ids = staffing.subtree_ids(self, room)
+        team_refs = staffing.subtree(self, room)
+        above = None
+        if not none:
+            above = self._resolve(parent)
+            if above["id"] is None:
+                raise Error("member_not_found", f"{parent} is not a registered member. A team's upper level must be "
+                            "a member of a room.")
+            ref = f"{above['group_name']}/{above['alias']}"
+            if above.get("role") == staffing.SECRETARY:
+                raise Error("invalid_parent", f"{ref} is a secretary: it audits a team and has none under it.")
+            if ref in team_refs:
+                raise Error("invalid_parent", f"{ref} is part of the team of room {room} (its members and everyone "
+                            "below them): a team's upper level is outside it.")
+        under = f"{above['group_name']}/{above['alias']}" if above else None
+        under_native = f"{above['harness']}:{above['native_id']}" if above else None
+        target = above["id"] if above else None
+        old, old_label = self._replaced_session(staffing, room, team, from_ref, team_ids)
+        moves, kept, settled = [], [], []
+        for member in self.store.members(group["id"]):
+            current = member.get("spawned_by")
+            if current is not None and current in team_ids:
+                continue  # Under a member of the team: never touched.
+            entry = {"id": member["id"], "ref": f"{room}/{member['alias']}", "alias": member["alias"],
+                     "native": f"{member['harness']}:{member['native_id']}"}
+            above_row = self._member_row(current) if current is not None else None
+            if current == target:
+                settled.append(entry)
+            elif above_row is None or not above_row["active"] or above_row["native"] == old:
+                moves.append({**entry, "from": above_row["ref"] if above_row else None,
+                              "from_native": above_row["native"] if above_row else None})
+            else:
+                single = (f"session-dns parent {entry['ref']} {under} --cross-group" if under
+                          else f"session-dns parent {entry['ref']} --none")
+                whole = f"session-dns parent @{room} {under or '--none'} --from {above_row['ref']}"
+                kept.append({**entry, "parent": above_row["ref"], "parent_native": above_row["native"],
+                             "move_with": [single, whole]})
+        # The team file from what the registry holds after this run: under, and the parent of every top-level
+        # member that follows the team (moved now or already there), whether or not the file lists it.
+        changed = dict(team)
+        if under is None:
+            changed.pop("under", None)
+            changed.pop("under_native", None)
+        else:
+            changed["under"], changed["under_native"] = under, under_native
+        records = team.get("members") or {}
+        members = {alias: dict(record) for alias, record in records.items()}
+        for entry in moves + settled:
+            record = members.get(entry["alias"])
+            if record is None or record.get("native") not in (None, entry["native"]):
+                # Not listed, or the record of an earlier holder of the alias: left as it is.
+                continue
+            record["parent"] = under
+            if under_native:
+                record["parent_native"] = under_native
+            else:
+                record.pop("parent_native", None)
+        if records:
+            changed["members"] = members
+        unchanged = {k: v for k, v in team.items() if k != "updated_at"} == \
+            {k: v for k, v in changed.items() if k != "updated_at"}
+        if unchanged:
+            changed = None
+        else:
+            changed["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        return {"under": under, "under_native": under_native, "target_id": target, "moves": moves, "kept": kept,
+                "previous": {"under": staffing.qualified(team.get("under"), room) if team.get("under") else None,
+                             "under_native": team.get("under_native")},
+                "replaced": {"session": old, "ref": old_label}, "team": changed,
+                "path": str(staffing.team_path(self.config, room))}
+
+    @staticmethod
+    def _team_parent_result(planned, room, dry_run):
+        members = [{"ref": m["ref"], "native": m["native"], "status": "move" if dry_run else "moved",
+                    "from": m["from"], "from_native": m["from_native"], "to": planned["under"]}
+                   for m in planned["moves"]]
+        members += [{"ref": m["ref"], "native": m["native"], "status": "kept", "parent": m["parent"],
+                     "parent_native": m["parent_native"],
+                     "reason": "its parent is outside the team and is not the upper level being replaced",
+                     "move_with": m["move_with"]} for m in planned["kept"]]
+        changed = bool(planned["moves"]) or planned["team"] is not None
+        status = ("update" if dry_run else "updated") if planned["team"] is not None else "unchanged"
+        return {"room": room, "dry_run": dry_run, "under": planned["under"], "under_native": planned["under_native"],
+                "previous": planned["previous"], "replaced": planned["replaced"],
+                "members": sorted(members, key=lambda m: m["ref"]),
+                "team_file": {"path": planned["path"], "status": status}, "changed": changed}
 
     def resolve(self, ref):
         with self.store.snapshot():

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from session_dns.config import Config
 from session_dns.models import Error
 from session_dns.service import Service
+from session_dns import store as store_module
 from session_dns.store import _V2, _V3, SCHEMA_VERSION, Store
 
 
@@ -211,6 +212,38 @@ class StoreTests(unittest.TestCase):
             row = writer.store.db.execute("SELECT * FROM dispatches WHERE dispatch_id='mail'").fetchone()
             self.assertEqual((row["from_host"], row["form"], row["follow"], row["closed_at"]), (None, "wake", 0, None))
             self.assertEqual(writer.machine_list(), {"machines": []})
+
+    def test_a_reread_that_fails_keeps_the_old_snapshot_and_its_version(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for statement in _V2 + _V3:
+                db.execute(statement)
+            db.execute("PRAGMA user_version=3")
+            db.commit()
+        config = Config(str(self.path), "mac", "/unused", "/unused", "/unused", hosts="")
+        with closing(Service(config, readonly=True)) as reader:
+            store = reader.store
+            self.assertEqual(store.version, 3)
+            # Another process brings the registry to this release's schema. Checkpointed, and without the test
+            # registry's -wal and -shm (some SQLite builds keep them after the last close), so the reread takes the
+            # in-memory snapshot the failure is injected into.
+            with closing(Store(self.path, "mac")) as writer:
+                writer.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            for suffix in ("-wal", "-shm"):
+                Path(str(self.path) + suffix).unlink(missing_ok=True)
+            connect = store_module._connect
+
+            def failing(path, *args, **kwargs):
+                if path == ":memory:":
+                    raise sqlite3.OperationalError("no memory")
+                return connect(path, *args, **kwargs)
+            with patch.object(store_module, "_connect", side_effect=failing):
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.reread()
+            self.assertEqual((store.version, store.db.execute("PRAGMA user_version").fetchone()[0]), (3, 3))
+            self.assertEqual(reader.machine_list(), {"machines": []})
+            store.reread()
+            self.assertEqual((store.version, store.db.execute("PRAGMA user_version").fetchone()[0]),
+                             (SCHEMA_VERSION, SCHEMA_VERSION))
 
     def test_readonly_missing_registry_does_not_create_parent(self):
         self.path = self.path.parent / "missing" / self.path.name

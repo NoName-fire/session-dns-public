@@ -368,8 +368,16 @@ class AuditTests(unittest.TestCase):
         self.service.leave("hq/root")
         result = audit.audit(caller, "shop", dry_run=True)
         self.assertEqual(result["spawn"]["parent"], "hq/other")
-        self.assertIn("The team file's under (hq/root) is no longer a member; it was skipped.", result["warnings"])
+        self.assertIn("The team file's under (hq/root) is no longer a member; it was skipped. session-dns parent "
+                      "@shop PARENT puts the team under another member.", result["warnings"])
         self.assertEqual(team["under"], "hq/root")
+        # The command the warning names moves the team: the next audit's secretary is under the new root.
+        moved = caller.set_parent("@shop", "hq/other")
+        self.assertEqual((moved["under"], moved["previous"]["under"]), ("hq/other", "hq/root"))
+        result = audit.audit(caller, "shop", dry_run=True)
+        self.assertEqual(result["spawn"]["parent"], "hq/other")
+        self.assertFalse(any("no longer a member" in warning for warning in result["warnings"]))
+        self.assertEqual(staffing.read_team(self.config, "shop")["under"], "hq/other")
         # No identity and nobody named: no parent at all, never the old secretary's.
         needs = self.bare_room()
         self.open("codex:old-sec").join("bare/secretary", role="secretary", parent="hq/other", cross_group=True)
@@ -385,6 +393,29 @@ class AuditTests(unittest.TestCase):
         self.assertNotEqual(fresh["native_id"], "old-sec")
         self.assertIsNone(fresh["spawned_by"])
 
+    def test_parent_at_room_waits_for_an_audit_that_planned_the_old_upper_level(self):
+        from session_dns import service as module
+        other = self.open("codex:new-root")
+        other.join("hq/new", role="owner")
+        build, refused = digest.build, []
+
+        def during_the_pack(*args, **kwargs):
+            # The audit planned its secretary under hq/root and has not spawned it yet.
+            with self.assertRaises(Error) as caught:
+                other.set_parent("@shop", "hq/new")
+            refused.append(caught.exception.code)
+            return build(*args, **kwargs)
+        with patch.object(module, "TEAM_RUN_WAIT", 0.2), patch.object(digest, "build", side_effect=during_the_pack):
+            result = self.run_audit()
+        self.assertEqual((refused, result["parent"]), (["room_busy"], "hq/root"))
+        self.assertEqual(staffing.read_team(self.config, "shop")["under"], "hq/root")
+        # Once the audit is done, the new secretary moves with the rest of the top level: none stays behind.
+        moved = other.set_parent("@shop", "hq/new")
+        self.assertEqual({m["ref"]: m["status"] for m in moved["members"]}, {"shop/lead": "moved", "shop/sec": "moved"})
+        root = self.service.resolve("hq/new")["id"]
+        self.assertEqual({a: self.service.resolve(f"shop/{a}")["spawned_by"] for a in ("lead", "sec")},
+                         {"lead": root, "sec": root})
+
     def test_a_short_under_in_an_older_team_file_is_read_in_the_teams_room(self):
         path = staffing.team_path(self.config, "shop")
         team = json.loads(path.read_text(encoding="utf-8"))
@@ -392,7 +423,8 @@ class AuditTests(unittest.TestCase):
         # Written before under was kept as a full reference; the caller's room has a member of that name.
         path.write_text(json.dumps({**team, "under": "root"}), encoding="utf-8")
         result = self.run_audit(dry_run=True)
-        self.assertIn("The team file's under (shop/root) is no longer a member; it was skipped.", result["warnings"])
+        self.assertIn("The team file's under (shop/root) is no longer a member; it was skipped. session-dns parent "
+                      "@shop PARENT puts the team under another member.", result["warnings"])
 
     def test_with_no_parent_the_caller_with_an_identity_gets_the_first_report(self):
         needs = self.bare_room()

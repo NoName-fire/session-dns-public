@@ -335,15 +335,16 @@ class Store:
                 self._schema_error(version)
             if not self.upgrade and version != SCHEMA_VERSION:
                 raise RegistryChanged(version, f"The registry {self.path.name} changed (schema version {version}).")
-            # Read-only commands see an older file as it is. Callers check version before using newer columns.
-            self.version = version
             if not live_wal:
                 # Keep a stable snapshot after releasing the directory lock,
                 # which lets other Store instances start writing again.
-                return self._snapshot(db)
+                db = self._snapshot(db)
         except BaseException:
             db.close()
             raise
+        # Read-only commands see an older file as it is. Callers check version before using newer columns. Set only
+        # once the connection is in place: a reread that fails keeps the old connection and its version.
+        self.version = version
         return db
 
     def _snapshot(self, source):
@@ -408,6 +409,14 @@ class Store:
                 for statement in (_V3_INDEX, _V3_LOCATIONS, _V4_INDEX, _V4_MACHINES):
                     db.execute(statement)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def reread(self):
+        """A read-only store reads the registry again: its snapshot is taken when it opens, and a caller that waited
+        for a lock after that wants the state once it holds it. A write-capable store reads the live file anyway."""
+        if self.readonly:
+            fresh = self._open_readonly()
+            self.db.close()
+            self.db = fresh
 
     @contextmanager
     def snapshot(self):

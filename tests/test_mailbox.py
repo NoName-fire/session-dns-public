@@ -745,7 +745,19 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(child.whoami()["self"]["charter"], "worker")
         self.assertEqual(self.lead.charter("a/child")["charter"], "worker")
         self.assertEqual(sorted(item["name"] for item in self.lead.charter(listing=True)["charters"]),
-                         ["principal", "reviewer", "secretary", "worker"])
+                         ["principal", "reviewer", "root", "secretary", "worker"])
+
+        # --role root picks the root charter, which has no harness notes either.
+        self.bridge.spawn.return_value = {"status": "created", "threadId": "top"}
+        self.assertEqual(self.spawn_quietly("a/top", role="root", prompt="lead the rooms")["charter"], "root")
+        root = (ROOT / "src/session_dns/charters/root.md").read_text(encoding="utf-8").strip()
+        self.assertTrue(root.startswith("You are the root of this hierarchy"))
+        self.assertIn(f"\n\n{root}\nRe-read this any time with: session-dns charter\n\nlead the rooms",
+                      self.bridge.send.call_args.args[1])
+        self.assertEqual(self.open("codex:top").charter()["text"], root)
+        for rule in ("session-dns audit ROOM --wait", "session-dns digest @ROOM --file contract|board|log|report",
+                     "check --brief", "word for word", "Only the principals", "parent @ROOM PARENT"):
+            self.assertIn(rule, root)
 
         # --charter names another built-in; only the worker charter carries harness notes.
         self.bridge.spawn.return_value = {"status": "created", "threadId": "rev"}
