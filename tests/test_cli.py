@@ -283,6 +283,19 @@ class CliTests(unittest.TestCase):
         self.assertTrue(self.result("tree", "--all")["roots"])
         self.assertEqual(self.result("tree", "--all")["quiet"], [])
         self.assertTrue(self.result("tree", "@room")["roots"])
+        # A member that works on its own writes only its transcript; the room is not finished.
+        record = Path(self.scope) / "transcript.jsonl"
+        record.write_text("{}\n", encoding="utf-8")
+        db = sqlite3.connect(self.registry)
+        with db:
+            member = db.execute("SELECT id FROM members").fetchone()[0]
+            db.execute("INSERT INTO metadata_cache(path,mtime_ns,size,member_id,data) VALUES(?,0,0,?,'{}')",
+                       (str(record), member))
+        db.close()
+        self.assertTrue(self.result("tree")["roots"])
+        self.assertEqual(self.result("tree")["quiet"], [])
+        os.utime(record, (978307200, 978307200))
+        self.assertEqual(self.result("tree")["roots"], [])
         self.result("send", "room/lead", "Wake the room", "--kind", "note")
         self.assertTrue(self.result("tree")["roots"])
 

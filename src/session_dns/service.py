@@ -3261,8 +3261,10 @@ class Service:
 
     def _quiet_rooms(self, members):
         """Rooms of these members with no activity for TREE_QUIET_DAYS, as [{"group", "last_activity"}] by name.
-        Activity is a member row changing (join, report, parent) or a dispatch to or from a member. Read inside
-        the caller's snapshot."""
+        Activity is a member row changing (join, report, parent), a dispatch to or from a member, or a member's
+        transcript changing: a session that works on its own and writes nothing through session-dns is not
+        finished. The transcript is the file an earlier tree --live or status found; one stat, no probe. Read
+        inside the caller's snapshot."""
         cutoff = self.store.db.execute(
             f"SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{TREE_QUIET_DAYS} days')").fetchone()[0]
         sent = {}
@@ -3272,9 +3274,18 @@ class Service:
             for member in row[:2]:
                 if member is not None:
                     sent[member] = max(sent.get(member, ""), row[2] or "")
+        written = {}
+        for member, path in self.store.db.execute("SELECT member_id, path FROM metadata_cache"):
+            try:
+                at = datetime.fromtimestamp(os.stat(path).st_mtime, timezone.utc)
+            except (OSError, ValueError, OverflowError):
+                continue
+            stamp = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+            written[member] = max(written.get(member, ""), stamp)
         last = {}
         for m in members:
-            seen = max(m.get("updated_at") or "", m.get("created_at") or "", sent.get(m["id"], ""))
+            seen = max(m.get("updated_at") or "", m.get("created_at") or "", sent.get(m["id"], ""),
+                       written.get(m["id"], ""))
             last[m["group_name"]] = max(last.get(m["group_name"], ""), seen)
         return [{"group": name, "last_activity": at or None} for name, at in sorted(last.items()) if at < cutoff]
 
