@@ -236,7 +236,7 @@ def _build_parser():
     scopes(spawn)
     initial_task = spawn.add_mutually_exclusive_group()
     initial_task.add_argument("--prompt", help="initial prompt to queue after registration")
-    initial_task.add_argument("--task-file", metavar="FILE", help="read the initial prompt from a UTF-8 file")
+    initial_task.add_argument("--task-file", metavar="FILE", help="read the initial prompt from a UTF-8 file, or - for standard input")
     spawn.add_argument("--no-preamble", dest="preamble", action="store_false",
                        help="leave out the room and identity lines before the first task")
     spawn.add_argument("--replace", action="store_true", help="retire an existing member at this alias")
@@ -350,7 +350,7 @@ def _build_parser():
     message = send.add_mutually_exclusive_group(required=True)
     message.add_argument("text", nargs="?", metavar="TEXT|-", help="message text, or '-' to read stdin")
     message.add_argument("--task", help="message text")
-    message.add_argument("--task-file", metavar="FILE", help="read the message from a UTF-8 file")
+    message.add_argument("--task-file", metavar="FILE", help="read the message from a UTF-8 file, or - for standard input")
     send.add_argument("--idempotency-key", metavar="KEY")
     send.add_argument("--cross-group", action="store_true", help="allow dispatch to another group")
     send.add_argument("--wait", action="store_true", help="wait until the target finishes its turn")
@@ -376,7 +376,7 @@ def _build_parser():
                         "1 not sent, 2 usage")
     ask.add_argument("ref", nargs="?", help="member alias, group/alias, or a native HARNESS:ID reference")
     ask.add_argument("text", nargs="?", metavar="TEXT|-", help="the question, or '-' to read stdin")
-    ask.add_argument("--task-file", metavar="FILE", help="read the question from a UTF-8 file")
+    ask.add_argument("--task-file", metavar="FILE", help="read the question from a UTF-8 file, or - for standard input")
     ask.add_argument("--idempotency-key", metavar="KEY",
                      help="a repeated key sends nothing and looks at the earlier question again")
     ask.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
@@ -409,7 +409,7 @@ def _build_parser():
     reply.add_argument("message_id", metavar="ID", help="message ID from check or inbox")
     answer = reply.add_mutually_exclusive_group(required=True)
     answer.add_argument("text", nargs="?", metavar="TEXT|-", help="reply text, or '-' to read stdin")
-    answer.add_argument("--task-file", metavar="FILE", help="read the reply from a UTF-8 file")
+    answer.add_argument("--task-file", metavar="FILE", help="read the reply from a UTF-8 file, or - for standard input")
     reply.add_argument("--notify", action=argparse.BooleanOptionalAction, default=None,
                        help="tell the caller when the answered session stops (default: on when answering a "
                             "question, settled or done from a session the caller spawned)")
@@ -566,7 +566,7 @@ def _prepare_arguments(parser, args):
         if args.operation == "send":
             task = vars(args).pop("task")
         if task_file is not None:
-            text = sys.stdin.read() if task_file == "-" else Path(task_file).read_bytes().decode("utf-8")
+            text = _task_text(task_file)
             if args.operation == "send":
                 args.text = text
             else:
@@ -592,7 +592,7 @@ def _prepare_arguments(parser, args):
             if task_file is not None:
                 if args.text is not None:
                     parser.error("give the question as text or with --task-file, not both")
-                args.text = Path(task_file).read_bytes().decode("utf-8")
+                args.text = _task_text(task_file)
             elif args.text == "-":
                 args.text = sys.stdin.read()
             if args.text is None or not args.text.strip():
@@ -601,7 +601,7 @@ def _prepare_arguments(parser, args):
     if args.operation == "reply":
         task_file = vars(args).pop("task_file")
         if task_file is not None:
-            args.text = Path(task_file).read_bytes().decode("utf-8")
+            args.text = _task_text(task_file)
         elif args.text == "-":
             args.text = sys.stdin.read()
         if not args.text.strip():
@@ -1479,6 +1479,11 @@ def _late_notice(args):
     except BaseException:  # noqa: B902 - the runner fails open on any problem.
         return 1
     return 0
+
+
+def _task_text(path):
+    """The text of --task-file: a UTF-8 file, or standard input for `-`, the same in every command."""
+    return sys.stdin.read() if path == "-" else Path(path).read_bytes().decode("utf-8")
 
 
 def main(argv=None):

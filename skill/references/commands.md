@@ -147,4 +147,3 @@
 - DSH 里这组工具由 dsh-bridge 插件注册，名字是 `session_dns_whoami`、`session_dns_send`、`session_dns_run` 等，用法相同。
 - 每次调用有时限（默认 55 秒）。`ask`、`wait` 和带 `wait` 的 `send` 到时返回“还没有回答”和一个 dispatch ID，之后用 `ask` 的 `dispatch` 参数或 `check` 再看，不要重发。
 - 命令失败时结果标为错误，文本末尾有 `(exit N)`。
-

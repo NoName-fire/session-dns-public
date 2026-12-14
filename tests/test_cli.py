@@ -262,6 +262,15 @@ class CliTests(unittest.TestCase):
         self.result("group", "create", "room", "--scope", self.scope)
         return self.result("join", "room/lead", "--role", "Coordinator")
 
+    def test_task_file_dash_is_standard_input_in_every_command(self):
+        """send and spawn read `--task-file -` from standard input; ask and reply do the same."""
+        for words in (("reply", "00000000-0000-4000-8000-000000000000"), ("ask", "nowhere/nobody"),
+                      ("send", "nowhere/nobody")):
+            refused = self.result(*words, "--task-file", "-", stdin="Text from a pipe\n", expected=1)
+            # The command got as far as its target: the text was read, not looked for as a file named "-".
+            self.assertNotEqual(refused["error"]["code"], "input_error", refused)
+            self.assertNotIn("No such file", json.dumps(refused))
+
     def test_whoami_answers_a_session_in_no_room(self):
         self.result("group", "create", "room", "--scope", self.scope)
         # No room yet: the address, the unread count and the rooms here, with exit status 0.
