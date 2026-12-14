@@ -34,8 +34,20 @@ def _run_text_as_on_posix(arguments, text, *, timeout, env=None, hold=None):
 
 
 def run_bridges_by_subprocess_run(test):
+    find_fakes_by_name(test)
     if portable.WINDOWS:
         patcher = patch.object(portable, "run_text", _run_text_as_on_posix)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+def find_fakes_by_name(test):
+    """The fake programs below are named without a folder, and subprocess.run is faked. On Windows such a name
+    is looked up on PATH before anything runs (portable.command): there they are taken as found."""
+    if portable.WINDOWS:
+        real = portable.which
+        patcher = patch.object(portable, "which",
+                               lambda name, path=None: name if str(name).startswith("fake-") else real(name, path))
         patcher.start()
         test.addCleanup(patcher.stop)
 
@@ -156,6 +168,7 @@ def read_request(stream):
 
 class SessionViewTests(unittest.TestCase):
     def setUp(self):
+        find_fakes_by_name(self)
         self.view = SessionView(config())
 
     @patch("session_dns.adapters.session_view.subprocess.run")

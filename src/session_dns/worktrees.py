@@ -26,8 +26,8 @@ ROOT_VARIABLE = "SESSION_DNS_WORKTREE_ROOT"
 def _git(args, cwd):
     """(status, stdout, stderr) of one git command in cwd."""
     try:
-        done = subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              encoding="utf-8", timeout=TIMEOUT, check=False)
+        done = subprocess.run(portable.argv(["git", "-C", str(cwd), *args]), stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", timeout=TIMEOUT, check=False)
     except subprocess.TimeoutExpired as exc:
         raise Error("worktree_failed", f"git {args[0]} did not finish in {TIMEOUT} seconds.") from exc
     except OSError as exc:

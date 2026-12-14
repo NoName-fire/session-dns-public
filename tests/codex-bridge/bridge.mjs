@@ -5,7 +5,7 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runBridge} from '../../bridges/codex-bridge/lib/bridge.mjs';
 import {helpText} from '../../bridges/codex-bridge/lib/help.mjs';
-import {RpcError} from '../../bridges/codex-bridge/lib/rpc.mjs';
+import {RpcError, startManagedDaemon} from '../../bridges/codex-bridge/lib/rpc.mjs';
 
 const threadId = '10000000-0000-4000-8000-00000000000a';
 const otherId = '20000000-0000-4000-8000-00000000000b';
@@ -465,6 +465,23 @@ test('auto-start handles nested cause.code, ignores non-recoverable errors, and 
   }, async () => {
     throw Object.assign(new Error('missing'), {code: 'ENOENT'});
   }), error => error.receipt.status === 'timed_out' && error.receipt.unconfirmed === undefined);
+});
+
+test('an elevation refusal stops the auto-start before codex runs and reaches the caller', async () => {
+  let runs = 0;
+  let connects = 0;
+  const startDaemon = startManagedDaemon('C:\\npm\\codex.exe', {
+    refusal: async () => 'this process is elevated (administrator)', run: async () => { runs += 1; },
+  });
+  await assert.rejects(runBridge({...send, wait: false, startDaemon}, async () => {
+    connects += 1;
+    throw Object.assign(new Error('missing'), {code: 'ENOENT'});
+  }), error =>
+    error.receipt.status === 'error' &&
+    /\(ENOENT\) and daemon auto-start failed: not started: this process is elevated \(administrator\)$/
+      .test(error.message));
+  assert.equal(runs, 0);
+  assert.equal(connects, 1);
 });
 
 test('the transport and codex program reach connect only when given', async () => {

@@ -166,6 +166,8 @@ node tests/dsh-bridge/bridge.mjs
 bin/session-dns --help
 ```
 
+Node 测试要像上面这样逐个文件运行：文件名不是 `*.test.mjs`，`node --test` 只给 `tests` 目录时一个也找不到；把文件名逐个传给 `node --test` 也可以。
+
 可选的 Codex 集成测试使用独立 App Server 进程和本地模型夹具，要求 `codex` 和 `node` 位于 `PATH`。
 
 ```sh

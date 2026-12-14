@@ -63,7 +63,7 @@ def repo_root(path):
     while not parent.is_dir() and parent != parent.parent:
         parent = parent.parent
     try:
-        result = subprocess.run(["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
+        result = subprocess.run(portable.argv(["git", "-C", str(parent), "rev-parse", "--show-toplevel"]),
                                 capture_output=True, text=True, timeout=2, check=True)
         return normalize(result.stdout.rstrip("\n"))
     except (OSError, subprocess.SubprocessError):

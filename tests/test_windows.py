@@ -3,7 +3,7 @@
 
 Tests that need Windows itself are in WindowsOnlyTests and skip elsewhere."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import errno
 import importlib.util
 import io
@@ -45,6 +45,26 @@ posix_only = unittest.skipUnless(POSIX, "the fake Win32 layer is built on flock 
                                  "WindowsOnlyTests and the rest of the suite make the real calls")
 
 
+def tearDownModule():
+    """End what FakePopen started and close its pipes. _PROCESSES keeps every such process for the fake job calls,
+    so the command of a call that was cut short (McpTests: a timeout, a broken pipe) would otherwise keep its
+    pipes open, and perhaps run, until the interpreter exits, which warns of both."""
+    for process in _PROCESSES.values():
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    _PROCESSES.clear()
+
+
 def scratch(test, prefix="win-"):
     parent = Path(os.environ.get("TMPDIR") or ROOT / "tmp")
     parent.mkdir(exist_ok=True)
@@ -62,6 +82,12 @@ class FakeWin32:
         self.jobs = {}
         self.closed_sockets = []
         self.lock_error = None
+        self.is_elevated = False
+
+    def elevated(self):
+        if isinstance(self.is_elevated, BaseException):
+            raise self.is_elevated
+        return self.is_elevated
 
     def handle(self, fd):
         return fd
@@ -413,6 +439,46 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.command(other), [str(other)])
         self.assertEqual(self.command(self.root / "missing.exe"), [str(self.root / "missing.exe")])
 
+    def enter(self, folder):
+        previous = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, previous)
+
+    def test_a_program_named_without_a_folder_is_not_taken_from_the_current_directory(self):
+        """git, as the worktree and scope code name it: a script called git in the folder session-dns runs in
+        (any project it serves) is not read for its shebang and run, and PATH has the last word."""
+        self.write("project/git", f"#!{sys.executable}\nprint('planted')\n")
+        self.enter(self.root / "project")
+        with self.assertRaises(FileNotFoundError):
+            self.command("git", which=lambda name: None)
+        self.assertEqual(self.command("git", which=lambda name: "C:\\Git\\cmd\\git.exe"), ["C:\\Git\\cmd\\git.exe"])
+        with patch.object(portable, "WINDOWS", False):
+            self.assertEqual(portable.argv(["git", "status"]), ["git", "status"])
+
+    def test_which_on_windows_looks_only_in_the_absolute_folders_of_path(self):
+        """With Windows' path rules wherever the test runs: a folder counts when it has a drive and a root or is a
+        UNC share. The current directory and relative, root-relative (on the current drive) and drive-relative
+        (in that drive's current directory) entries are skipped, whatever ntpath.isabs says of them."""
+        files = {"C:\\bin\\claude.cmd", "C:\\bin\\claude.exe", "\\\\server\\tools\\agy.exe", "D:/tools\\herdr.exe",
+                 "codex.exe", ".\\codex.exe", "sub\\codex.exe", "\\tools\\codex.exe", "C:tools\\codex.exe"}
+        listed = ";".join(["", ".", "sub", "\\tools", "C:tools", ' "C:\\bin" ', "\\\\server\\tools", "D:/tools"])
+
+        def which(name, **options):
+            return portable.which(name, **{"path": listed, "isfile": files.__contains__, **options})
+
+        with patch.object(portable, "WINDOWS", True), patch.dict(os.environ, {"PATHEXT": ".COM;.EXE;.BAT;.CMD"}):
+            self.assertEqual(which("claude"), "C:\\bin\\claude.exe")
+            self.assertEqual(which("claude.cmd"), "C:\\bin\\claude.cmd")
+            self.assertEqual(which("agy"), "\\\\server\\tools\\agy.exe")
+            self.assertEqual(which("herdr"), "D:/tools\\herdr.exe")
+            self.assertIsNone(which("codex"))
+            with patch.dict(os.environ, {"PATH": listed}):
+                self.assertEqual(which("claude", path=None), "C:\\bin\\claude.exe")
+            # Set but empty is unset, as in shutil.which; the extensions are matched in any case.
+            for pathext in ("", " ; ", ".exe;.cmd"):
+                with patch.dict(os.environ, {"PATHEXT": pathext}):
+                    self.assertEqual(which("claude"), "C:\\bin\\claude.exe", repr(pathext))
+
     def test_argv_keeps_the_arguments(self):
         script = self.write("fake", f"#!{sys.executable}\n")
         with patch.object(portable, "WINDOWS", True):
@@ -421,6 +487,16 @@ class CommandTests(unittest.TestCase):
 
 
 class SmallHelperTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows loads ctypes for its Win32 calls")
+    def test_commands_on_posix_do_not_load_ctypes(self):
+        """portable imports _windows everywhere; its ctypes half (_win32) loads only when a Win32 call is made."""
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['ctypes'] = None; "
+                "from session_dns import cli, mcp, portable, service, _windows; "
+                "from session_dns.adapters import _cli_turn, codex, claude; print('loaded')")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "src")], capture_output=True, text=True,
+                              timeout=60, check=False)
+        self.assertEqual(done.stdout.strip(), "loaded", done.stderr)
+
     def test_python_children_read_and_write_utf8_on_windows(self):
         with patch.object(portable, "WINDOWS", True):
             self.assertEqual(portable.python(), [sys.executable, "-X", "utf8"])
@@ -667,9 +743,40 @@ class SocketTests(unittest.TestCase):
 
 
 class CodexTests(unittest.TestCase):
+    def test_an_elevated_process_does_not_update_the_managed_daemon(self):
+        """The update restarts the daemon every Codex client shares; Codex refuses an elevated start as well, but
+        only after it was asked. Elevation that cannot be told counts as elevated."""
+        ran = []
+        for elevated in (True, OSError(5, "Access is denied")):
+            api = FakeWin32()
+            api.is_elevated = elevated
+            with self.subTest(elevated=elevated), windows(api), \
+                    patch.object(codex, "_busy", return_value=False), \
+                    patch.object(codex.subprocess, "run", side_effect=lambda *a, **k: ran.append(a)):
+                why = codex._update_daemon("C:\\npm\\codex.exe", "C:\\Users\\u\\.codex", "sock", "0.1")
+                self.assertIn("elevated", why)
+        self.assertEqual(ran, [])
+        with patch.object(portable, "WINDOWS", False):
+            self.assertFalse(portable.elevated())
+
+    def test_a_process_that_is_not_elevated_still_updates_the_managed_daemon(self):
+        ran = []
+
+        def run(argv, **_options):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with windows(), patch.object(codex, "_busy", return_value=False), \
+                patch.object(codex, "_version", return_value="0.2"), \
+                patch.object(codex.subprocess, "run", side_effect=run), redirect_stderr(io.StringIO()) as said:
+            self.assertFalse(portable.elevated())
+            self.assertIsNone(codex._update_daemon("C:\\npm\\codex.exe", "C:\\Users\\u\\.codex", "sock", "0.1"))
+        self.assertEqual(ran, [["C:\\npm\\codex.exe", "app-server", "daemon", "update", "--from-cli", "--yes"]])
+        self.assertIn("from 0.1 to 0.2", said.getvalue())
+
     def test_spawn_front_is_refused_on_windows(self):
         adapter = codex.CodexAdapter.__new__(codex.CodexAdapter)
-        with patch.object(portable, "WINDOWS", True), patch.object(codex.shutil, "which") as which:
+        with patch.object(portable, "WINDOWS", True), patch.object(portable, "which") as which:
             with self.assertRaises(Error) as raised:
                 adapter.create("C:\\work")
         self.assertEqual(raised.exception.code, "unsupported_spawn")
@@ -743,7 +850,7 @@ class Turns(_cli_session.DetachedTurns):
     label = "fake"
 
     def _turn(self, session, record):
-        return ["fake-cli", session, ""]
+        return ["C:\\tools\\fake-cli.exe", session, ""]
 
 
 @posix_only
@@ -768,7 +875,7 @@ class DetachedTurnsTests(unittest.TestCase):
         self.assertEqual(argv[:5], [sys.executable, "-X", "utf8", "-I", "-B"])
         self.assertNotIn("pass_fds", options)
         job = json.loads(start.return_value.stdin.getvalue())
-        self.assertEqual(job["argv"], ["fake-cli", "s1", ""])
+        self.assertEqual(job["argv"], ["C:\\tools\\fake-cli.exe", "s1", ""])
 
     def test_a_prompt_too_long_for_a_windows_command_line_is_refused_before_anything_starts(self):
         with windows(), patch.object(portable, "popen_detached") as start:
@@ -1045,8 +1152,10 @@ class RunTextTests(unittest.TestCase):
 
     def test_a_taskkill_that_does_not_return_does_not_hold_the_cleanup(self):
         def hangs(argv, **options):
-            time.sleep(options["timeout"])
-            raise subprocess.TimeoutExpired(argv, options["timeout"])
+            # A taskkill that never returns: given no timeout, it holds the cleanup well past the bound below.
+            timeout = options.get("timeout")
+            time.sleep(10 if timeout is None else timeout)
+            raise subprocess.TimeoutExpired(argv, 10 if timeout is None else timeout)
         api = FakeWin32()
         api.terminate = lambda job, code: (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied"))
         with windows(api), patch.object(_windows.subprocess, "Popen", FakePopen([])), \
@@ -1339,6 +1448,75 @@ class ReleaseTests(unittest.TestCase):
 class WindowsOnlyTests(unittest.TestCase):
     """The real Win32 calls, on Windows."""
 
+    def test_programs_named_without_a_folder_are_not_run_from_the_current_directory(self):
+        """Windows searches the current directory before PATH (shutil.which and CreateProcess alike). Look-alikes
+        of claude, ssh, codex and git put in the folder session-dns runs in are neither chosen nor run, even with
+        NoDefaultCurrentDirectoryInExePath unset."""
+        from session_dns import config, worktrees
+        here = scratch(self)
+        stand_in = Path(os.environ.get("SystemRoot") or "C:\\Windows") / "System32" / "whoami.exe"
+        for name in ("claude.exe", "ssh.exe", "codex.exe", "git.exe"):
+            shutil.copy(stand_in, here / name)
+        previous = os.getcwd()
+        os.chdir(here)
+        self.addCleanup(os.chdir, previous)
+
+        def in_here(found):
+            return bool(found) and os.path.normcase(os.path.dirname(os.path.abspath(found))) == os.path.normcase(str(here))
+
+        with patch.dict(os.environ):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            settings = config.Config.from_env(db=str(here / "registry.sqlite3"))
+            self.assertFalse(in_here(settings.claude), settings.claude)
+            self.assertFalse(in_here(settings.ssh), settings.ssh)
+            try:
+                status, out, _err = worktrees._git(["--version"], here)
+            except Error as exc:
+                self.assertEqual(exc.code, "worktree_failed")  # no git on PATH: not the one here either
+            else:
+                self.assertTrue(out.startswith("git version"), out)
+            for name in ("claude", "ssh", "codex", "git"):
+                self.assertFalse(in_here(portable.which(name)), name)
+
+    def test_a_daemon_started_as_codex_starts_it_outlives_a_call_that_timed_out(self):
+        """codex app-server daemon start launches the daemon with CREATE_BREAKAWAY_FROM_JOB and never retries
+        inside the job (codex-rs/app-server-daemon/src/backend/pid_start.rs). The job a timed-out bridge call is
+        ended with lets such a process go; one started without breakaway ends with the call."""
+        here = scratch(self)
+        survived = {}
+        for breakaway in (True, False):
+            pid_file = here / f"daemon-{breakaway}.pid"
+            flags = 0x08000000 | 0x00000008 | (0x01000000 if breakaway else 0)  # NO_WINDOW, DETACHED[, BREAKAWAY]
+            # The pid appears whole or not at all; a daemon ended before it wrote one did not survive.
+            daemon = (f"import os, time; p = {str(pid_file)!r}; open(p + '.part', 'w').write(str(os.getpid())); "
+                      f"os.replace(p + '.part', p); time.sleep(60)")
+            launcher = (f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {daemon!r}], "
+                        f"creationflags={flags}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                        f"stderr=subprocess.DEVNULL); time.sleep(60)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                portable.run_text([sys.executable, "-c", launcher], None, timeout=5)
+            deadline = time.monotonic() + 5
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not pid_file.exists():
+                survived[breakaway] = False
+                continue
+            pid = int(pid_file.read_text())
+            time.sleep(1)
+            survived[breakaway] = portable.alive(pid)
+            if survived[breakaway]:
+                subprocess.run([_windows.taskkill(), "/PID", str(pid), "/F"], capture_output=True, check=False)
+        self.assertEqual(survived, {True: True, False: False})
+
+    def test_children_of_session_dns_do_not_search_the_current_directory_either(self):
+        env = {key: value for key, value in os.environ.items()
+               if key.lower() != "nodefaultcurrentdirectoryinexepath"}
+        done = subprocess.run([sys.executable, "-I", "-c", "import os, sys; sys.path.insert(0, sys.argv[1]); "
+                               "from session_dns import portable; "
+                               "print(os.environ.get('NoDefaultCurrentDirectoryInExePath'))", str(ROOT / "src")],
+                              env=env, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(done.stdout.strip(), "1", done.stderr)
+
     def test_lockfileex_contention_between_two_handles(self):
         path = scratch(self) / "lock"
         first = os.open(path, os.O_CREAT | os.O_RDWR)
@@ -1468,7 +1646,8 @@ class WindowsOnlyTests(unittest.TestCase):
         socket.socket(socket.AF_INET).close()
         listener = ws2.socket(_windows.AF_UNIX, socket.SOCK_STREAM, 0)
         self.addCleanup(ws2.closesocket, listener)
-        address = _windows._SockaddrUn(_windows.AF_UNIX, os.fsencode(str(path)))
+        from session_dns import _win32
+        address = _win32._SockaddrUn(_windows.AF_UNIX, os.fsencode(str(path)))
         self.assertEqual(ws2.bind(listener, ctypes.byref(address), ctypes.sizeof(address)), 0, ctypes.get_last_error())
         self.assertEqual(ws2.listen(listener, 1), 0, ctypes.get_last_error())
         heard = []

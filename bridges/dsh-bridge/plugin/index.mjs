@@ -827,8 +827,9 @@ export function sessionDnsCommand(config, env = process.env, {platform = process
       .filter(ext => ext === '.exe' || ext === '.com');
     const names = (extensions.length ? extensions : ['.exe']).map(ext => 'session-dns' + ext);
     const home = env.USERPROFILE?.trim() || os.homedir();
+    // Only folders with a drive and a root, or a UNC share: \tools and C:tools depend on the current directory.
     const directories = (env.PATH ?? '').split(';').map(entry => entry.trim().replace(/^"(.*)"$/, '$1'))
-      .filter(entry => win32.isAbsolute(entry));
+      .filter(entry => /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(entry));
     for (const directory of directories) {
       for (const name of names) {
         const candidate = win32.join(directory, name);

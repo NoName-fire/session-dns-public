@@ -8,7 +8,9 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import test, {after} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {codexProgram, connect, defaultTransport} from '../../bridges/codex-bridge/lib/rpc.mjs';
+import {
+  codexProgram, connect, daemonStartRefusal, defaultTransport, startManagedDaemon,
+} from '../../bridges/codex-bridge/lib/rpc.mjs';
 
 const tempRoot = process.env.TMPDIR || fileURLToPath(new URL('../../tmp/', import.meta.url));
 await mkdir(tempRoot, {recursive: true});
@@ -416,8 +418,68 @@ test('codexProgram keeps the configured program elsewhere and finds the native c
   assert.throws(() => win('codex', {PATH: 'C:\\Windows'}), /codex\.exe not found on PATH/);
   assert.throws(() => win('codex', {}), /codex\.exe not found on PATH/);
   // npm's shims would need a shell, which would parse the prompt.
-  for (const shim of ['C:\\npm\\codex.cmd', 'codex.CMD', 'C:\\npm\\codex.bat']) {
+  for (const shim of ['C:\\npm\\codex.cmd', 'codex.CMD', 'C:\\npm\\codex.bat', 'C:\\npm\\codex.cmd.',
+    'C:\\npm\\codex.Bat. .']) {
     assert.throws(() => win(shim, env), /is a batch file; set codex in config\/paths\.json to the native codex\.exe/);
   }
   assert.throws(() => win('bin\\codex.exe', env), /must be an absolute path or a name/);
+  // \Tools lies on the drive of the current directory and C:Tools in C:'s current directory: neither is searched,
+  // though win32.isAbsolute counts \Tools as absolute. A UNC share is.
+  const anything = () => true;
+  assert.throws(() => codexProgram('codex', {platform: 'win32', env: {PATH: '\\Tools;C:Tools;/Tools'}, exists: anything}),
+    /codex\.exe not found on PATH/);
+  assert.equal(codexProgram('codex', {platform: 'win32', env: {PATH: '\\Tools;\\\\server\\codex'}, exists: anything}),
+    '\\\\server\\codex\\codex.exe');
+});
+
+test('an elevated process on Windows does not start the managed daemon, nor one whose elevation is unknown', async () => {
+  const label = level => `"BUILTIN\\Users","Alias","S-1-5-32-545","Mandatory group"\r\n` +
+    `"Mandatory Label\\${level} Mandatory Level","Label","S-1-16-${{Medium: 8192, High: 12288, System: 16384}[level]}",""\r\n`;
+  let asked = 0;
+  const groups = text => async () => { asked += 1; return text; };
+  for (const platform of ['darwin', 'linux']) {
+    assert.equal(await daemonStartRefusal({platform, groups: groups(label('High'))}), undefined);
+  }
+  assert.equal(asked, 0);
+  assert.equal(await daemonStartRefusal({platform: 'win32', groups: groups(label('Medium'))}), undefined);
+  for (const level of ['High', 'System']) {
+    assert.match(await daemonStartRefusal({platform: 'win32', groups: groups(label(level))}),
+      /^this process is elevated \(administrator\).*non-elevated terminal: codex app-server daemon start$/);
+  }
+  assert.match(await daemonStartRefusal({platform: 'win32', groups: groups('"BUILTIN\\Users","Alias"\r\n')}),
+    /^could not tell whether this process is elevated; start it from a non-elevated terminal/);
+  const failing = async () => { throw new Error('spawn whoami.exe ENOENT'); };
+  assert.match(await daemonStartRefusal({platform: 'win32', groups: failing}),
+    /^could not tell whether this process is elevated \(spawn whoami.exe ENOENT\)/);
+  if (process.platform === 'win32') {
+    // The real whoami: a token always carries a mandatory label, so the answer is known either way.
+    const refusal = await daemonStartRefusal();
+    assert.ok(refusal === undefined || refusal.startsWith('this process is elevated'), refusal);
+  }
+});
+
+test('the bridge starts the managed daemon only when the elevation check has no objection', async () => {
+  const runs = [];
+  const run = async (codexPath, signal) => { runs.push([codexPath, signal]); };
+  const {signal} = new AbortController();
+  const asked = [];
+  const allow = async options => { asked.push(options.signal); return undefined; };
+  await startManagedDaemon('C:\\npm\\codex.exe', {refusal: allow, run})({signal});
+  assert.deepEqual(runs, [['C:\\npm\\codex.exe', signal]]);
+  assert.deepEqual(asked, [signal]);
+  const refuse = async () => 'this process is elevated (administrator)';
+  await assert.rejects(startManagedDaemon('C:\\npm\\codex.exe', {refusal: refuse, run})({signal}),
+    /^Error: not started: this process is elevated \(administrator\)$/);
+  assert.equal(runs.length, 1);
+  // Without a refusal given, the check is daemonStartRefusal's: nothing to say off Windows; on Windows the
+  // real whoami decides.
+  const refusal = await daemonStartRefusal();
+  const started = startManagedDaemon('C:\\npm\\codex.exe', {run})({signal});
+  if (refusal) {
+    await assert.rejects(started, error => error.message === 'not started: ' + refusal);
+    assert.equal(runs.length, 1);
+  } else {
+    await started;
+    assert.equal(runs.length, 2);
+  }
 });

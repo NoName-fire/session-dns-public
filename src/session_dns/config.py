@@ -1,10 +1,10 @@
 import os
-import shutil
 import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from . import portable
 from .models import Error
 
 
@@ -20,11 +20,11 @@ def discovery_timeout(value):
 
 
 def binary(variable, name, *fallbacks):
-    selected = os.environ.get(variable) or shutil.which(name)
+    selected = os.environ.get(variable) or portable.which(name)
     if selected:
         return selected
     paths = [str(Path(path).expanduser()) for path in fallbacks]
-    return next((path for path in paths if shutil.which(path)), paths[0])
+    return next((path for path in paths if portable.which(path)), paths[0])
 
 
 @dataclass(frozen=True)
@@ -70,12 +70,12 @@ class Config:
             binary("SESSION_DNS_DSH_BRIDGE", "dsh-bridge",
                    "~/.local/bin/dsh-bridge", "~/bin/dsh-bridge"),
             (env.get("SESSION_DNS_DSH_SOCKET") or "").strip() or (env.get("DSH_BRIDGE_SOCKET") or "").strip() or None,
-            env.get("SESSION_DNS_AGY") or shutil.which("agy"),
+            env.get("SESSION_DNS_AGY") or portable.which("agy"),
             None if env.get("SESSION_DNS_CODEX_SOCKET") else str(codex_home),
             env.get("SESSION_DNS_HOSTS"),
-            env.get("SESSION_DNS_HERDR") or shutil.which("herdr"),
-            env.get("SESSION_DNS_ORCA") or shutil.which("orca"),
-            env.get("SESSION_DNS_SSH") or shutil.which("ssh"),
+            env.get("SESSION_DNS_HERDR") or portable.which("herdr"),
+            env.get("SESSION_DNS_ORCA") or portable.which("orca"),
+            env.get("SESSION_DNS_SSH") or portable.which("ssh"),
             (env.get("SESSION_DNS_MARK_READ") or "").strip() != "0",
-            claude=env.get("SESSION_DNS_CLAUDE") or shutil.which("claude"),
+            claude=env.get("SESSION_DNS_CLAUDE") or portable.which("claude"),
         )

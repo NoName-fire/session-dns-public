@@ -34,6 +34,7 @@ import re
 import subprocess
 import sys
 
+from . import portable
 from .models import Error, Native
 
 GIT_TIMEOUT = 2
@@ -66,7 +67,7 @@ def _run_git(argv, timeout):
     """(exit status or None, stdout). Never prompts, never takes optional locks."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     try:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        done = subprocess.run(portable.argv(argv), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                               errors="replace", timeout=timeout, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None, ""

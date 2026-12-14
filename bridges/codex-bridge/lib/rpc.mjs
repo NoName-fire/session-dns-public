@@ -1,4 +1,4 @@
-import {spawn} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
 import {lstatSync, statSync} from 'node:fs';
 import {request as httpRequest} from 'node:http';
 import {win32} from 'node:path';
@@ -40,7 +40,8 @@ function isFile(path) {
 export function codexProgram(configured, {platform = process.platform, env = process.env, exists = isFile} = {}) {
   if (platform !== 'win32') return configured;
   const name = typeof configured === 'string' && configured.trim() ? configured.trim() : 'codex.exe';
-  if (/\.(?:cmd|bat)$/i.test(name)) {
+  // Windows drops trailing dots and spaces from a file name: codex.cmd. runs as codex.cmd.
+  if (/\.(?:cmd|bat)[. ]*$/i.test(name)) {
     throw new Error(`codex-bridge: ${name} is a batch file; set codex in config/paths.json to the native codex.exe`);
   }
   if (win32.isAbsolute(name)) return name;
@@ -48,11 +49,85 @@ export function codexProgram(configured, {platform = process.platform, env = pro
   const file = win32.extname(name) ? name : name + '.exe';
   for (const entry of (env.PATH ?? '').split(';')) {
     const directory = entry.trim().replace(/^"(.*)"$/, '$1');
-    if (!win32.isAbsolute(directory)) continue;
+    if (!rootedFolder(directory)) continue;
     const candidate = win32.join(directory, file);
     if (exists(candidate)) return candidate;
   }
   throw new Error(`codex-bridge: ${file} not found on PATH; set codex in config/paths.json`);
+}
+
+/**
+ * Whether a PATH entry names one folder wherever the process runs: a drive and a root (C:\tools) or a UNC share.
+ * A root-relative \tools lies on the drive of the current directory, and C:tools in the current directory of C:,
+ * so neither is searched (win32.isAbsolute counts \tools as absolute).
+ */
+function rootedFolder(directory) {
+  return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(directory);
+}
+
+// The High and System mandatory labels: the token of an elevated (administrator) process carries one of them.
+const ELEVATED_LABELS = ['S-1-16-12288', 'S-1-16-16384'];
+
+/**
+ * Why this process must not start the managed Codex daemon, or undefined. On Windows an elevated process would
+ * start a daemon that every Codex client of the user then shares with administrator rights; Codex refuses that
+ * as well, but after it has been asked, and without saying who asked. When elevation cannot be told, the start is
+ * refused too. `groups` gives the output of `whoami /groups /fo csv /nh`, whose SIDs do not depend on the
+ * language of Windows. `signal` ends the question early.
+ */
+export async function daemonStartRefusal({platform = process.platform, groups = tokenGroups, signal} = {}) {
+  if (platform !== 'win32') return undefined;
+  const advice = 'start it from a non-elevated terminal: codex app-server daemon start';
+  let text;
+  try {
+    text = String(await groups({signal}));
+  } catch (error) {
+    return `could not tell whether this process is elevated (${error.message}); ${advice}`;
+  }
+  if (!text.includes('S-1-16-')) return `could not tell whether this process is elevated; ${advice}`;
+  if (ELEVATED_LABELS.some(label => text.includes(label))) {
+    return 'this process is elevated (administrator), and every Codex client would share a daemon it started; ' +
+      advice;
+  }
+  return undefined;
+}
+
+function tokenGroups({signal} = {}) {
+  const whoami = win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
+  return new Promise((resolve, reject) => {
+    execFile(whoami, ['/groups', '/fo', 'csv', '/nh'],
+      {windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024, ...(signal ? {signal} : {})},
+      (error, stdout) => (error ? reject(error) : resolve(stdout)));
+  });
+}
+
+const daemonStartTimeoutMs = 30_000;
+
+/**
+ * The bridge's daemon starter: `startDaemon` for runBridge. It asks `refusal` first and runs
+ * `codex app-server daemon start` (through `run`) only when that has no objection; a refusal rejects with
+ * `not started: <why>`.
+ */
+export function startManagedDaemon(codexPath, {refusal = daemonStartRefusal, run = runDaemonStart} = {}) {
+  return async ({signal} = {}) => {
+    const why = await refusal({signal});
+    if (why) throw new Error('not started: ' + why);
+    await run(codexPath, signal);
+  };
+}
+
+function runDaemonStart(codexPath, signal) {
+  return new Promise((resolveStart, rejectStart) => {
+    const startSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(daemonStartTimeoutMs)]) :
+      AbortSignal.timeout(daemonStartTimeoutMs);
+    execFile(codexPath, ['app-server', 'daemon', 'start'], {
+      signal: startSignal, maxBuffer: 1024 * 1024, windowsHide: true,
+    }, (error, _stdout, stderr) => {
+      if (!error) return resolveStart();
+      const detail = typeof stderr === 'string' ? stderr.trim().split(/\r?\n/).filter(Boolean).at(-1) : '';
+      rejectStart(new Error(detail || error.message, {cause: error}));
+    });
+  });
 }
 
 function proxyFailure(codex, {code, signal, spawnError}, stderr, connected) {

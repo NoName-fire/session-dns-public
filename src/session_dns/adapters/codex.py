@@ -313,7 +313,7 @@ def _is_file(path):
 
 
 def _versions(codex_home, env):
-    cli = shutil.which("codex", path=env.get("PATH"))
+    cli = portable.which("codex", path=env.get("PATH"))
     managed = Path(codex_home) / _MANAGED_CODEX
     cli_version = _version(cli) if cli else None
     server_version = _version(managed) if _is_file(managed) else None
@@ -437,6 +437,12 @@ def _busy(socket_path):
 
 def _update_daemon(cli, codex_home, socket_path, before):
     """Re-pin the managed package from the CLI. Return why it was not, or None once updated."""
+    if portable.elevated():
+        # The update restarts the daemon, which every Codex client of the user shares: not from an elevated
+        # process. This asks Windows for TokenElevation; codex-bridge, before it starts the daemon, looks for the
+        # High or System mandatory label instead. Both answer yes for an elevated administrator and for SYSTEM,
+        # and both refuse when they cannot tell.
+        return "this process is elevated (administrator); run it from a non-elevated terminal"
     if _busy(socket_path):
         return "a Codex turn may be running on the app-server"
     try:
@@ -665,7 +671,7 @@ class CodexAdapter(HarnessAdapter):
             # Its socket would need a folder only this user can open, which mkdtemp does not make on Windows.
             raise Error("unsupported_spawn", "spawn --front is not available on Windows: spawn the Codex thread "
                         "without --front and resume it in the Codex app.")
-        cli = shutil.which("codex")
+        cli = portable.which("codex")
         if not cli:
             raise Error("bridge_unavailable", "The codex CLI is not on PATH.")
         folder = tempfile.mkdtemp(prefix="sdns-codex-")

@@ -1127,6 +1127,9 @@ test('on Windows the session-dns command is session-dns.exe on PATH, then in %US
   assert.deepEqual(win(env), ['C:\\Program Files\\session-dns\\session-dns.com']);
   assert.deepEqual(win({...env, PATHEXT: '.EXE;.COM'}), ['C:\\Program Files\\session-dns\\session-dns.exe']);
   assert.deepEqual(win({...env, PATHEXT: '.BAT;.CMD'}), ['C:\\Program Files\\session-dns\\session-dns.exe']);
+  // \Tools (the current drive) and C:Tools (C:'s current directory) are not searched; a UNC share is.
+  assert.deepEqual(sessionDnsCommand({}, {PATH: '\\Tools;C:Tools;/Tools;\\\\server\\sd', PATHEXT: '.EXE'},
+    {platform: 'win32', exists: () => true}), ['\\\\server\\sd\\session-dns.exe']);
   // Without USERPROFILE, the home directory.
   const home = win32.join(os.homedir(), '.local', 'bin', 'session-dns.exe');
   files.clear();

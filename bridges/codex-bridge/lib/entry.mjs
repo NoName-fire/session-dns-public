@@ -1,27 +1,11 @@
-import {execFile} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {isAbsolute, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {runBridge} from './bridge.mjs';
 import {helpText} from './help.mjs';
-import {codexProgram} from './rpc.mjs';
-
-const daemonStartTimeoutMs = 30_000;
-
-function startManagedDaemon(codexPath) {
-  return ({signal}) => new Promise((resolveStart, rejectStart) => {
-    const startSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(daemonStartTimeoutMs)]) :
-      AbortSignal.timeout(daemonStartTimeoutMs);
-    execFile(codexPath, ['app-server', 'daemon', 'start'], {
-      signal: startSignal, maxBuffer: 1024 * 1024, windowsHide: true,
-    }, (error, _stdout, stderr) => {
-      if (!error) return resolveStart();
-      const detail = typeof stderr === 'string' ? stderr.trim().split(/\r?\n/).filter(Boolean).at(-1) : '';
-      rejectStart(new Error(detail || error.message, {cause: error}));
-    });
-  });
-}
+// startManagedDaemon asks daemonStartRefusal before Codex is asked: an elevated process does not start the daemon.
+import {codexProgram, startManagedDaemon} from './rpc.mjs';
 
 const help = helpText();
 

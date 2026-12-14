@@ -813,7 +813,8 @@ class DigestTests(unittest.TestCase):
         calls, run = [], subprocess.run
 
         def counting(argv, *args, **options):
-            if argv and argv[0] == "git":
+            # On Windows git is run by the path PATH gives it (portable.argv).
+            if argv and os.path.splitext(os.path.basename(argv[0]))[0].lower() == "git":
                 calls.append(argv)
             return run(argv, *args, **options)
 

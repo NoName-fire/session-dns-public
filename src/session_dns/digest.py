@@ -182,8 +182,8 @@ def _git(folder, *args, stdin=None, timeout=GIT_TIMEOUT):
     """(exit status or None, stdout) of a local git command that never prompts and takes no optional lock."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     try:
-        done = subprocess.run(["git", "-C", folder, *args], input=stdin, capture_output=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, check=False, env=env,
+        done = subprocess.run(portable.argv(["git", "-C", folder, *args]), input=stdin, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env,
                               stdin=None if stdin is not None else subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None, ""

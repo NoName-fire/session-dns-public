@@ -4,6 +4,7 @@ On POSIX each function does exactly what its call sites did before Windows was s
 (WINDOWS true) it uses session_dns._windows. Tests set WINDOWS to exercise either side.
 """
 
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,13 @@ from . import _windows
 
 
 WINDOWS = os.name == "nt"
+
+if WINDOWS:
+    # Windows looks for a program named without a path in the current directory before PATH: CPython's
+    # shutil.which and CreateProcess alike, unless this variable is set. session-dns runs in its caller's
+    # directory (a harness's project, or the cwd an MCP call names), where any file may have been put, so it is
+    # set for this process and what it starts. which() and command() below skip the current directory anyway.
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 
 LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = ((fcntl.LOCK_SH, fcntl.LOCK_EX, fcntl.LOCK_NB, fcntl.LOCK_UN) if fcntl else
                                       (_windows.LOCK_SH, _windows.LOCK_EX, _windows.LOCK_NB, _windows.LOCK_UN))
@@ -87,6 +95,12 @@ def alive(pid):
     return True
 
 
+def elevated():
+    """Whether this is an elevated (administrator) process on Windows, or one whose elevation cannot be told.
+    Always False elsewhere."""
+    return WINDOWS and _windows.elevated()
+
+
 def popen_detached(argv, **options):
     """A child that outlives this command: a new session on POSIX, a detached process group on Windows."""
     if WINDOWS:
@@ -111,9 +125,47 @@ _SHIM_TARGET = re.compile(r'"%(?:dp0|~dp0)%\\?([^"%]+\.(?:exe|js|cjs|mjs))"', re
 
 
 _BATCH = (".cmd", ".bat")
+_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 
 
-def command(path, *, which=shutil.which):
+def which(name, path=None, *, isfile=os.path.isfile):
+    """shutil.which, except on Windows, where the current directory is never searched: a name without a
+    directory is looked up only in the folders of PATH (or of path) that have a drive and a root, or are a UNC
+    share, with PATHEXT's extensions when it has none of them (PATHEXT empty counts as unset, as in
+    shutil.which). An empty, relative, root-relative (\\tools) or drive-relative (C:tools) entry depends on the
+    current directory and is skipped. A name with a directory is checked where it says. isfile tells whether a
+    file is there."""
+    if not WINDOWS:
+        return shutil.which(name, path=path)
+    name = os.fspath(name)
+    if ntpath.dirname(name):
+        return shutil.which(name)
+    extensions = [ext.strip().lower() for ext in os.environ.get("PATHEXT", "").split(";") if ext.strip()]
+    extensions = extensions or _PATHEXT.lower().split(";")
+    names = [name] if ntpath.splitext(name)[1].lower() in extensions else [name + ext for ext in extensions]
+    folders = os.environ.get("PATH", "") if path is None else path
+    for folder in folders.split(";"):
+        folder = folder.strip().strip('"')
+        if not _rooted(folder):
+            continue
+        for candidate in names:
+            found = ntpath.join(folder, candidate)
+            if isfile(found):
+                return found
+    return None
+
+
+def _rooted(folder):
+    """Whether a Windows folder is the same wherever the process runs: C:\\tools or \\\\server\\share."""
+    drive, rest = ntpath.splitdrive(folder)
+    return bool(drive) and (drive.startswith(("\\", "/")) or rest.startswith(("\\", "/")))
+
+
+def _which(name, path=None):
+    return which(name, path)
+
+
+def command(path, *, which=_which):
     """The argument list that runs the program at path. On POSIX that is [path]. On Windows a program is often
     a launcher CreateProcess cannot run, or should not run with user text in its arguments:
     - <base>/bin/<name> beside <base>/lib/entry.mjs (codex-bridge, dsh-bridge, session-view): node on the
@@ -121,10 +173,17 @@ def command(path, *, which=shutil.which):
     - an npm .cmd/.bat shim: its .exe target, or node on its .js target; another .cmd/.bat is refused, since
       cmd.exe would parse the arguments;
     - a script whose first line is a #! naming python: this Python on it.
+    A program named without a directory (git) is looked up with which(), never in the current directory:
+    FileNotFoundError when PATH has none.
     The program this ends with is never a batch file, whatever named it: OSError instead."""
     path = os.fspath(path)
     if not WINDOWS:
         return [path]
+    if not ntpath.dirname(path):
+        found = which(path)
+        if not found:
+            raise FileNotFoundError(f"{path} was not found on PATH.")
+        path = found
     resolved = _command(Path(path), path, which)
     if batch_file(resolved[0]):
         raise OSError(f"{Path(resolved[0]).name} is a batch file; it cannot be run safely with these arguments.")
