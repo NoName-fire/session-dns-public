@@ -427,6 +427,9 @@ def _build_parser():
     tree = command(commands, "tree", "Show active members by who spawned them", "tree")
     tree.add_argument("ref", nargs="?", metavar="REF|@GROUP", help="subtree root or group")
     tree.add_argument("--live", action="store_true", help="probe the harness for live state")
+    tree.add_argument("--all", dest="everything", action="store_true",
+                      help="also show rooms with no activity for a week (left out and named below the tree "
+                           "when no REF is given)")
     tree.add_argument("--subagents", action="store_true",
                       help="also list each member's subagents from its harness's records (read-only)")
     tree.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS",
@@ -1117,8 +1120,15 @@ def _tree_result(result):
 
     for root in result["roots"]:
         walk(root, 0)
+    quiet = result.get("quiet") or []
+    hidden = []
+    if quiet:
+        names = ", ".join(f"{room['group']} (last {(room.get('last_activity') or 'never')[:10]})" for room in quiet)
+        hidden = [f"Not shown, no activity for a week: {names}. Show them: session-dns tree --all. "
+                  "End one that is finished: session-dns group archive <name>"]
     if not lines:
-        return "No active members"
+        return "\n".join(["No active members", *hidden])
+    lines.extend(hidden)
     lines.append("History of a node: session-dns read <ref> --outline, then --first N or --from INDEX")
     return "\n".join(lines)
 

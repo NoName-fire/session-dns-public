@@ -134,6 +134,7 @@ TOOLS = (
     _tool("tree", "Active sessions by who spawned them, with unread counts and last delivery.",
           {"root": {"type": "string", "description": "a member or @room (default: every room)"},
            "live": {"type": "boolean", "description": "probe running state (slower)"},
+           "all": {"type": "boolean", "description": "also show rooms with no activity for a week"},
            "subagents": {"type": "boolean"}},
           read_only=True),
     _tool("run", "Run any session-dns command: spawn, wait, status, digest, group, join, checkin, staff, "
@@ -209,7 +210,8 @@ def command_line(tool, arguments):
                  *_value(arguments, "from"), *_value(arguments, "count"), "--", _word(arguments, "ref")], None)
     if tool == "tree":
         root = ["--", _word(arguments, "root")] if arguments.get("root") is not None else []
-        return ["tree", *_flag(arguments, "live"), *_flag(arguments, "subagents"), *root], None
+        return ["tree", *_flag(arguments, "live"), *_flag(arguments, "all"), *_flag(arguments, "subagents"),
+                *root], None
     raise Error("unknown_tool", f"No tool named {tool}.")
 
 

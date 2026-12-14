@@ -46,6 +46,8 @@ _AGY_REQUEST = "<USER_REQUEST>"
 # tree: its result format, how far back unanswered work counts as in flight, how many items a node lists, and
 # how long a queued message may wait before an idle session counts as not having started it.
 _TREE_SCHEMA = 1
+# `tree` with no REF leaves out a room with no activity for this many days; `tree --all` shows every room.
+TREE_QUIET_DAYS = 7
 _IN_FLIGHT_HOURS = 24
 _IN_FLIGHT_LIMIT = 5
 _QUEUED_GRACE = 60
@@ -3140,13 +3142,19 @@ class Service:
             return {"error": {"code": exc.code, "message": exc.message}}
         return saved
 
-    def tree(self, ref=None, live=False, subagents=False):
+    def tree(self, ref=None, live=False, subagents=False, everything=False):
         """The forest of active members by spawner. Roots have no active parent in the selection. With subagents,
-        each member row also lists the subagents its harness records show (see the subagents module)."""
+        each member row also lists the subagents its harness records show (see the subagents module). With no
+        REF, a room nobody wrote to, wrote from or changed for TREE_QUIET_DAYS is left out and named in `quiet`
+        (everything=True keeps it): finished work nobody archived would otherwise fill the view and be probed."""
         with self.store.snapshot():
             members = [dict(row) for row in self.store.db.execute(
                 ACTIVE_MEMBER + " ORDER BY g.name, m.alias", (self.config.host,))]
             outside = {m["id"]: f"{m['group_name']}/{m['alias']}" for m in members}
+            quiet = [] if ref is not None or everything else self._quiet_rooms(members)
+            if quiet:
+                names = {room["group"] for room in quiet}
+                members = [m for m in members if m["group_name"] not in names]
             root = None
             if ref is not None and ref.startswith("@"):
                 group = self.store.group(identity.slug(ref[1:]))
@@ -3248,7 +3256,27 @@ class Service:
                     m, meta, [(host.name, where) for host, where in located])
         if subagents:
             _attach_subagents(roots, members, nodes)
-        return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots}
+        return {"schema_version": _TREE_SCHEMA, "host": self.config.host, "generated_at": _now(), "roots": roots,
+                "quiet": quiet}
+
+    def _quiet_rooms(self, members):
+        """Rooms of these members with no activity for TREE_QUIET_DAYS, as [{"group", "last_activity"}] by name.
+        Activity is a member row changing (join, report, parent) or a dispatch to or from a member. Read inside
+        the caller's snapshot."""
+        cutoff = self.store.db.execute(
+            f"SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{TREE_QUIET_DAYS} days')").fetchone()[0]
+        sent = {}
+        for row in self.store.db.execute(
+                "SELECT to_member_id, from_member_id, MAX(created_at) FROM dispatches WHERE host=? "
+                "GROUP BY to_member_id, from_member_id", (self.config.host,)):
+            for member in row[:2]:
+                if member is not None:
+                    sent[member] = max(sent.get(member, ""), row[2] or "")
+        last = {}
+        for m in members:
+            seen = max(m.get("updated_at") or "", m.get("created_at") or "", sent.get(m["id"], ""))
+            last[m["group_name"]] = max(last.get(m["group_name"], ""), seen)
+        return [{"group": name, "last_activity": at or None} for name, at in sorted(last.items()) if at < cutoff]
 
     def opening(self):
         """This run's project and open lookups (opening.Opening), made on first use."""

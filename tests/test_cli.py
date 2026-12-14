@@ -262,6 +262,30 @@ class CliTests(unittest.TestCase):
         self.result("group", "create", "room", "--scope", self.scope)
         return self.result("join", "room/lead", "--role", "Coordinator")
 
+    def test_tree_leaves_out_a_room_with_no_activity_for_a_week(self):
+        """Finished work nobody archived stays out of the default tree and is named below it; --all, a REF and
+        new mail bring it back."""
+        self.create_room_and_join()
+        self.assertEqual(self.result("tree")["quiet"], [])
+        self.assertTrue(self.result("tree")["roots"])
+        db = sqlite3.connect(self.registry)
+        with db:
+            db.execute("UPDATE members SET created_at='2001-01-01T00:00:00.000Z', "
+                       "updated_at='2001-01-02T00:00:00.000Z'")
+            db.execute("UPDATE dispatches SET created_at='2001-01-03T00:00:00.000Z'")
+        db.close()
+        default = self.result("tree")
+        self.assertEqual(default["roots"], [])
+        self.assertEqual([room["group"] for room in default["quiet"]], ["room"])
+        text = self.cli("tree").stdout
+        self.assertIn("Not shown, no activity for a week: room (last 2001-01-0", text)
+        self.assertIn("session-dns tree --all", text)
+        self.assertTrue(self.result("tree", "--all")["roots"])
+        self.assertEqual(self.result("tree", "--all")["quiet"], [])
+        self.assertTrue(self.result("tree", "@room")["roots"])
+        self.result("send", "room/lead", "Wake the room", "--kind", "note")
+        self.assertTrue(self.result("tree")["roots"])
+
     def test_task_file_dash_is_standard_input_in_every_command(self):
         """send and spawn read `--task-file -` from standard input; ask and reply do the same."""
         for words in (("reply", "00000000-0000-4000-8000-000000000000"), ("ask", "nowhere/nobody"),

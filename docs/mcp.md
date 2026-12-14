@@ -35,7 +35,7 @@ agy mcp add session_dns session-dns mcp
 | `reply` | `reply ID -` | |
 | `report` | `report --done\|--failed SUMMARY [--handoff …] [--to REF]` | |
 | `read` | `read REF [--outline\|--last N\|--first N\|--from I --count N]` | 续页按输出里的 `Next:` 一行用 `run` |
-| `tree` | `tree [REF\|@GROUP] [--live] [--subagents]` | |
+| `tree` | `tree [REF\|@GROUP] [--live] [--all] [--subagents]` | |
 | `run` | 任意命令 | `argv` 是 `session-dns` 之后的词，命令在最前，选项在后；`stdin` 供 `-` 参数读取；`cwd` 为绝对目录 |
 
 `run` 覆盖其余全部命令，例如 `{"argv": ["spawn", "room/be", "--cwd", "/work/app", "--task-file", "-"], "stdin": "…"}`。`["--help"]` 列出命令，`[命令, "--help"]` 列出一条命令的参数。

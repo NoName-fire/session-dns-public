@@ -88,6 +88,7 @@ class CommandLines(unittest.TestCase):
              ["read", "--from=40", "--count=3", "--", "lab:room/a"], None),
             ("tree", {}, ["tree"], None),
             ("tree", {"root": "@room", "live": True}, ["tree", "--live", "--", "@room"], None),
+            ("tree", {"all": True}, ["tree", "--all"], None),
             ("run", {"argv": ["spawn", "room/x", "--task-file", "-"], "stdin": "task"},
              ["spawn", "room/x", "--task-file", "-"], "task"),
         ]
